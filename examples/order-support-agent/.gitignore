@@ -1,0 +1,10 @@
+__pycache__/
+.pytest_cache/
+.venv/
+*.pyc
+*.egg-info/
+build/
+dist/
+junit.xml
+eval_report*.json
+wheelhouse/

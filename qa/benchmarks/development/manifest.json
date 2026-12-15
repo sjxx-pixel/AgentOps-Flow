@@ -1,0 +1,28 @@
+{
+  "adjudications_file": "adjudications.jsonl",
+  "adjudications_sha256": "62d5c88d0ade79b3a0344956446d9c70ed13af46abef225385ddbf1fcd8c0314",
+  "business_case_group_ids": [
+    "dev-fam-api-rate-limit",
+    "dev-fam-warranty-battery-mixup",
+    "dev-fam-warranty-period"
+  ],
+  "cases_file": "cases.jsonl",
+  "cases_sha256": "14eaaa90b2fc88f478dd0ad369399d7e0319e71b9bbdceb17a0388655175d6bc",
+  "created_at": "2026-12-13T14:59:12Z",
+  "manifest_version": 1,
+  "project_ids": [
+    "dev-cloud-gateway",
+    "dev-hardware-support"
+  ],
+  "retired_families": [],
+  "schema_version": "pqa-manifest-v1",
+  "source_document_ids": [
+    "dev-doc-api-quota-v1",
+    "dev-doc-warranty-v1"
+  ],
+  "source_document_sha256s": [
+    "c6c5865b3929050afcf508aa48fb0643f724a68407dffbd9973cb68439f3a5aa",
+    "df68802a62983c1cf5b62c36d4e24b72c539b253de7181e229bbb0bd0f61bce4"
+  ],
+  "split_kind": "DEVELOPMENT"
+}

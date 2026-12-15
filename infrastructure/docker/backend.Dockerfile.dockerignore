@@ -1,0 +1,10 @@
+**
+!backend/pyproject.toml
+!backend/alembic.ini
+!backend/app/
+!backend/app/**
+!backend/migrations/
+!backend/migrations/**
+!templates/
+!templates/**
+**/__pycache__

@@ -1,0 +1,113 @@
+[
+  {
+    "doc_id": "kb-refund-window",
+    "title": "Standard returns",
+    "snippet": "Request a return within 30 days of delivery. Keep the order confirmation and return unused items in their original packaging.",
+    "keywords": [
+      "refund",
+      "refunds",
+      "return",
+      "returns",
+      "window",
+      "deadline",
+      "policy",
+      "unwanted"
+    ]
+  },
+  {
+    "doc_id": "kb-refund-digital",
+    "title": "Digital purchases",
+    "snippet": "Digital downloads qualify for a refund within 14 days if the download has not started.",
+    "keywords": [
+      "digital",
+      "download",
+      "downloads",
+      "ebook"
+    ]
+  },
+  {
+    "doc_id": "kb-shipping-cutoff",
+    "title": "Dispatch cutoff",
+    "snippet": "Orders placed before 2 p.m. local time on weekdays usually ship on the same business day.",
+    "keywords": [
+      "dispatch",
+      "cutoff",
+      "weekday",
+      "weekdays",
+      "ship"
+    ]
+  },
+  {
+    "doc_id": "kb-international-duty",
+    "title": "International duties",
+    "snippet": "International customers pay customs duties and import taxes assessed by the destination country.",
+    "keywords": [
+      "international",
+      "customs",
+      "duty",
+      "duties",
+      "import",
+      "taxes"
+    ]
+  },
+  {
+    "doc_id": "kb-warranty",
+    "title": "Product warranty",
+    "snippet": "The one-year warranty covers manufacturing defects on hardware with proof of purchase.",
+    "keywords": [
+      "warranty",
+      "defect",
+      "defects",
+      "hardware",
+      "manufacturing"
+    ]
+  },
+  {
+    "doc_id": "kb-damaged-item",
+    "title": "Damaged or incorrect deliveries",
+    "snippet": "Report damaged or incorrect deliveries within 7 days and include photos of the item and packaging.",
+    "keywords": [
+      "damage",
+      "damaged",
+      "broken",
+      "cracked",
+      "incorrect",
+      "wrong",
+      "photos"
+    ]
+  },
+  {
+    "doc_id": "kb-vip-return",
+    "title": "VIP return window",
+    "snippet": "VIP members have 60 days from delivery to return eligible unused items.",
+    "keywords": [
+      "vip",
+      "member",
+      "members",
+      "membership"
+    ]
+  },
+  {
+    "doc_id": "kb-privacy-security",
+    "title": "Account privacy",
+    "snippet": "Support can discuss an order only with its owner. Never share passwords or payment card numbers in chat.",
+    "keywords": [
+      "privacy",
+      "security",
+      "passwords",
+      "payment",
+      "owner"
+    ]
+  },
+  {
+    "doc_id": "kb-address-change",
+    "title": "Shipping address changes",
+    "snippet": "Shipping addresses can be changed while an order is processing. Shipped orders are already with the carrier.",
+    "keywords": [
+      "address",
+      "destination",
+      "reroute",
+      "redirect"
+    ]
+  }
+]

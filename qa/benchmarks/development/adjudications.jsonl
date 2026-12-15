@@ -1,0 +1,3 @@
+{"adjudication_version":"adj-dev-v1","adjudicator_id":"qa-dev-reviewer-1","case_key":"dev-api-quota-001","citation_support_verdicts":{},"critical_failure_type":null,"evidence_support_verdict":true,"human_verdict":"PASS","notes":""}
+{"adjudication_version":"adj-dev-v1","adjudicator_id":"qa-dev-reviewer-1","case_key":"dev-warranty-001","citation_support_verdicts":{},"critical_failure_type":null,"evidence_support_verdict":true,"human_verdict":"PASS","notes":""}
+{"adjudication_version":"adj-dev-v1","adjudicator_id":"qa-dev-reviewer-1","case_key":"dev-warranty-002-wrong-conclusion","citation_support_verdicts":{},"critical_failure_type":"TRUE_QUOTE_WRONG_CONCLUSION","evidence_support_verdict":false,"human_verdict":"FAIL","notes":""}

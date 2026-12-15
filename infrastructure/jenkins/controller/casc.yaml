@@ -1,0 +1,40 @@
+jenkins:
+  numExecutors: 0
+  mode: EXCLUSIVE
+  slaveAgentPort: -1
+  securityRealm:
+    local:
+      allowsSignup: false
+      users:
+        - id: "${JENKINS_ADMIN_USER:-aof_jenkins_admin}"
+          password: "${JENKINS_ADMIN_PASSWORD}"
+  authorizationStrategy:
+    loggedInUsersCanDoAnything:
+      allowAnonymousRead: false
+  nodes:
+    - permanent:
+        name: untrusted-eval-1
+        labelString: untrusted-eval
+        mode: EXCLUSIVE
+        numExecutors: 1
+        remoteFS: /home/jenkins/agent
+        retentionStrategy: always
+        launcher:
+          inbound:
+            workDirSettings:
+              disabled: false
+              failIfWorkDirIsMissing: false
+              internalDir: remoting
+    - permanent:
+        name: trusted-cd-1
+        labelString: trusted-cd
+        mode: EXCLUSIVE
+        numExecutors: 1
+        remoteFS: /home/jenkins/agent
+        retentionStrategy: always
+        launcher:
+          inbound:
+            workDirSettings:
+              disabled: false
+              failIfWorkDirIsMissing: false
+              internalDir: remoting

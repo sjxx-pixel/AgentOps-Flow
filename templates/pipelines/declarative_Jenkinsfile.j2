@@ -1,0 +1,152 @@
+{#
+Render with StrictUndefined. `stages` is a mapping of enabled stage IDs to
+configurations with `timeout_minutes` (positive integer, default 10) and `script`
+(shell text). `checkout` uses the validated `repository_url`. CI mode is the
+default. Pass `trusted_cd=true` only for the platform-owned CD job, with scripts
+from trusted definitions. The required `gate` script verifies the Control Plane's
+scheduled and authorized Release, including approval and mutex ownership. The
+optional `manual_approval` script verifies persisted approval. The caller selects
+rollback jobs separately from deployment jobs and supplies a pinned image to the
+CD scripts.
+`build_image` requires a script using an isolated builder.
+#}
+{% macro groovy(value) -%}
+'{{ value | replace('\\', '\\\\') | replace("'", "\\'") | replace('\r', '\\r') | replace('\n', '\\n') }}'
+{%- endmacro %}
+{% set cd = trusted_cd | default(false) %}
+{% set eval_params = ['AOF_EVAL_CONCURRENCY', 'AOF_EVAL_TRIALS', 'AOF_EVAL_CACHE_ENABLED', 'AOF_EVAL_CACHE_HIT', 'AOF_EVAL_AGGREGATION_POLICY'] %}
+{% set ci_stages = ['checkout', 'dependency_setup', 'lint', 'unit_tests', 'integration_tests', 'eval', 'build_image'] %}
+{% set cd_stages = ['gate', 'deploy_test', 'smoke', 'manual_approval', 'deploy', 'health_check', 'rollback'] %}
+pipeline {
+{% if cd %}
+    agent { label 'trusted-cd' }
+{% else %}
+    agent { label 'untrusted-eval' }
+{% endif %}
+    options {
+        skipDefaultCheckout()
+        timestamps()
+    }
+    parameters {
+{% if not cd and 'eval' in stages %}
+{% for key in eval_params %}
+        string(name: '{{ key }}', defaultValue: '', trim: true)
+{% endfor %}
+{% endif %}
+{% if 'eval' in stages and stages.eval.bound_dataset | default(false) %}
+{% for key in ['AOF_DATASET_VERSION_ID','AOF_DATASET_JSONL_B64','AOF_DATASET_DELIVERY_MODE','AOF_EXECUTION_ID','AOF_DATASET_INPUT_SHA256','AOF_WORKSPACE_ID','AOF_ALLOW_EXTERNAL_LLM','AOF_PIPELINE_RUN_ID','AOF_TRIAL_INDEX','AOF_EVAL_LLM_CONFIG_B64'] %}
+        string(name: '{{ key }}', defaultValue: '', trim: true)
+{% endfor %}
+        password(name: 'AOF_EXECUTION_FETCH_TOKEN', defaultValue: '', description: 'One-time dataset input fetch token')
+{% endif %}
+        string(name: 'CLIENT_RUN_TOKEN', defaultValue: '', trim: true)
+        string(name: 'GIT_COMMIT_SHA', defaultValue: '', trim: true)
+        string(name: 'GIT_BRANCH', defaultValue: '', trim: true)
+    }
+{% if not cd and 'checkout' in stages %}
+    environment {
+        AOF_REPOSITORY_URL = {{ groovy(repository_url) }}
+    }
+{% endif %}
+    stages {
+{% for stage in (cd_stages if cd else ci_stages) if stage in stages or (cd and stage == 'gate') %}
+        stage('{{ stage }}') {
+            options {
+                timeout(time: {{ stages[stage].timeout_minutes | default(10) }}, unit: 'MINUTES')
+            }
+{%- if stage == 'eval' %}
+            when { expression { return params.AOF_EVAL_CACHE_HIT != 'true' } }
+            environment {
+{%- for key in eval_params %}
+                {{ key }} = "${params.{{ key }}}"
+{%- endfor %}
+            }
+{%- endif %}
+            steps {
+{% if stage == 'checkout' %}
+                deleteDir()
+                sh '''{% raw %}#!/bin/sh
+set -eu
+: "${CLIENT_RUN_TOKEN:?The Control Plane must supply CLIENT_RUN_TOKEN}"
+: "${GIT_COMMIT_SHA:?A full commit SHA is required}"
+: "${GIT_BRANCH:?A branch is required}"
+case "$GIT_COMMIT_SHA" in *[!0-9a-f]*) exit 2 ;; esac
+case "${#GIT_COMMIT_SHA}" in
+    40) git init --object-format=sha1 ;;
+    64) git init --object-format=sha256 ;;
+    *) exit 2 ;;
+esac
+git check-ref-format "refs/heads/$GIT_BRANCH"
+case "$AOF_REPOSITORY_URL" in
+{% endraw %}{% if local_verification | default(false) %}    file:///mnt/demo-repos/*|/mnt/demo-repos/*|file:///mnt/remediation-repos/*|/mnt/remediation-repos/*)
+        case "$GIT_BRANCH" in aof-remediation/*) ;; *) exit 2 ;; esac
+{% else %}    file:///mnt/demo-repos/*|/mnt/demo-repos/*)
+{% endif %}{% raw %}
+        path="${AOF_REPOSITORY_URL#file://}"
+        repository=$(realpath -e "$path")
+        [ "$repository" = "$path" ] || exit 2
+        git -c safe.directory="$repository" fetch --no-tags -- "$repository" "refs/heads/$GIT_BRANCH"
+        ;;
+    https://*)
+        if [ -n "${AOF_GIT_PASS:-}" ]; then
+            askpass="$(mktemp)"
+            chmod 0700 "$askpass"
+            trap 'rm -f "$askpass"' EXIT
+            cat >"$askpass" <<'AOF_ASKPASS_EOF'
+#!/bin/sh
+case "$1" in
+    *Username*|*username*) printf '%s\n' "${AOF_GIT_USER:-oauth2}" ;;
+    *) printf '%s\n' "$AOF_GIT_PASS" ;;
+esac
+AOF_ASKPASS_EOF
+            GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$askpass" git fetch --no-tags -- "$AOF_REPOSITORY_URL" "refs/heads/$GIT_BRANCH"
+            rm -f "$askpass"
+            trap - EXIT
+        else
+            GIT_TERMINAL_PROMPT=0 git fetch --no-tags -- "$AOF_REPOSITORY_URL" "refs/heads/$GIT_BRANCH"
+        fi
+        ;;
+    *) echo 'Unsupported repository location' >&2; exit 2 ;;
+esac
+git merge-base --is-ancestor "$GIT_COMMIT_SHA" FETCH_HEAD
+git checkout --detach "$GIT_COMMIT_SHA"
+{% endraw %}'''
+{% else %}
+{% if stage == 'eval' and stages.eval.bound_dataset | default(false) %}
+                sh 'rm -f -- .aof_dataset.jsonl eval_report.json && if [ "${AOF_DATASET_DELIVERY_MODE:-INLINE}" = "ARTIFACT" ]; then AOF_DATASET_INPUTS_PATH=.aof_dataset.jsonl python3 /opt/aof/protected_eval_runner.py; else printf %s "$AOF_DATASET_JSONL_B64" | base64 -d > .aof_dataset.jsonl; fi'
+{% endif %}
+                sh {{ groovy(stages[stage].script) }}
+{% endif %}
+            }
+{% if stage == 'build_image' %}
+            post {
+                always {
+                    archiveArtifacts artifacts: 'aof-image-manifest.json', allowEmptyArchive: true
+                }
+            }
+{% elif stage == 'eval' %}
+            post {
+                always {
+                    archiveArtifacts artifacts: 'eval_report.json', allowEmptyArchive: true
+                }
+            }
+{% endif %}
+        }
+{% endfor %}
+    }
+    post {
+        always {
+{% if not cd and ('unit_tests' in stages or 'integration_tests' in stages) %}
+            script {
+                try {
+                    junit allowEmptyResults: true, testResults: '**/junit*.xml'
+                } finally {
+                    cleanWs(deleteDirs: true, disableDeferredWipeout: true)
+                }
+            }
+{% else %}
+            cleanWs(deleteDirs: true, disableDeferredWipeout: true)
+{% endif %}
+        }
+    }
+}

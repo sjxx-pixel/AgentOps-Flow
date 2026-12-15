@@ -1,0 +1,544 @@
+import ast
+from fnmatch import fnmatchcase
+import json
+from pathlib import PurePosixPath
+import re
+import tomllib
+from typing import Any
+
+import yaml
+
+from app.adapters.protocols import SourceFile, StackProfile
+from app.core.context import AccessContext
+
+STACK_FIELDS = (
+    "languages",
+    "frameworks",
+    "package_managers",
+    "test_runners",
+    "container_manifests",
+)
+PYTHON_TOOLS = {
+    "fastapi": ("frameworks", "FastAPI"),
+    "langchain": ("frameworks", "LangChain"),
+    "langchain-core": ("frameworks", "LangChain"),
+    "langgraph": ("frameworks", "LangGraph"),
+    "llama-index": ("frameworks", "LlamaIndex"),
+    "llama-index-core": ("frameworks", "LlamaIndex"),
+    "dify": ("frameworks", "Dify API"),
+    "dify-client": ("frameworks", "Dify API"),
+    "deepeval": ("frameworks", "DeepEval"),
+    "pytest": ("test_runners", "Pytest"),
+}
+JS_TOOLS = {
+    "vue": ("frameworks", "Vue"),
+    "react": ("frameworks", "React"),
+    "vitest": ("test_runners", "Vitest"),
+    "typescript": ("languages", "TypeScript"),
+    "@types/node": ("frameworks", "Node.js"),
+    "express": ("frameworks", "Node.js"),
+    "fastify": ("frameworks", "Node.js"),
+}
+PYTHON_IMPORTS = {
+    name.replace("-", "_"): finding for name, finding in PYTHON_TOOLS.items()
+}
+SOURCE_LANGUAGES = {
+    ".py": "Python",
+    ".ts": "TypeScript",
+    ".tsx": "TypeScript",
+    ".js": "JavaScript",
+    ".jsx": "JavaScript",
+}
+PYTHON_LOCKS = {"Pipfile": "pip", "poetry.lock": "poetry", "uv.lock": "uv"}
+JS_LOCKS = {"package-lock.json": "npm", "pnpm-lock.yaml": "pnpm", "yarn.lock": "yarn"}
+DIFY_ROUTES = ("/v1/chat-messages", "/v1/workflows/run")
+AGENT_ROUTE = re.compile(r"/(?:chat|invoke|agent)(?:/|$)")
+JS_IMPORT = re.compile(
+    r"""(?:\bfrom\s*|^\s*import\s*|\b(?:import|require)\s*\(\s*)['"]([^'"]+)['"]""",
+    re.M,
+)
+JS_AGENT_ROUTE = re.compile(r"""\.\s*(?:post|get|route|put)\s*\(\s*['"]([^'"]+)""")
+REQUIREMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*(?=\s*(?:[<>=~!@;\[#]|$))")
+INFRA_SERVICES = frozenset(
+    {
+        "mysql",
+        "mariadb",
+        "postgres",
+        "postgresql",
+        "db",
+        "database",
+        "redis",
+        "mongo",
+        "mongodb",
+        "milvus",
+        "etcd",
+        "minio",
+        "rabbitmq",
+        "kafka",
+        "elasticsearch",
+        "opensearch",
+        "qdrant",
+        "weaviate",
+        "chromadb",
+    }
+)
+ENTRY_SERVICE_PRIORITY = (
+    "nginx",
+    "gateway",
+    "proxy",
+    "web",
+    "frontend",
+    "api",
+    "backend",
+    "app",
+    "server",
+    "agent",
+)
+
+
+def _parse_port_value(raw: Any) -> int | None:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw if 1 <= raw <= 65535 else None
+    if isinstance(raw, dict):
+        return _parse_port_value(raw.get("target"))
+    if not isinstance(raw, str):
+        return None
+    token = raw.strip().split("/")[0].strip()
+    if not token:
+        return None
+    # Handle [::1]:8080:80, 127.0.0.1:8080:80, ${PORT:-8080}:3000, or 8000
+    last = token.rsplit(":", 1)[-1].split("-", 1)[0].strip()
+    if last.isdecimal():
+        port = int(last)
+        if 1 <= port <= 65535:
+            return port
+    return None
+
+
+def _dockerfile_ports(text: str) -> list[int]:
+    joined = re.sub(r"\\\r?\n", " ", text)
+    ports: list[int] = []
+    for raw_line in joined.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line.upper().startswith("EXPOSE "):
+            continue
+        for token in line[7:].split():
+            port = _parse_port_value(token)
+            if port is not None and port not in ports:
+                ports.append(port)
+    return ports
+
+
+def _compose_topology(
+    text: str,
+) -> tuple[list[str], str | None, int | None]:
+    try:
+        doc = yaml.safe_load(text)
+    except (yaml.YAMLError, RecursionError, ValueError):
+        return [], None, None
+    if not isinstance(doc, dict):
+        return [], None, None
+    services_map = doc.get("services")
+    if not isinstance(services_map, dict) or not services_map:
+        return [], None, None
+    services: list[str] = []
+    service_ports: dict[str, int] = {}
+    published_services: set[str] = set()
+    for raw_name, cfg in services_map.items():
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            continue
+        services.append(raw_name)
+        if not isinstance(cfg, dict):
+            continue
+        ports_list = cfg.get("ports")
+        if isinstance(ports_list, list):
+            for entry in ports_list:
+                port = _parse_port_value(entry)
+                if port is not None:
+                    service_ports.setdefault(raw_name, port)
+                    published_services.add(raw_name)
+                    break
+        expose_list = cfg.get("expose")
+        if raw_name not in service_ports and isinstance(expose_list, list):
+            for entry in expose_list:
+                port = _parse_port_value(entry)
+                if port is not None:
+                    service_ports.setdefault(raw_name, port)
+                    break
+    if not services:
+        return [], None, None
+    app_candidates = [s for s in services if s.lower() not in INFRA_SERVICES] or services
+    prioritized = sorted(
+        app_candidates,
+        key=lambda s: (
+            0 if s in published_services else 1,
+            next(
+                (
+                    idx
+                    for idx, prefix in enumerate(ENTRY_SERVICE_PRIORITY)
+                    if s.lower() == prefix or s.lower().startswith(prefix + "-") or s.lower().endswith("-" + prefix)
+                ),
+                len(ENTRY_SERVICE_PRIORITY),
+            ),
+            services.index(s),
+        ),
+    )
+    entry = prioritized[0]
+    port = service_ports.get(entry)
+    if port is None:
+        for candidate in prioritized:
+            if candidate in service_ports:
+                port = service_ports[candidate]
+                break
+    return services, entry, port
+
+
+def _python_dependencies(values: Any) -> set[str]:
+    if not isinstance(values, (list, dict)):
+        return set()
+    return {
+        re.sub(r"[-_.]+", "-", match[0]).lower()
+        for value in values
+        if isinstance(value, str)
+        if (match := REQUIREMENT.match(value.strip()))
+    }
+
+
+def _mapping(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _python_source(text: str) -> tuple[set[tuple[str, str]], bool, bool]:
+    findings: set[tuple[str, str]] = set()
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, RecursionError, ValueError):
+        return findings, False, False
+
+    imports: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            imports.add(node.module.split(".")[0])
+    findings.update(PYTHON_IMPORTS[name] for name in imports if name in PYTHON_IMPORTS)
+
+    is_http_app = bool(
+        imports.intersection({"fastapi", "flask", "starlette", "aiohttp", "django"})
+    )
+    is_http_client = bool(
+        imports.intersection({"httpx", "requests", "aiohttp", "urllib"})
+    )
+    has_runner = False
+    has_test = False
+    has_agent_route = False
+    has_agent_schema = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            fields = {
+                field.target.id
+                for field in node.body
+                if isinstance(field, ast.AnnAssign)
+                and isinstance(field.target, ast.Name)
+            }
+            has_agent_schema |= bool(
+                fields.intersection({"intent", "tool_calls", "tools"})
+            )
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            has_runner |= node.name in {"main", "run", "evaluate", "run_eval"}
+            has_test |= node.name.startswith("test_")
+            for decorator in node.decorator_list:
+                if isinstance(decorator, ast.Call) and isinstance(
+                    decorator.func, ast.Attribute
+                ):
+                    if decorator.func.attr in {
+                        "post",
+                        "get",
+                        "put",
+                        "route",
+                        "api_route",
+                    }:
+                        has_agent_route |= any(
+                            isinstance(value, ast.Constant)
+                            and isinstance(value.value, str)
+                            and bool(AGENT_ROUTE.search(value.value))
+                            for value in decorator.args
+                        )
+        elif isinstance(node, ast.Call) and is_http_client:
+            if isinstance(node.func, ast.Attribute) and node.func.attr in {
+                "post",
+                "request",
+                "urlopen",
+            }:
+                values = [*node.args, *(keyword.value for keyword in node.keywords)]
+                if any(
+                    isinstance(value, ast.Constant)
+                    and isinstance(value.value, str)
+                    and any(route in value.value for route in DIFY_ROUTES)
+                    for arg in values
+                    for value in ast.walk(arg)
+                ):
+                    findings.add(("frameworks", "Dify API"))
+    if is_http_app and (has_agent_route or has_agent_schema):
+        findings.add(("frameworks", "HTTP API Agent"))
+    return findings, has_runner, has_test
+
+
+def _js_source(text: str) -> set[tuple[str, str]]:
+    source = re.sub(r"(?m)^\s*//[^\n]*|/\*[\s\S]*?\*/", "", text)
+    imports = set(JS_IMPORT.findall(source))
+    findings = {
+        JS_TOOLS[package]
+        for name in imports
+        if (package := name.split("/")[0]) in JS_TOOLS
+    }
+    for name in imports:
+        if name.startswith("node:") or name in {
+            "http",
+            "https",
+            "fs",
+            "path",
+            "node-fetch",
+        }:
+            findings.add(("frameworks", "Node.js"))
+    if imports.intersection({"dify", "dify-client", "@dify/sdk"}) or (
+        any(route in source for route in DIFY_ROUTES)
+        and re.search(r"\bfetch\s*\(|\baxios\s*\.\s*(?:post|request)\s*\(", source)
+    ):
+        findings.add(("frameworks", "Dify API"))
+    if imports.intersection({"express", "fastify", "node:http", "http"}) and any(
+        AGENT_ROUTE.search(route) for route in JS_AGENT_ROUTE.findall(source)
+    ):
+        findings.add(("frameworks", "HTTP API Agent"))
+    return findings
+
+
+def _manifest(
+    path: PurePosixPath, text: str, neighbors: set[str]
+) -> set[tuple[str, str]]:
+    name = path.name
+    findings: set[tuple[str, str]] = set()
+    if name == "Jenkinsfile":
+        findings.add(("container_manifests", "Jenkinsfile"))
+    if fnmatchcase(name, "Dockerfile*"):
+        findings.add(("container_manifests", "Dockerfile"))
+    if any(
+        fnmatchcase(name, pattern)
+        for pattern in ("docker-compose*.y*ml", "compose*.y*ml")
+    ):
+        findings.add(("container_manifests", "Docker Compose"))
+    if name in PYTHON_LOCKS:
+        findings.update(
+            {("languages", "Python"), ("package_managers", PYTHON_LOCKS[name])}
+        )
+    if name in JS_LOCKS:
+        findings.add(("package_managers", JS_LOCKS[name]))
+    if name == ".python-version":
+        findings.add(("languages", "Python"))
+    if name == "pytest.ini":
+        findings.add(("test_runners", "Pytest"))
+    dependencies: set[str] = set()
+    try:
+        if fnmatchcase(name, "requirements*.txt"):
+            findings.update({("languages", "Python"), ("package_managers", "pip")})
+            dependencies.update(_python_dependencies(text.splitlines()))
+        elif name in {"pyproject.toml", "Pipfile"}:
+            findings.add(("languages", "Python"))
+            doc = tomllib.loads(text)
+            project = _mapping(doc.get("project"))
+            tool = _mapping(doc.get("tool"))
+            poetry = _mapping(tool.get("poetry"))
+            if "pytest" in tool:
+                findings.add(("test_runners", "Pytest"))
+            if "poetry" in tool:
+                findings.add(("package_managers", "poetry"))
+            if "uv" in tool:
+                findings.add(("package_managers", "uv"))
+            if project and not (
+                neighbors.intersection({"uv.lock", "poetry.lock"})
+                or {"uv", "poetry"}.intersection(tool)
+            ):
+                findings.add(("package_managers", "pip"))
+            for values in (
+                project.get("dependencies"),
+                *_mapping(project.get("optional-dependencies")).values(),
+                *_mapping(doc.get("dependency-groups")).values(),
+                poetry.get("dependencies"),
+                poetry.get("dev-dependencies"),
+                *(
+                    _mapping(group).get("dependencies")
+                    for group in _mapping(poetry.get("group")).values()
+                ),
+                doc.get("packages"),
+                doc.get("dev-packages"),
+            ):
+                dependencies.update(_python_dependencies(values))
+        elif name == "package.json":
+            doc = _mapping(json.loads(text))
+            for key in (
+                "dependencies",
+                "devDependencies",
+                "peerDependencies",
+                "optionalDependencies",
+            ):
+                findings.update(
+                    JS_TOOLS[dep] for dep in _mapping(doc.get(key)) if dep in JS_TOOLS
+                )
+            packages = set().union(
+                *(
+                    _mapping(doc.get(key))
+                    for key in ("dependencies", "devDependencies", "peerDependencies")
+                )
+            )
+            if packages.intersection({"dify", "dify-client", "@dify/sdk"}):
+                findings.add(("frameworks", "Dify API"))
+            package_manager = doc.get("packageManager")
+            if (
+                isinstance(package_manager, str)
+                and package_manager.partition("@")[0] in JS_LOCKS.values()
+            ):
+                findings.add(("package_managers", package_manager.partition("@")[0]))
+            elif not neighbors.intersection(JS_LOCKS):
+                findings.add(("package_managers", "npm"))
+            if "node" in _mapping(doc.get("engines")):
+                findings.add(("frameworks", "Node.js"))
+    except (ValueError, RecursionError):
+        pass
+    findings.update(PYTHON_TOOLS[dep] for dep in dependencies if dep in PYTHON_TOOLS)
+    return findings
+
+
+def _is_dataset(file: SourceFile) -> bool:
+    if not file.path.endswith(".jsonl"):
+        return False
+    line = next((line for line in file.content.splitlines() if line.strip()), b"")
+    try:
+        return isinstance(json.loads(line), dict)
+    except (ValueError, RecursionError):
+        return False
+
+
+class RuleBasedProjectDetector:
+    def detect(self, ctx: AccessContext, files: tuple[SourceFile, ...]) -> StackProfile:
+        ordered = sorted(files, key=lambda file: file.path)
+        neighbors: dict[PurePosixPath, set[str]] = {}
+        for file in ordered:
+            path = PurePosixPath(file.path)
+            neighbors.setdefault(path.parent, set()).add(path.name)
+        datasets = {PurePosixPath(file.path) for file in ordered if _is_dataset(file)}
+        evidence: list[dict] = []
+        categories: dict[str, set[str]] = {field: set() for field in STACK_FIELDS}
+        compose_files: list[str] = []
+        compose_services: list[str] = []
+        dockerfile_ports: list[tuple[int, str]] = []
+        compose_entry: str | None = None
+        compose_port: tuple[int, str] | None = None
+        for file in ordered:
+            path = PurePosixPath(file.path)
+            text = file.content.decode("utf-8-sig", errors="replace")
+            findings = _manifest(path, text, neighbors[path.parent])
+            if fnmatchcase(path.name, "Dockerfile*"):
+                for port in _dockerfile_ports(text):
+                    if all(existing != port for existing, _ in dockerfile_ports):
+                        dockerfile_ports.append((port, file.path))
+            if any(
+                fnmatchcase(path.name, pattern)
+                for pattern in ("docker-compose*.y*ml", "compose*.y*ml")
+            ):
+                compose_files.append(file.path)
+                svcs, entry, c_port = _compose_topology(text)
+                for svc in svcs:
+                    if svc not in compose_services:
+                        compose_services.append(svc)
+                    evidence.append(
+                        {"field": "compose_services", "value": svc, "path": file.path}
+                    )
+                is_primary_compose = path.parent == PurePosixPath(".") and path.name in {
+                    "docker-compose.yml",
+                    "docker-compose.yaml",
+                    "compose.yaml",
+                    "compose.yml",
+                }
+                if entry and (compose_entry is None or is_primary_compose):
+                    compose_entry = entry
+                if c_port is not None and (compose_port is None or is_primary_compose):
+                    compose_port = (c_port, file.path)
+            if path.suffix in SOURCE_LANGUAGES:
+                findings.add(("languages", SOURCE_LANGUAGES[path.suffix]))
+            if path.suffix == ".py":
+                source_findings, runner, has_test = _python_source(text)
+                findings.update(source_findings)
+                is_deepeval_suite = (
+                    has_test
+                    and ("frameworks", "DeepEval") in source_findings
+                    and (
+                        "tests" in path.parts
+                        or "eval" in path.parts
+                        or path.name.startswith("test_")
+                    )
+                )
+                eval_root = next(
+                    (parent for parent in path.parents if parent.name == "eval"), None
+                )
+                if is_deepeval_suite or (
+                    runner
+                    and eval_root
+                    and any(
+                        dataset.is_relative_to(eval_root)
+                        or dataset.parent == eval_root.parent
+                        for dataset in datasets
+                    )
+                ):
+                    findings.add(("frameworks", "Evaluation Script"))
+            elif path.suffix in SOURCE_LANGUAGES:
+                findings.update(_js_source(text))
+
+            for field, value in sorted(findings):
+                categories[field].add(value)
+                evidence.append({"field": field, "value": value, "path": file.path})
+        chosen_port = 8080
+        if compose_port is not None:
+            chosen_port = compose_port[0]
+            evidence.append(
+                {
+                    "field": "detected_port",
+                    "value": str(compose_port[0]),
+                    "path": compose_port[1],
+                }
+            )
+        elif dockerfile_ports:
+            chosen_port = dockerfile_ports[0][0]
+            evidence.append(
+                {
+                    "field": "detected_port",
+                    "value": str(dockerfile_ports[0][0]),
+                    "path": dockerfile_ports[0][1],
+                }
+            )
+        compose_files_sorted = sorted(
+            compose_files,
+            key=lambda p: (
+                0
+                if p
+                in {
+                    "docker-compose.yml",
+                    "docker-compose.yaml",
+                    "compose.yaml",
+                    "compose.yml",
+                }
+                else 1,
+                p,
+            ),
+        )
+        return StackProfile(
+            languages=tuple(sorted(categories["languages"])),
+            frameworks=tuple(sorted(categories["frameworks"])),
+            package_managers=tuple(sorted(categories["package_managers"])),
+            test_runners=tuple(sorted(categories["test_runners"])),
+            container_manifests=tuple(sorted(categories["container_manifests"])),
+            evidence=tuple(evidence),
+            compose_files=tuple(compose_files_sorted),
+            compose_services=tuple(compose_services),
+            detected_port=chosen_port,
+            entry_service=compose_entry,
+        )

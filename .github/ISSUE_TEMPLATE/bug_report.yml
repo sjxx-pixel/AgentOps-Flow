@@ -1,0 +1,25 @@
+name: Bug report
+description: Report a reproducible Developer Edition issue.
+body:
+  - type: markdown
+    attributes:
+      value: Use SECURITY.md for private vulnerability reports. Remove credentials from logs.
+  - type: input
+    id: environment
+    attributes:
+      label: Revision and environment
+      description: Include OS, Compose version, and enabled profiles.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Expected and observed behavior
+    validations:
+      required: true

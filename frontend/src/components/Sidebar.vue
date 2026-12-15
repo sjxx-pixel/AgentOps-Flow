@@ -1,0 +1,94 @@
+<script setup lang="ts">
+import { computed, onMounted } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { FolderPlus, LogOut } from 'lucide-vue-next'
+import { useApi } from '../api'
+import { t } from '../i18n'
+import {
+  activeProjectSection,
+  activeSection,
+  navigation,
+  projectSectionPath,
+  projectSections,
+} from '../navigation'
+import { useProjectContext } from '../projectContext'
+
+const emit = defineEmits<{ navigate: []; signOut: [] }>()
+const api = useApi()
+const route = useRoute()
+const router = useRouter()
+const ctx = useProjectContext()
+
+const activeWorkspace = computed(() => activeSection(route.path))
+const activeStep = computed(() => activeProjectSection(route.path))
+const currentProjectId = computed(() => ctx.resolvedId)
+const workspaceGroups = computed(() => navigation.slice(0, -1))
+const bottomGroup = computed(() => navigation[navigation.length - 1])
+
+onMounted(() => {
+  if (!ctx.loaded) {
+    void ctx.loadProjects(api).catch(() => {})
+  }
+})
+
+function switchProject(nextId: string) {
+  if (!nextId) return
+  ctx.setActive(nextId)
+  const targetSection = activeStep.value ?? 'overview'
+  emit('navigate')
+  void router.push(projectSectionPath(nextId, targetSection))
+}
+</script>
+
+<template>
+  <div class="sidebar">
+    <RouterLink class="brand" to="/" aria-label="AgentOpsFlow" @click="$emit('navigate')">
+      <img src="/mark.svg" alt="" width="32" height="32"><span>AgentOpsFlow</span>
+    </RouterLink>
+    <nav :aria-label="t('Navigation')">
+      <div v-for="group in workspaceGroups" :key="group.label" class="nav-group">
+        <div v-if="group.label" class="nav-label">{{ t(group.label) }}</div>
+        <RouterLink v-for="link in group.links" :key="link.path" :to="link.path"
+          :class="{ selected: activeWorkspace === link.path }" :title="t(link.title)" :aria-label="t(link.title)"
+          @click="$emit('navigate')">
+          <component :is="link.icon" :size="18" /><span>{{ t(link.title) }}</span>
+        </RouterLink>
+      </div>
+
+      <div class="nav-group project-workbench">
+        <div class="nav-label">{{ t('Current Project') }}</div>
+        <div v-if="ctx.projects.length" class="sidebar-project-picker">
+          <el-select :model-value="currentProjectId" size="small" filterable :placeholder="t('Select a Project')"
+            :aria-label="t('Current Project')" @change="switchProject">
+            <el-option v-for="item in ctx.projects" :key="item.id" :label="item.name" :value="item.id" />
+          </el-select>
+        </div>
+        <template v-if="currentProjectId">
+          <RouterLink v-for="(section, index) in projectSections" :key="section.key"
+            :to="projectSectionPath(currentProjectId, section.key)"
+            :class="{ selected: activeStep === section.key }"
+            :title="`${index + 1}. ${t(section.title)}`"
+            :aria-label="t(section.title)"
+            @click="$emit('navigate')">
+            <component :is="section.icon" :size="17" />
+            <span class="workbench-label"><small class="workbench-step">{{ index + 1 }}</small>{{ t(section.title) }}</span>
+          </RouterLink>
+        </template>
+        <RouterLink v-else to="/projects" class="sidebar-empty-project" :title="t('Connect a project')" @click="$emit('navigate')">
+          <FolderPlus :size="17" /><span>{{ t('Connect a project') }}</span>
+        </RouterLink>
+      </div>
+
+      <div v-if="bottomGroup" class="nav-group">
+        <RouterLink v-for="link in bottomGroup.links" :key="link.path" :to="link.path"
+          :class="{ selected: activeWorkspace === link.path }" :title="t(link.title)" :aria-label="t(link.title)"
+          @click="$emit('navigate')">
+          <component :is="link.icon" :size="18" /><span>{{ t(link.title) }}</span>
+        </RouterLink>
+      </div>
+    </nav>
+    <button class="signout" type="button" :title="t('Sign Out')" :aria-label="t('Sign Out')" @click="$emit('signOut')">
+      <LogOut :size="18" /><span>{{ t('Sign Out') }}</span>
+    </button>
+  </div>
+</template>

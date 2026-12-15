@@ -1,0 +1,1 @@
+"""Grounded QA demo service."""

@@ -1,0 +1,54 @@
+{
+  "fix_id": "FIX-TEMPLATE-001",
+  "summary": "Schema example for a structured Judge fix dossier covering 10-category root-cause classification and 6 mandatory generalization checks (replace all fields with PR-specific evidence before promoting any Judge change).",
+  "primary_root_cause": "OUTPUT_PARSING_ERROR",
+  "root_cause_evidence": "Example template: strict V2 JSON key validation and usage retention on schema parse failure.",
+  "remediation_strategy": "GENERAL_FIX",
+  "affected_files": [
+    "templates/evaluations/universal_llm_judge.py"
+  ],
+  "checks": [
+    {
+      "check_name": "original_failed_case",
+      "passed": true,
+      "evidence_ref": "qa/tests/test_platform_qa_harness.py::test_pqa_07_08_root_cause_and_strict_dossier_typing",
+      "sample_count": 1,
+      "notes": "Schema template example pointing to an existing resolvable test selector."
+    },
+    {
+      "check_name": "unseen_sibling_cases",
+      "passed": true,
+      "evidence_ref": "qa/tests/test_platform_qa_harness.py::test_pqa_09_10_14_ablation_v2_strictness_v6_trial_exposure_and_clean_baseline",
+      "sample_count": 3,
+      "notes": "Schema template example referencing strict V2/V6 sibling tests."
+    },
+    {
+      "check_name": "semantic_paraphrases",
+      "passed": true,
+      "evidence_ref": "qa/tests/test_platform_qa_harness.py::test_pqa_05_06_invariance_derangement_empty_rejection_and_contrast_pairs",
+      "sample_count": 2,
+      "notes": "Schema template example referencing paraphrase & invariance checks."
+    },
+    {
+      "check_name": "entity_document_param_substitutions",
+      "passed": true,
+      "evidence_ref": "qa/tests/test_platform_qa_harness.py::test_pqa_05_06_invariance_derangement_empty_rejection_and_contrast_pairs",
+      "sample_count": 3,
+      "notes": "Schema template example referencing entity/document/parameter substitutions."
+    },
+    {
+      "check_name": "contrast_pairs",
+      "passed": true,
+      "evidence_ref": "qa/tests/test_platform_qa_harness.py::test_pqa_05_06_invariance_derangement_empty_rejection_and_contrast_pairs",
+      "sample_count": 2,
+      "notes": "Schema template example referencing positive/negative contrast pair checks."
+    },
+    {
+      "check_name": "cross_project_zero_regression",
+      "passed": true,
+      "evidence_ref": "qa/tests/test_platform_qa_harness.py::test_pqa_15_16_17_unseen_projects_stratification_and_trigger",
+      "sample_count": 3,
+      "notes": "Schema template example referencing cross-project stratification checks."
+    }
+  ]
+}

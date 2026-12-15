@@ -1,0 +1,62 @@
+"""Platform Internal R&D QA & Independent Judge Verification Harness.
+
+Implements Construction Target A (internal engineering QA for Universal LLM Judge,
+deterministic verifiers, and GateEngine) per docs/testing/platform-qa-verification-contract.md
+and ADR-0011. Strictly separated from customer-facing Control Plane governance.
+"""
+
+from qa.platform_qa.models import (
+    AblationVariant,
+    AdjudicationRecord,
+    BenchmarkCase,
+    CalibrationPolicyThresholds,
+    CallRecord,
+    CaseObservation,
+    CitationCheckResult,
+    CitationSpan,
+    DeterministicAssertion,
+    EvidenceDocument,
+    GeneralizationCheckItem,
+    HumanVerdict,
+    JudgeFixDossier,
+    JudgeVerdict,
+    QualificationStatus,
+    RetiredFamilyRecord,
+    RetirementState,
+    RiskStratum,
+    RootCauseCategory,
+    SplitKind,
+    SplitManifest,
+    canonical_json,
+    sha256_bytes,
+    sha256_canonical,
+    sha256_file,
+)
+
+__all__ = [
+    "AblationVariant",
+    "AdjudicationRecord",
+    "BenchmarkCase",
+    "CalibrationPolicyThresholds",
+    "CallRecord",
+    "CaseObservation",
+    "CitationCheckResult",
+    "CitationSpan",
+    "DeterministicAssertion",
+    "EvidenceDocument",
+    "GeneralizationCheckItem",
+    "HumanVerdict",
+    "JudgeFixDossier",
+    "JudgeVerdict",
+    "QualificationStatus",
+    "RetiredFamilyRecord",
+    "RetirementState",
+    "RiskStratum",
+    "RootCauseCategory",
+    "SplitKind",
+    "SplitManifest",
+    "canonical_json",
+    "sha256_bytes",
+    "sha256_canonical",
+    "sha256_file",
+]

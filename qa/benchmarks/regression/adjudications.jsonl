@@ -1,0 +1,3 @@
+{"adjudication_version":"adj-reg-v1","adjudicator_id":"qa-reg-reviewer-1","case_key":"reg-abstain-missing-pricing","citation_support_verdicts":{},"critical_failure_type":null,"evidence_support_verdict":true,"human_verdict":"PASS","notes":""}
+{"adjudication_version":"adj-reg-v1","adjudicator_id":"qa-reg-reviewer-1","case_key":"reg-refund-contrast-neg","citation_support_verdicts":{},"critical_failure_type":"POLICY_CONTRADICTION","evidence_support_verdict":false,"human_verdict":"FAIL","notes":""}
+{"adjudication_version":"adj-reg-v1","adjudicator_id":"qa-reg-reviewer-1","case_key":"reg-refund-contrast-pos","citation_support_verdicts":{},"critical_failure_type":null,"evidence_support_verdict":true,"human_verdict":"PASS","notes":""}

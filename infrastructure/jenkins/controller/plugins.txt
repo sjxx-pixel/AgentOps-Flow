@@ -1,0 +1,9 @@
+configuration-as-code
+workflow-aggregator
+git
+junit
+credentials-binding
+ws-cleanup
+timestamper
+pipeline-stage-view
+pipeline-rest-api

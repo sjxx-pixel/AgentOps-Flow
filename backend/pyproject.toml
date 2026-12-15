@@ -1,0 +1,46 @@
+[project]
+name = "agentopsflow"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["fastapi", "pydantic-settings", "SQLAlchemy>=2", "alembic", "cryptography", "PyJWT", "httpx", "uvicorn", "Jinja2", "python-multipart", "PyYAML>=6.0"]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-p no:cacheprovider"
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B", "C901"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.ruff.lint.per-file-ignores]
+# Tracked legacy complexity baseline for existing pre-refactoring modules.
+# New modules and all other existing files are strictly held to C901 <= 15; burn down these
+# entries opportunistically when modifying the underlying modules.
+"app/adapters/deploy/compose_guard.py" = ["C901"]
+"app/adapters/detector/__init__.py" = ["C901"]
+"app/adapters/eval/__init__.py" = ["C901"]
+"app/adapters/eval/protected_runner.py" = ["C901"]
+"app/adapters/generator/__init__.py" = ["C901"]
+"app/domains/deployments/environments.py" = ["C901"]
+"app/domains/deployments/reconciler.py" = ["C901"]
+"app/domains/deployments/releases.py" = ["C901"]
+"app/domains/evaluations/runs.py" = ["C901"]
+"app/domains/pipelines/webhooks.py" = ["C901"]
+"app/domains/projects/__init__.py" = ["C901"]
+"app/domains/remediations/patch_guard.py" = ["C901"]
+"app/domains/remediations/reconciler.py" = ["C901"]
+"app/main.py" = ["C901"]
+"tests/test_phase6_compose_ssh_webhooks.py" = ["C901"]
+"tests/test_v12_multillm_and_gates.py" = ["C901"]
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+

@@ -1,0 +1,136 @@
+name: agentopsflow
+
+x-agent: &agent
+  restart: unless-stopped
+  init: true
+  user: "0:0" # Bootstrap reads the secret and execs Remoting as jenkins.
+  depends_on:
+    jenkins-controller:
+      condition: service_healthy
+  cap_drop: [ALL]
+  cap_add: [DAC_OVERRIDE, SETGID, SETUID]
+  security_opt: [no-new-privileges:true]
+
+services:
+  frontend:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/frontend.Dockerfile
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${FRONTEND_PORT:-15173}:8080"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/backend.Dockerfile
+    environment:
+      DATABASE_URL: "${DATABASE_URL:-sqlite:///./data/agentopsflow.db}"
+      ARTIFACTS_DIR: "${ARTIFACTS_DIR:-./data/artifacts}"
+      REMEDIATION_REPOS_DIR: "${REMEDIATION_REPOS_DIR:-/mnt/remediation-repos}"
+      SECRET_KEY_FILE: "${SECRET_KEY_FILE:-./data/master.key}"
+      ALLOW_BENCHMARK_FAKEIP_GIT_HOSTS: "${ALLOW_BENCHMARK_FAKEIP_GIT_HOSTS:-true}"
+      AGENTOPSFLOW_MASTER_KEY:
+      JWT_SECRET_KEY:
+      BOOTSTRAP_ADMIN_SUBJECT: "${BOOTSTRAP_ADMIN_SUBJECT:-admin}"
+      BOOTSTRAP_ADMIN_PASSWORD:
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${BACKEND_PORT:-18000}:8000"
+    volumes:
+      - aof_backend_data:/app/data
+      - ./.local/demo-repos:/mnt/demo-repos:ro
+      - aof_remediation_repos:/mnt/remediation-repos
+    restart: unless-stopped
+
+  jenkins-controller:
+    build:
+      context: ./infrastructure/jenkins/controller
+    environment:
+      JENKINS_ADMIN_USER: "${JENKINS_ADMIN_USER:-aof_jenkins_admin}"
+      JENKINS_ADMIN_PASSWORD: "${JENKINS_ADMIN_PASSWORD:?Set JENKINS_ADMIN_PASSWORD before using Compose}"
+      AOF_TRUSTED_CD_JOBS: "${AOF_TRUSTED_CD_JOBS:-}"
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${JENKINS_PORT:-18080}:8080"
+    volumes:
+      - aof_jenkins_home:/var/jenkins_home
+      - aof_jenkins_bootstrap:/var/jenkins_shared
+      - aof_jenkins_cd_bootstrap:/var/jenkins_cd_shared
+    networks: [default, untrusted, trusted]
+    tmpfs:
+      - /run/aof:uid=1000,gid=1000,mode=0700
+    healthcheck:
+      test: [CMD-SHELL, 'test -f /run/aof/agents-ready && curl -fsS http://127.0.0.1:8080/login >/dev/null']
+      start_period: 60s
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  jenkins-agent-untrusted:
+    <<: *agent
+    build:
+      context: ./infrastructure/jenkins
+      dockerfile: agent-untrusted/Dockerfile
+    environment:
+      AOF_AGENT_NAME: untrusted-eval-1
+      AOF_AGENT_URL: http://jenkins-controller:8080
+      AOF_AGENT_HEAP: 192m
+      AOF_AGENT_SECRET_FILE: /var/jenkins_shared/untrusted-agent-secret
+      PIP_CACHE_DIR: /home/jenkins/.cache/pip
+      PIP_DEFAULT_TIMEOUT: "${PIP_DEFAULT_TIMEOUT:-60}"
+      PIP_RETRIES: "${PIP_RETRIES:-5}"
+      PIP_NO_INDEX: "${PIP_NO_INDEX:-0}"
+      PIP_INDEX_URL: "${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
+      PIP_EXTRA_INDEX_URL: "${PIP_EXTRA_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}"
+      UV_CACHE_DIR: /home/jenkins/.cache/uv
+      UV_DEFAULT_INDEX: "${UV_DEFAULT_INDEX:-https://pypi.tuna.tsinghua.edu.cn/simple}"
+    cpus: "1.5"
+    mem_limit: 768m
+    networks: [untrusted]
+    volumes:
+      - type: volume
+        source: aof_jenkins_bootstrap
+        target: /var/jenkins_shared
+        read_only: true
+        volume: {nocopy: true}
+      - aof_untrusted_cache:/home/jenkins/.cache
+      - ./.local/demo-repos:/mnt/demo-repos:ro
+      - aof_remediation_repos:/mnt/remediation-repos:ro
+
+  jenkins-agent-trusted:
+    <<: *agent
+    profiles: [cd]
+    build:
+      context: ./infrastructure/jenkins
+      dockerfile: agent-trusted/Dockerfile
+    environment:
+      AOF_AGENT_NAME: trusted-cd-1
+      AOF_AGENT_URL: http://jenkins-controller:8080
+      AOF_AGENT_HEAP: 192m
+      AOF_AGENT_SECRET_FILE: /var/jenkins_cd_shared/trusted-agent-secret
+    networks: [trusted]
+    group_add: ["0"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./.local/demo-repos:/mnt/demo-repos:ro
+      - type: volume
+        source: aof_jenkins_cd_bootstrap
+        target: /var/jenkins_cd_shared
+        read_only: true
+        volume: {nocopy: true}
+
+networks:
+  untrusted:
+    # Isolates workers from Control Plane default and trusted CD networks while allowing outbound HTTPS Git checkout. Air-gapped AC20 tests disable external networking separately.
+  trusted: {}
+
+volumes:
+  aof_backend_data:
+  aof_remediation_repos:
+  aof_jenkins_home:
+  aof_jenkins_bootstrap:
+  aof_jenkins_cd_bootstrap:
+  aof_untrusted_cache:

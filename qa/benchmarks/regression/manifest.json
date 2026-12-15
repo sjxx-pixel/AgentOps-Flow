@@ -1,0 +1,28 @@
+{
+  "adjudications_file": "adjudications.jsonl",
+  "adjudications_sha256": "1275a00fc731561130f9593e3d561b6643ebab588d115ca72934b3e56d61b087",
+  "business_case_group_ids": [
+    "reg-fam-abstain-pricing",
+    "reg-fam-digital-refund-neg",
+    "reg-fam-digital-refund-pos"
+  ],
+  "cases_file": "cases.jsonl",
+  "cases_sha256": "a811a833e9cdea2237530e894a50b2cc9c9baf45ceb70e00c1ae7ae8e30f8003",
+  "created_at": "2026-12-13T14:59:12Z",
+  "manifest_version": 1,
+  "project_ids": [
+    "reg-commerce-policy",
+    "reg-release-notes"
+  ],
+  "retired_families": [],
+  "schema_version": "pqa-manifest-v1",
+  "source_document_ids": [
+    "reg-doc-abstain-v1",
+    "reg-doc-refund-policy-v1"
+  ],
+  "source_document_sha256s": [
+    "4db1e55ae14abc3069b2007e992eeaa1bc16150393a034367a92d61a5759185c",
+    "9c0405329514a4ec85c1684e42ec3c679e68bc2d22006df260f99d466fce7651"
+  ],
+  "split_kind": "REGRESSION"
+}
