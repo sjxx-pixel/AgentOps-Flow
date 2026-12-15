@@ -91,11 +91,11 @@ cd AgentOps-Flow
 
 以下截图直接采集自本机 Docker Compose + Jenkins 栈运行内置合成演示项目 [`order-support-agent`](examples/order-support-agent/README.md) 的真实界面：
 
-### 1. 流水线运行记录（`main` 通过 vs. `regressed-ai` 被质量门禁阻断）
-![流水线运行记录](docs/assets/screenshots/01-pipeline-runs.png)
-
-### 2. 确定性质量门禁策略
+### 1. 确定性质量门禁策略
 ![质量门禁策略](docs/assets/screenshots/02-quality-gate.png)
+
+### 2. 流水线运行记录（`main` 通过 vs. `regressed-ai` 被质量门禁阻断）
+![流水线运行记录](docs/assets/screenshots/01-pipeline-runs.png)
 
 ### 3. 版本对比与指标变化图表（`DIRECT` 可直接比较）
 ![版本对比](docs/assets/screenshots/03-version-comparison.png)
