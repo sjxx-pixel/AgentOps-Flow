@@ -92,16 +92,16 @@ On first run, the script creates `.env` from `.env.example`, generates independe
 Captured directly from the local Docker Compose + Jenkins stack running the synthetic [`order-support-agent`](examples/order-support-agent/README.md) demo:
 
 ### 1. Pipeline Runs — `main` Passed vs. `regressed-ai` Gate-Blocked
-![Pipeline Runs](docs/assets/screenshots/01-pipeline-runs.png)
+![Pipeline Runs](docs/assets/screenshots/01-pipeline-runs-en.png)
 
 ### 2. Deterministic Quality Gate Policy
-![Quality Gate Policy](docs/assets/screenshots/02-quality-gate.png)
+![Quality Gate Policy](docs/assets/screenshots/02-quality-gate-en.png)
 
 ### 3. Version Comparison — Direct Comparability & Metric Deltas
-![Version Comparison](docs/assets/screenshots/03-version-comparison.png)
+![Version Comparison](docs/assets/screenshots/03-version-comparison-en.png)
 
 ### 4. Controlled Deployment Environment & Approval Guard
-![Controlled Deployment](docs/assets/screenshots/04-deployments.png)
+![Controlled Deployment](docs/assets/screenshots/04-deployments-en.png)
 
 ---
 
