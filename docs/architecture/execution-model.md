@@ -28,7 +28,7 @@ Only the domain transition method may change `PipelineRun`. Each row enumerates 
 
 Jenkins status alone cannot determine a Gate Decision. Persist the immutable Gate Decision and the gate transition together. PASS admits delivery. SKIPPED requires an explicitly inapplicable or disabled evaluation under policy (and protected environments reject SKIPPED unless explicitly configured; planned hardening in `v1.4-A`, [ADR-0012](../decisions/0012-protected-delivery-and-executable-provenance.md)). WARNING follows the recorded policy. Gate Waiver creation, audit and transition to WAIVED share a transaction. Preserve original verdict and rule results.
 
-> **Planned `v1.4-B` Extension (Not Yet Implemented):** When low-confidence, high-variance, high-risk, or `UNKNOWN` required Judge outcomes trigger mandatory human review ([ADR-0008](../decisions/0008-two-level-judge-calibration-citations-and-uncertainty.md)), the run remains durably in `GATE_EVALUATING` across restarts without re-importing or re-dispatching, settling to `SUCCEEDED`/`GATE_BLOCKED` on adjudication or non-waivable `ERROR` on review timeout.
+> **`v1.4-B` Control-Plane Extension (Implemented at `fb906b9`):** When low-confidence, high-variance, high-risk, or `UNKNOWN` required Judge outcomes trigger mandatory human review ([ADR-0008](../decisions/0008-two-level-judge-calibration-citations-and-uncertainty.md)), the run remains durably in `GATE_EVALUATING` across restarts without re-importing or re-dispatching, settling to `SUCCEEDED`/`GATE_BLOCKED` on adjudication or non-waivable `ERROR` on review timeout.
 
 ### Jenkins observations
 
@@ -79,3 +79,62 @@ Reject a busy target even when human approval would be required. At dispatch, a 
 A Deployment Environment is unique on `(workspace_id, project_id, environment)`. Acquire by compare-and-swap (CAS) on that row's observed `version_no` and unowned state. Set `locked_by_release_id`, `locked_until` and increment `version_no` atomically with the Release transition. A competing deployment or Rollback receives 409 Conflict before any external mutation. Set a 60-second lease and renew every 20 seconds. Renew or clear only with matching owner and current version. Reacquire for a later Rollback after a healthy Release has relinquished ownership.
 
 Expiry initiates investigation. Check queue/build token, live target digest and active workers, then fence or confirm termination of the old execution before CAS-clearing the expired owner. If quiescence cannot be proved, keep the target unavailable. Check ownership before each mutation. Release the mutex after settled health or recovery outcome and confirmed cessation of side effects. Rollback changes the image within the same scoped Compose namespace and reuses the Deployment Environment's persistent volumes. Preserve volumes even when recovery fails.
+
+---
+
+## Planned `v1.5` local development runtime lifecycle (`DevelopmentRuntime`, [ADR-0013](../decisions/0013-local-dev-workspace-runtime-boundary.md))
+
+Local development runtimes are strictly distinct from `PipelineRun` and `Release` and grant zero delivery authority.
+
+```mermaid
+stateDiagram-v2
+  [*] --> STARTING
+  STARTING --> RUNNING
+  STARTING --> FAILED
+  STARTING --> UNKNOWN
+  RUNNING --> STOPPING
+  RUNNING --> EXITED
+  RUNNING --> UNKNOWN
+  STOPPING --> STOPPED
+  STOPPING --> UNKNOWN
+  UNKNOWN --> RUNNING
+  UNKNOWN --> EXITED
+  UNKNOWN --> STOPPED
+  FAILED --> [*]
+  STOPPED --> [*]
+  EXITED --> [*]
+```
+
+- **Separate Health State:** Track health independently as `UNKNOWN`, `HEALTHY`, or `UNHEALTHY` (a `RUNNING` process may be `UNHEALTHY`).
+- **Command & Lease Invariants:** Persist command intent, `Idempotency-Key`, `AuditEntry`, `client_run_token`, and physical host-scoped `PortLease` `(host_id, bind_address, port, protocol)` before signaling the companion. A restart creates a new `DevelopmentRuntime` attempt only after the prior owned instance reaches `STOPPED` or `EXITED`.
+- **Ownership & Reconciliation:** Bind each runtime to `(host_id, client_run_token, pid, process_start_time, os_group_handle)`. Never kill unrelated processes on port conflict; never hold the global `app/reconciliation.py` lock while awaiting a disconnected companion; resolve ambiguous outcomes via `client_run_token` lookup before clearing leases.
+
+## Planned `v1.6–v1.7` bounded agent workflow execution contract ([ADR-0016](../decisions/0016-agent-workflow-architecture-and-roadmap-realignment.md))
+
+```mermaid
+flowchart TD
+  A["Pre-Execution: Test Agent (Playbooks + Knowledge + History)\nprepares EvaluationCandidates"] --> B{"New / modified generated asset?"}
+  B -->|Yes| C["Mandatory human approval bound to content_sha256\n(evaluations/datasets.py:publish)"]
+  B -->|Existing approved DatasetVersion| D["Freeze immutable Evaluation Plan\n(commit, blueprint, dataset, Playbook/knowledge digests, policy)"]
+  C --> D
+  D --> E["Isolated execution\n(Jenkins CI/Eval · v1.6-B Dedicated Linux Verifier Worker handoff)"]
+  E --> F["Validate evidence, completion/expiry & deterministic metrics"]
+  F --> G{"Semantic Judge required?"}
+  G -->|No| I["Deterministic 5-state GateEngine"]
+  G -->|Yes| H["Single-pass semantic assessment\n(preserves configured trials & distinct metrics)"]
+  H --> I
+  I --> J{"Durable GateHumanReview required?"}
+  J -->|Yes| K["Pause in GATE_EVALUATING -> Adjudicate / Timeout"]
+  K --> L["Persist immutable GateDecision"]
+  J -->|No| L
+  L --> M{"Downstream Diagnostics & eligible failure +\nRepair opted-in + 1-attempt budget free?"}
+  M -->|No| N["Terminal"]
+  M -->|Yes| O["One RemediationProposal -> New REMEDIATION PipelineRun\n(cannot alter frozen datasets, Playbooks, rubrics, or gates)"]
+  O --> P["Isolated re-test & necessary assessment -> VERIFIED_PASS / VERIFIED_BLOCKED / FAILED"]
+  P --> Q["Terminal (Human disposition only)"]
+```
+
+- **Zero Backward Repair Edge on `PipelineRun`:** `pipelines/state_machine.py` remains untouched; automated repair always links a new `RemediationProposal` and separate `trigger_type="REMEDIATION"` child `PipelineRun`, preserving the original failed/blocked run and its `GateDecision` immutably.
+- **Async Verifier Worker Completion & Expiry (`v1.6-B`):** When `PLATFORM_ATTESTED` execution dispatches to the Dedicated Linux Verifier Worker, `pipelines/reconciler` must honor an explicit verifier completion/expiry deadline before falling through to missing-report `ERROR` so in-flight protected verification is never misclassified as missing evidence.
+- **Single-Pass Semantic Assessment (Enforced From First Semantic Workflow):** Bound to `(execution_id, case_key, observation_id, rubric_sha256, judge_fingerprint, evidence_digest, knowledge_snapshot_refs)`. Deterministic policy replay reuses persisted judgments without re-calling LLMs. Broader causal failure attribution stays downstream in `diagnostics` and never feeds back into the same Judge scoring pass. Multi-Judge debates, repeated re-judging of identical evidence, and multi-iteration repair loops are forbidden.
+- **Durable Single-Repair Budget (`v1.7`):** Keyed by `(workspace_id, source_pipeline_run_id)` with a unique constraint so restarts, retries, or distinct idempotency keys cannot authorize a second automated repair attempt. Missing-report/evaluator/calibration `ERROR` runs and pending `UNKNOWN` reviews are ineligible for automated repair.

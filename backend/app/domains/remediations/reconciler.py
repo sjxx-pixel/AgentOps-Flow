@@ -29,7 +29,7 @@ from app.domains.quality_gates.policy import evaluate_run_gate as evaluate_gate
 from app.domains.pipelines.journal import redactor_for
 from app.domains.pipelines.runs import create_run_intent, load_run, scoped
 from app.domains.pipelines.state_machine import FINISHED
-from app.domains.projects import load_project
+from app.domains.projects import load_project, require_git_binding
 from app.models import (
     EvalRun,
     GateWaiver,
@@ -92,7 +92,8 @@ def _generate(state: State, ctx: AccessContext, identifier: str) -> None:
         row.generation_started_at = utcnow()
         append(db, ctx, "remediation.generate", "remediation_proposal", row.id)
         project = load_project(db, ctx, row.project_id)
-        repo = RepoRef(project.repository_url, project.credential_id)
+        _, url, _ = require_git_binding(project)
+        repo = RepoRef(url, project.credential_id)
         base, paths = row.base_commit_sha, tuple(row.source_paths_json)
 
     git: RemediationGitProvider = state.remediation_git
@@ -167,9 +168,10 @@ def _link_run(
     repo: RepoRef,
 ) -> None:
     project = load_project(db, ctx, row.project_id, lock=True)
+    provider, url, _ = require_git_binding(project)
     if (
         project.status == "ARCHIVED"
-        or RepoRef(project.repository_url, project.credential_id) != repo
+        or RepoRef(url, project.credential_id) != repo
         or candidate.branch_name != row.proposal_branch
         or not FULL_SHA.fullmatch(candidate.commit_sha)
         or candidate.commit_sha == row.base_commit_sha
@@ -178,7 +180,7 @@ def _link_run(
             and row.candidate_commit_sha != candidate.commit_sha
         )
         or set(candidate.touched_files) != set(row.touched_files_json or ())
-        or (project.provider == "local") != bool(candidate.repo_path)
+        or (provider == "local") != bool(candidate.repo_path)
     ):
         raise ServiceError(409, "SOURCE_CHANGED", "Unexpected verification candidate")
     blueprint, policy = verification_inputs(db, ctx, row)
@@ -216,8 +218,9 @@ def _prepare(state: State, ctx: AccessContext, identifier: str) -> None:
             return
         verification_inputs(db, ctx, row)
         project = load_project(db, ctx, row.project_id)
-        repo = RepoRef(project.repository_url, project.credential_id)
-        local = project.provider == "local"
+        provider, url, _ = require_git_binding(project)
+        repo = RepoRef(url, project.credential_id)
+        local = provider == "local"
         token, commit = row.preparation_token, row.candidate_commit_sha
         base, branch = row.base_commit_sha, row.proposal_branch
         diff = checked_diff(row, redactor_for(state, ctx))

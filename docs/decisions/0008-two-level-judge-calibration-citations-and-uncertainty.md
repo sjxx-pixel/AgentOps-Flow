@@ -1,6 +1,6 @@
 # ADR 0008 — Two-level Judge calibration, citation verification triplet, and uncertainty
 
-**Status:** Accepted policy & statistical contract (`v1.4-B`); exact DB schema and UI wireframes **Proposed** (not yet implemented).
+**Status:** Accepted policy & statistical contract (`v1.4-B` Control Plane `JudgeCalibration`, 3-preset `CompiledGatePolicy`, 3-state `citations.py` with `EntailmentChecker` protocol, and durable `GateHumanReview` implemented at `fb906b9`, `Alembic 0007`). **Production qualification** remains strictly **`BLOCKED`** on `v1.6-B` Dedicated Linux Verifier Worker plus external `Wave Q3 (PQA-01–PQA-20)` & `V1–V6` ablation per [ADR 0016](0016-agent-workflow-architecture-and-roadmap-realignment.md).
 **Extends:** [ADR 0004](0004-deterministic-five-state-quality-gate.md) (strictly preserves the deterministic 5-state `GateEngine`).
 
 ## Context
@@ -26,7 +26,7 @@ Multi-trial sampling (`strict-v1`) reduces variance but cannot measure systemati
    - Mark insufficient denominators `INSUFFICIENT_EVIDENCE` (never pass merely because `k=0`; e.g., `k=0` needs `n >= 59` for `≤0.05` and `n >= 299` for `≤0.01`).
    - Deduplicate by business-case family; multi-trial sampling and cache clones never inflate independent sample count.
    - Bind qualification to `(judge_model, resolved_model_revision, scoring_prompt_sha256, rubric_sha256, sampling_decoding_params_sha256, calibration_dataset_version_id)` plus effective evidence/knowledge dependencies; any change marks calibration `INVALIDATED`.
-   - Separate the **Citation Verification Triplet**: (a) **Citation Existence**, (b) **Citation Integrity** (exact UTF-8 byte match), (c) **Citation Conclusion Support** (semantic entailment—never conflated with exact quote match; Judge cannot self-certify support).
+   - Separate the **Citation Verification Triplet**: (a) **Citation Existence**, (b) **Citation Integrity** (exact UTF-8 byte match), (c) **Citation Conclusion Support** (semantic entailment—never conflated with exact quote match; Judge cannot self-certify support). The existing `EntailmentChecker` `Protocol` (`backend/app/domains/evaluations/citations.py:32–35`) defaults to honest verbatim-or-`None` (`UNKNOWN`) behavior and remains an **optional candidate enhancement**, implemented only when empirical evidence establishes operational burden from non-verbatim `UNKNOWN` cases, acceptable false-support risk, reproducible calibration, acceptable cost/latency/egress, and satisfaction of generalization/ablation gates.
    - Uncalibrated Judges remain usable for exploratory analysis only.
    - High-risk scenarios never rely solely on LLM Judge.
    - Deterministic-only projects bypass Judge calibration completely.

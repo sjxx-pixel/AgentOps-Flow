@@ -21,7 +21,7 @@ from app.domains.diagnostics import (
 from app.domains.evaluations.dispatch import FULL_SHA, bound_version
 from app.domains.pipelines.runs import load_run, scoped
 from app.domains.pipelines.state_machine import FINISHED
-from app.domains.projects import load_project, require_operator
+from app.domains.projects import load_project, require_git_binding, require_operator
 from app.models import (
     DiagnosticReport,
     PipelineBlueprint,
@@ -234,6 +234,7 @@ class RemediationService:
         def create() -> RemediationProposal:
             report = report_for(self.db, ctx, diagnostic_report_id)
             run = load_run(self.db, ctx, report.pipeline_run_id)
+            require_git_binding(load_project(self.db, ctx, run.project_id))
             if not run.commit_sha or not FULL_SHA.fullmatch(run.commit_sha):
                 raise ServiceError(
                     422, "VALIDATION_ERROR", "Full source commit SHA required"
@@ -322,9 +323,10 @@ class RemediationService:
         def start() -> RemediationProposal:
             row = self._current(ctx, proposal_id, data.version_no)
             project = load_project(self.db, ctx, row.project_id)
+            provider, _, default_branch = require_git_binding(project)
             verification_inputs(self.db, ctx, row)
             checked_diff(row, self.redactor(ctx))
-            if project.provider == "local":
+            if provider == "local":
                 if data.branch or data.commit_sha:
                     raise ServiceError(
                         422,
@@ -335,7 +337,7 @@ class RemediationService:
                 if (
                     not data.commit_sha
                     or (data.branch is not None and data.branch != row.proposal_branch)
-                    or row.proposal_branch in {row.target_branch, project.default_branch}
+                    or row.proposal_branch in {row.target_branch, default_branch}
                 ):
                     raise ServiceError(
                         422,
@@ -363,10 +365,9 @@ class RemediationService:
                 raise _changed()
             redactor = self.redactor(ctx)
             checked_diff(row, redactor)
-            if (
-                data.review_only
-                and load_project(self.db, ctx, row.project_id).provider == "local"
-            ):
+            project = load_project(self.db, ctx, row.project_id)
+            provider, _, _ = require_git_binding(project)
+            if data.review_only and provider == "local":
                 raise ServiceError(
                     409, "VERIFICATION_REQUIRED", "Local changes require verification"
                 )

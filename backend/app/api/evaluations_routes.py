@@ -1,4 +1,5 @@
 from uuid import UUID
+from contextlib import nullcontext
 from typing import Annotated
 from fastapi import APIRouter, Depends, Header, Request, Response
 from app.core.errors import ServiceError
@@ -160,19 +161,20 @@ def create_eval_execution(
     )
     # Close read-only transaction before filesystem/artifact store I/O.
     db.rollback()
-    stored = execs.store_execution_inputs(
-        ctx, prepared, getattr(request.app.state, "artifacts", None)
-    )
-    issued = execs.persist_issued_execution(
-        db,
-        ctx,
-        prepared,
-        execution_mode=data.execution_mode,
-        verifier_key_id=verifier_key_id,
-        ttl_seconds=data.ttl_seconds,
-        stored_artifact=stored,
-    )
-    db.commit()
+    artifact_store = getattr(request.app.state, "artifacts", None)
+    pub_scope = getattr(artifact_store, "publishing_scope", None)
+    with pub_scope(ctx) if callable(pub_scope) else nullcontext():
+        stored = execs.store_execution_inputs(ctx, prepared, artifact_store)
+        issued = execs.persist_issued_execution(
+            db,
+            ctx,
+            prepared,
+            execution_mode=data.execution_mode,
+            verifier_key_id=verifier_key_id,
+            ttl_seconds=data.ttl_seconds,
+            stored_artifact=stored,
+        )
+        db.commit()
     base = EvalExecutionView.model_validate(issued.execution).model_dump()
     return IssuedExecutionView(
         **base,
@@ -253,16 +255,19 @@ def submit_attested_eval(
     ctx: Context,
     db: Database,
 ):
-    row = runs.import_attested_report(
-        db,
-        ctx,
-        str(execution_id),
-        raw,
-        redactor_for(request.app.state, ctx),
-        verifier_keys=getattr(request.app.state, "eval_verifier_keys", None),
-        artifact_store=getattr(request.app.state, "artifacts", None),
-    )
-    db.commit()
+    artifact_store = getattr(request.app.state, "artifacts", None)
+    pub_scope = getattr(artifact_store, "publishing_scope", None)
+    with pub_scope(ctx) if callable(pub_scope) else nullcontext():
+        row = runs.import_attested_report(
+            db,
+            ctx,
+            str(execution_id),
+            raw,
+            redactor_for(request.app.state, ctx),
+            verifier_keys=getattr(request.app.state, "eval_verifier_keys", None),
+            artifact_store=artifact_store,
+        )
+        db.commit()
     return run_view(db, ctx, row)
 
 

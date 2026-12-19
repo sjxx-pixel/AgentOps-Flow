@@ -1,15 +1,25 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  Activity, ArrowRight, Box, ChevronRight, Database, FolderPlus, GitBranch,
-  ListChecks, Plus, RefreshCw, Server, Settings2, Workflow,
+  Activity, ArrowRight, Box, ChevronRight, Database, FolderPlus, FolderSearch, GitBranch,
+  Laptop, ListChecks, Plus, RefreshCw, Server, Settings2, Workflow,
 } from 'lucide-vue-next'
 import { useWorkspaceRuns } from '../workspaceRuns'
 import { useApi } from '../api'
 import { useAction } from '../async'
-import { projectPath, runPath, type Dependency, type Project, type RunStatus } from '../contracts'
+import {
+  isLocalOnlyProject,
+  projectPath,
+  runPath,
+  type Dependency,
+  type DevelopmentHost,
+  type Project,
+  type ProjectLocalSummary,
+  type RunStatus,
+} from '../contracts'
 import { number, t, time } from '../i18n'
 import Failure from '../components/Failure.vue'
+import LocalDiscoveryDialog from '../components/LocalDiscoveryDialog.vue'
 import NewProjectDialog from '../components/NewProjectDialog.vue'
 import ProjectIcon from '../components/ProjectIcon.vue'
 import RunDistribution from '../components/RunDistribution.vue'
@@ -19,17 +29,36 @@ const api = useApi()
 const dependencies = useAction(), liveness = useAction()
 const health = ref<string>()
 const checks = ref<Dependency[]>()
+const localHosts = ref<DevelopmentHost[]>([])
+const localSummaries = ref<Record<string, ProjectLocalSummary>>({})
 const { projects, recent, byId, load, error, busy } = useWorkspaceRuns(10)
 const status = ref<RunStatus | ''>('')
 const dialog = ref(false)
+const discoveryOpen = ref(false)
 const refreshing = computed(() => busy.value || dependencies.busy.value || liveness.busy.value)
 watch(recent, rows => {
   if (!rows?.some(run => run.status === status.value)) status.value = ''
 })
+const activeProjects = computed(() => projects.value?.filter(project => project.status === 'ACTIVE') ?? [])
 const shortcuts = computed(() => {
-  const active = projects.value?.filter(project => project.status === 'ACTIVE') ?? []
-  const ids = new Set([...(recent.value ?? []).map(run => run.project_id), ...active.map(project => project.id)])
+  const ids = new Set([...(recent.value ?? []).map(run => run.project_id), ...activeProjects.value.map(project => project.id)])
   return Array.from(ids).map(id => byId.value.get(id)).filter((item): item is Project => item?.status === 'ACTIVE').slice(0, 3)
+})
+const localCockpit = computed(() => {
+  const activeIds = new Set(activeProjects.value.map(p => p.id))
+  const sums = Object.values(localSummaries.value).filter(s => activeIds.has(s.project_id))
+  const totalServices = sums.reduce((acc, s) => acc + s.total_services, 0)
+  const runningServices = sums.reduce((acc, s) => acc + s.running_services, 0)
+  const attention = sums.filter(s => ['FAILED', 'DEGRADED', 'UNKNOWN', 'NEEDS_CONFIRMATION'].includes(s.overall_status)).length
+  const onlineHosts = localHosts.value.filter(h => h.status === 'ONLINE').length
+  return {
+    hostsCount: localHosts.value.length,
+    onlineHosts,
+    totalServices,
+    runningServices,
+    attention,
+    hasLocalData: localHosts.value.length > 0 || sums.length > 0,
+  }
 })
 const statusOptions = computed(() => [...new Set(recent.value?.map(run => run.status))])
 const visible = computed(() => recent.value?.filter(run => !status.value || run.status === status.value))
@@ -43,6 +72,16 @@ function refresh(force = false) {
   void dependencies.run(async () => {
     checks.value = (await api.json<{ items: Dependency[] }>('/system/dependencies', { signal })).items
   })
+  void api.json<DevelopmentHost[]>('/local-workspace/hosts', { signal })
+    .then(rows => { localHosts.value = Array.isArray(rows) ? rows : [] })
+    .catch(() => { localHosts.value = [] })
+  void api.json<ProjectLocalSummary[]>('/local-workspace/projects/summary', { signal })
+    .then(rows => {
+      localSummaries.value = Array.isArray(rows)
+        ? Object.fromEntries(rows.map(s => [s.project_id, s]))
+        : {}
+    })
+    .catch(() => { localSummaries.value = {} })
   void load(force)
 }
 onMounted(() => refresh(false))
@@ -55,13 +94,19 @@ onBeforeUnmount(() => controller.abort())
       <h1>{{ t('Dashboard') }}</h1>
       <div class="toolbar">
         <el-button :loading="refreshing" @click="refresh(true)"><RefreshCw v-if="!refreshing" :size="15" />{{ t('Refresh') }}</el-button>
-        <el-button v-if="projects?.length !== 0" :disabled="busy" type="primary" @click="dialog = true"><Plus :size="17" />{{ t('New Project') }}</el-button>
+        <template v-if="projects?.length !== 0">
+          <el-button :disabled="busy" type="primary" @click="dialog = true"><Plus :size="17" />{{ t('New Project') }}</el-button>
+          <el-button :disabled="busy" @click="discoveryOpen = true"><FolderSearch :size="16" />{{ t('Discover Local Projects') }}</el-button>
+        </template>
       </div>
     </div>
     <Failure :error="error" />
-    <section v-if="projects?.length" class="project-strip">
+    <section v-if="activeProjects.length" class="project-strip">
       <div class="section-head">
-        <h2>{{ t('Workspace projects') }} <span class="count">{{ number(projects.length) }}</span></h2>
+        <div class="strip-heading">
+          <h2>{{ t('Active workspace projects') }} <span class="count">{{ number(activeProjects.length) }}</span></h2>
+          <span v-if="activeProjects.length > 3" class="meta">{{ t('Showing latest 3 active projects') }}</span>
+        </div>
         <RouterLink to="/projects" class="nav-btn nav-btn--subtle nav-btn--sm">{{ t('View all') }} <ArrowRight :size="14" /></RouterLink>
       </div>
       <div v-if="shortcuts.length" class="shortcuts">
@@ -70,11 +115,23 @@ onBeforeUnmount(() => controller.abort())
             <ProjectIcon :provider="project.provider" />
             <div>
               <strong :title="project.name">{{ project.name }}</strong>
-              <span><GitBranch :size="13" /> {{ project.default_branch }}</span>
+              <span v-if="isLocalOnlyProject(project)">
+                <Laptop :size="13" /> {{ t('Local Project') }}
+                <template v-if="localSummaries[project.id]">
+                  · {{ localSummaries[project.id].running_services }}/{{ localSummaries[project.id].total_services }} {{ t('Services running') }}
+                </template>
+              </span>
+              <span v-else><GitBranch :size="13" /> {{ project.default_branch }}</span>
             </div>
+            <Status v-if="localSummaries[project.id]" :value="localSummaries[project.id].overall_status" />
             <ChevronRight :size="16" />
           </RouterLink>
-          <div class="shortcut-links">
+          <div v-if="isLocalOnlyProject(project)" class="shortcut-links">
+            <RouterLink :to="projectPath(project.id)" :aria-label="t('Open Local Workbench') + ' · ' + project.name">
+              <Laptop :size="15" /><span>{{ t('Open Local Workbench') }}</span><small>{{ t('Local') }}</small>
+            </RouterLink>
+          </div>
+          <div v-else class="shortcut-links">
             <RouterLink :to="projectPath(project.id) + '/runs'" :aria-label="t('Pipeline Runs') + ' · ' + project.name">
               <ListChecks :size="15" /><span>{{ t('Pipeline Runs') }}</span><small>{{ t('Runs') }}</small>
             </RouterLink>
@@ -86,11 +143,14 @@ onBeforeUnmount(() => controller.abort())
       </div>
     </section>
     <div class="overview-grid">
-      <section v-if="projects?.length === 0" class="panel welcome">
+      <section v-if="projects?.length === 0" class="panel welcome" data-testid="dashboard-empty-welcome">
         <div class="empty-icon"><FolderPlus :size="28" /></div>
         <h2>{{ t('Connect your first project') }}</h2>
-        <p class="meta">{{ t('Register a Git repository to configure a pipeline and track runs here.') }}</p>
-        <el-button type="primary" @click="dialog = true"><Plus :size="16" />{{ t('New Project') }}</el-button>
+        <p class="meta">{{ t('Register a Git repository or discover a local project to configure pipelines, run local services, and track runs here.') }}</p>
+        <div class="toolbar welcome-actions">
+          <el-button type="primary" @click="dialog = true"><Plus :size="16" />{{ t('New Project') }}</el-button>
+          <el-button @click="discoveryOpen = true"><FolderSearch :size="16" />{{ t('Discover Local Projects') }}</el-button>
+        </div>
       </section>
       <section v-else v-loading="busy && !recent" class="panel recent-panel">
         <div class="section-head">
@@ -107,7 +167,7 @@ onBeforeUnmount(() => controller.abort())
           <div class="empty-icon"><Workflow :size="26" /></div>
           <strong>{{ t('No Pipeline Runs yet') }}</strong>
           <p class="meta">{{ t('Set up a pipeline, then trigger a run from the project.') }}</p>
-          <RouterLink v-if="shortcuts.length === 1" :to="projectPath(shortcuts[0].id) + '/pipeline'">{{ t('Configure pipeline') }} <ArrowRight :size="15" /></RouterLink>
+          <RouterLink v-if="shortcuts.length === 1 && !isLocalOnlyProject(shortcuts[0])" :to="projectPath(shortcuts[0].id) + '/pipeline'">{{ t('Configure pipeline') }} <ArrowRight :size="15" /></RouterLink>
           <RouterLink v-else to="/projects">{{ t('Projects') }} <ArrowRight :size="15" /></RouterLink>
         </div>
         <RouterLink v-for="run in visible" :key="run.id" class="run-row" :to="runPath(run.id)">
@@ -124,6 +184,27 @@ onBeforeUnmount(() => controller.abort())
       </section>
       <div class="summary">
         <RunDistribution v-if="recent?.length" v-model="status" :runs="recent" />
+        <section v-if="localCockpit.hasLocalData" class="panel local-cockpit" data-testid="local-cockpit-summary">
+          <div class="section-head">
+            <h2><Laptop :size="16" /> {{ t('Local Dev Status') }}</h2>
+          </div>
+          <div class="dependency">
+            <Server :size="16" />{{ t('Online Hosts') }}
+            <span class="cockpit-val">{{ localCockpit.onlineHosts }} / {{ localCockpit.hostsCount }}</span>
+          </div>
+          <div class="dependency">
+            <Activity :size="16" />{{ t('Running Services') }}
+            <span class="cockpit-val">{{ localCockpit.runningServices }} / {{ localCockpit.totalServices }}</span>
+          </div>
+          <div v-if="localCockpit.attention > 0" class="dependency">
+            <Box :size="16" />{{ t('Attention Needed') }}
+            <Status value="WARNING" />
+          </div>
+          <div v-for="h in localHosts.slice(0, 3)" :key="h.id" class="dependency">
+            <Laptop :size="15" />{{ h.name }}
+            <Status :value="h.status" />
+          </div>
+        </section>
         <section v-loading="dependencies.busy.value && !checks" class="panel system-status">
           <div class="section-head">
             <h2>{{ t('System status') }}</h2>
@@ -146,12 +227,16 @@ onBeforeUnmount(() => controller.abort())
       </div>
     </div>
     <NewProjectDialog v-model="dialog" @created="refresh(true)" />
+    <LocalDiscoveryDialog v-model="discoveryOpen" :existing-projects="projects ?? []" @registered="refresh(true)" />
   </section>
 </template>
 
 <style scoped>
 .overview { gap: 24px; }
 .project-strip .section-head { margin-bottom: 13px; }
+.strip-heading { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.local-cockpit h2 { display: inline-flex; align-items: center; gap: 7px; }
+.cockpit-val { margin-left: auto; font-weight: 650; font-variant-numeric: tabular-nums; color: var(--ink); }
 .count {
   display: inline-block;
   padding: 1px 7px;
@@ -213,8 +298,8 @@ onBeforeUnmount(() => controller.abort())
 .run-row:hover { background: var(--canvas); text-decoration: none; color: var(--accent); }
 .no-runs, .welcome { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px; justify-content: center; min-height: 235px; }
 .welcome { align-self: stretch; padding-block: 46px; }
-.welcome p, .no-runs p { max-width: 340px; }
-.welcome button { margin-top: 10px; }
+.welcome p, .no-runs p { max-width: 380px; }
+.welcome-actions { margin-top: 10px; justify-content: center; flex-wrap: wrap; }
 .empty-icon { display: grid; place-items: center; width: 52px; height: 52px; border-radius: 15px; background: var(--active); color: var(--accent); margin-bottom: 6px; }
 
 @media (width <= 1300px) {

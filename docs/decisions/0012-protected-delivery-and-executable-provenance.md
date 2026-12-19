@@ -1,6 +1,6 @@
 # ADR 0012 — Protected delivery admission and executable provenance
 
-**Status:** Accepted for `v1.4-A` Control Plane security hardening; `v1.4-B` executable build attestation (`sut_artifact_sha256` end-to-end) **Proposed**.
+**Status:** Accepted and audited for `v1.4-A` Control Plane security hardening (`0e2d7d8`, `AC46–AC53`); `v1.4-B` partial `sut_artifact_sha256` binding implemented at `fb906b9`, with end-to-end build-once-evaluate-same-identity executable provenance consolidated under **`v1.6-B` (`P11-C`)** per [ADR 0016](0016-agent-workflow-architecture-and-roadmap-realignment.md).
 **Extends:** [ADR 0004](0004-deterministic-five-state-quality-gate.md), [ADR 0006](0006-repo-compose-ssh-delivery-and-webhooks.md).
 
 ## Context
@@ -21,8 +21,8 @@ Post-`v1.3` source auditing verified critical gaps between AgentOpsFlow's docume
    - Require exact SHA-256 byte equality between downloaded OCI manifest bytes and the pinned digest (annotations may confirm metadata, never substitute for content hash). Ensure stored Artifact hash, bytes, and `storage_key` are identical.
    - Freeze an immutable `authorization_snapshot_sha256` & `environment_config_sha256` on `Release` creation/approval and re-verify full delivery gate eligibility and snapshot equality immediately before `DeploymentProvider.start()` dispatch.
    - Enforce canonical request-digest comparison on webhook idempotency replays and bind `PipelineRun` to its dispatched controller identity while separating deterministic permanent report errors (`ReportTooLarge`/malformed) from transient `CIUnavailable` retries.
-3. **Evaluated Executable Binding (`v1.4-B`, Proposed)**:
-   - Bind `sut_artifact_sha256` across protected `EvalRun` and `Release` (for both `MANAGED_IMAGE` and locked `REPO_COMPOSE` manifests) so post-evaluation image or dependency rebuild drift blocks protected delivery even when `commit_sha` is unchanged.
+3. **Evaluated Executable Binding (`v1.6-B / P11-C`, Consolidated from `v1.4-B` Stage 1)**:
+   - Bind `sut_artifact_sha256` across protected `EvalRun` and `Release` under a demonstrable **build-once, evaluate-by-immutable-identity, release-the-same-identity** contract (resolving the current `declarative_Jenkinsfile.j2` `eval -> build_image` ordering and `image.oci` vs `aof-image-manifest.json` handoff gap, and requiring locked executable evidence beyond recipe-only hashes for protected `REPO_COMPOSE`) so post-evaluation image or dependency rebuild drift blocks protected delivery even when `commit_sha` is unchanged. Keep ordinary verified `REPO_COMPOSE` delivery unaffected.
 
 ## Consequences
 

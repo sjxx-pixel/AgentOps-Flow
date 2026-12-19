@@ -9,7 +9,7 @@ import {
   activeSection,
   navigation,
   projectSectionPath,
-  projectSections,
+  projectSectionsFor,
 } from '../navigation'
 import { useProjectContext } from '../projectContext'
 
@@ -21,7 +21,9 @@ const ctx = useProjectContext()
 
 const activeWorkspace = computed(() => activeSection(route.path))
 const activeStep = computed(() => activeProjectSection(route.path))
+const sidebarProjects = computed(() => ctx.activeProjects)
 const currentProjectId = computed(() => ctx.resolvedId)
+const visibleProjectSections = computed(() => projectSectionsFor(ctx.activeProject))
 const workspaceGroups = computed(() => navigation.slice(0, -1))
 const bottomGroup = computed(() => navigation[navigation.length - 1])
 
@@ -57,14 +59,16 @@ function switchProject(nextId: string) {
 
       <div class="nav-group project-workbench">
         <div class="nav-label">{{ t('Current Project') }}</div>
-        <div v-if="ctx.projects.length" class="sidebar-project-picker">
+        <div v-if="sidebarProjects.length" class="sidebar-project-picker">
           <el-select :model-value="currentProjectId" size="small" filterable :placeholder="t('Select a Project')"
             :aria-label="t('Current Project')" @change="switchProject">
-            <el-option v-for="item in ctx.projects" :key="item.id" :label="item.name" :value="item.id" />
+            <el-option v-for="item in sidebarProjects" :key="item.id"
+              :label="item.name"
+              :value="item.id" />
           </el-select>
         </div>
-        <template v-if="currentProjectId">
-          <RouterLink v-for="(section, index) in projectSections" :key="section.key"
+        <template v-if="currentProjectId && sidebarProjects.length">
+          <RouterLink v-for="(section, index) in visibleProjectSections" :key="section.key"
             :to="projectSectionPath(currentProjectId, section.key)"
             :class="{ selected: activeStep === section.key }"
             :title="`${index + 1}. ${t(section.title)}`"
@@ -74,8 +78,8 @@ function switchProject(nextId: string) {
             <span class="workbench-label"><small class="workbench-step">{{ index + 1 }}</small>{{ t(section.title) }}</span>
           </RouterLink>
         </template>
-        <RouterLink v-else to="/projects" class="sidebar-empty-project" :title="t('Connect a project')" @click="$emit('navigate')">
-          <FolderPlus :size="17" /><span>{{ t('Connect a project') }}</span>
+        <RouterLink v-else to="/projects" class="sidebar-empty-project" :title="t('New or Discover Project')" @click="$emit('navigate')">
+          <FolderPlus :size="17" /><span>{{ t('New or Discover Project') }}</span>
         </RouterLink>
       </div>
 

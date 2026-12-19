@@ -21,7 +21,7 @@ select = ["E4", "E7", "E9", "F", "B", "C901"]
 max-complexity = 15
 
 [tool.ruff.lint.per-file-ignores]
-# Tracked legacy complexity baseline for existing pre-refactoring modules.
+# Tracked legacy complexity baseline (see docs/architecture/code-health-and-architecture-review.md).
 # New modules and all other existing files are strictly held to C901 <= 15; burn down these
 # entries opportunistically when modifying the underlying modules.
 "app/adapters/deploy/compose_guard.py" = ["C901"]

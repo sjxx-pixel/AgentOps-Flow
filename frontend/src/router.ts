@@ -23,7 +23,8 @@ export function makeRouter(pinia: Pinia) {
       { path: '/login', component: () => import('./pages/Login.vue') },
       { path: '/', component: () => import('./pages/Dashboard.vue') },
       { path: '/runs', component: () => import('./pages/WorkspaceRuns.vue') },
-      { path: '/projects', component: () => import('./pages/Projects.vue') },
+      { path: '/projects', component: () => import('./pages/Projects.vue'), props: { viewMode: 'active' } },
+      { path: '/archived-projects', component: () => import('./pages/Projects.vue'), props: { viewMode: 'archived' } },
       { path: '/projects/:id', component: () => import('./pages/ProjectDetail.vue'), props: true },
       { path: '/projects/:id/pipeline', component: () => import('./pages/Pipeline.vue'), props: true },
       { path: '/projects/:id/quality-gate', component: () => import('./pages/QualityGates.vue'), props: true },
@@ -70,7 +71,10 @@ export function makeRouter(pinia: Pinia) {
     const ctx = useProjectContext(pinia)
     const routeProjectId = projectIdFromPath(to.path)
     if (routeProjectId) {
-      ctx.setActive(routeProjectId)
+      const known = ctx.projects.find(item => item.id === routeProjectId)
+      if (!known || known.status === 'ACTIVE') {
+        ctx.setActive(routeProjectId)
+      }
       return true
     }
     const legacySection = legacySectionRoutes[to.path]

@@ -9,6 +9,21 @@ from .base import Base, OwnedRow, Versioned, UTCDateTime, constraint_name
 class Project(Versioned, OwnedRow, Base):
     __tablename__ = "projects"
     __table_args__ = (
+        sa.CheckConstraint(
+            "(provider IS NULL AND repository_url IS NULL AND default_branch IS NULL) OR "
+            "(provider IS NOT NULL AND repository_url IS NOT NULL AND default_branch IS NOT NULL)",
+            name=constraint_name("ck_projects_git_binding_all_or_none"),
+        ),
+        sa.CheckConstraint(
+            "provider IS NOT NULL OR "
+            "(credential_id IS NULL AND webhook_credential_id IS NULL AND webhook_branch_filter IS NULL AND webhook_blueprint_id IS NULL AND auto_deploy_environment_id IS NULL)",
+            name=constraint_name("ck_projects_local_only_no_git_links"),
+        ),
+        sa.CheckConstraint(
+            "provider IS NULL OR "
+            "provider IN ('github', 'gitee', 'local')",
+            name=constraint_name("ck_projects_provider_values"),
+        ),
         sa.UniqueConstraint(
             "workspace_id", "id", name=constraint_name("uq_projects_workspace_id_id")
         ),
@@ -63,9 +78,9 @@ class Project(Versioned, OwnedRow, Base):
     status: Mapped[str] = mapped_column(
         sa.String(16), nullable=False, server_default="ACTIVE"
     )
-    provider: Mapped[str] = mapped_column(sa.String(40), nullable=False)
-    repository_url: Mapped[str] = mapped_column(sa.Text(), nullable=False)
-    default_branch: Mapped[str] = mapped_column(sa.String(255), nullable=False)
+    provider: Mapped[str | None] = mapped_column(sa.String(40), nullable=True)
+    repository_url: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    default_branch: Mapped[str | None] = mapped_column(sa.String(255), nullable=True)
     credential_id: Mapped[str | None] = mapped_column(sa.String(36), nullable=True)
     webhook_credential_id: Mapped[str | None] = mapped_column(
         sa.String(36), nullable=True

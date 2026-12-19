@@ -1,111 +1,271 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { Archive, ArchiveRestore, GitBranch, ListChecks, Plus, RefreshCw, Search, Workflow } from 'lucide-vue-next'
+import { useRoute, useRouter } from 'vue-router'
+import {
+  Archive, ArchiveRestore, FolderSearch, GitBranch, Laptop, ListChecks, Plus,
+  RefreshCw, Search, Trash2, Workflow,
+} from 'lucide-vue-next'
 import { useApi } from '../api'
 import { useAction } from '../async'
-import { projectPath, type Project } from '../contracts'
+import {
+  isLocalOnlyProject,
+  projectPath,
+  type LocalProjectBinding,
+  type Project,
+  type ProjectDeletionResult,
+  type ProjectLocalSummary,
+} from '../contracts'
 import { t } from '../i18n'
 import { matchesProject } from '../navigation'
 import { useProjectContext } from '../projectContext'
 import Failure from '../components/Failure.vue'
+import LocalDiscoveryDialog from '../components/LocalDiscoveryDialog.vue'
 import NewProjectDialog from '../components/NewProjectDialog.vue'
 import Pager from '../components/Pager.vue'
+import ProjectDeleteDialog from '../components/ProjectDeleteDialog.vue'
 import ProjectIcon from '../components/ProjectIcon.vue'
 import Status from '../components/Status.vue'
 
+const props = withDefaults(defineProps<{ viewMode?: 'active' | 'archived' }>(), {
+  viewMode: 'active',
+})
+
 const api = useApi()
+const route = useRoute()
+const router = useRouter()
 const projectContext = useProjectContext()
 const listing = useAction(), update = useAction()
 const data = ref<Project[]>()
+const localSummaries = ref<Record<string, ProjectLocalSummary>>({})
+const bindingsByProject = ref<Record<string, LocalProjectBinding[]>>({})
 const page = ref(1), size = 20
-const status = ref(''), query = ref('')
-const dialog = ref(false)
-const archiving = ref<Project>()
-const filtered = computed(() => data.value?.filter(project =>
-  (!status.value || project.status === status.value) && matchesProject(project, query.value)) ?? [])
+const query = ref('')
+const dialog = ref(false), discoveryOpen = ref(false)
+const archiving = ref<Project>(), restoring = ref<Project>()
+const deleteTarget = ref<Project | null>(null), deleteOpen = ref(false)
+const deletionNotice = ref('')
+
+const isArchivedView = computed(() => props.viewMode === 'archived')
+const targetStatus = computed(() => (isArchivedView.value ? 'ARCHIVED' : 'ACTIVE'))
+
+const filtered = computed(() =>
+  data.value?.filter(project =>
+    project.status === targetStatus.value && matchesProject(project, query.value),
+  ) ?? [],
+)
 const rows = computed(() => filtered.value.slice((page.value - 1) * size, page.value * size))
+
 function load(force = false) {
   return listing.run(async () => {
     data.value = await projectContext.loadProjects(api, { force })
+    const needLocal = isArchivedView.value || data.value?.some(p => isLocalOnlyProject(p))
+    if (needLocal) {
+      const [sums, bindings] = await Promise.all([
+        api.json<ProjectLocalSummary[]>('/local-workspace/projects/summary').catch(() => []),
+        api.json<LocalProjectBinding[]>('/local-workspace/bindings').catch(() => []),
+      ])
+      localSummaries.value = Array.isArray(sums)
+        ? Object.fromEntries(sums.map(s => [s.project_id, s]))
+        : {}
+      const grouped: Record<string, LocalProjectBinding[]> = {}
+      if (Array.isArray(bindings)) {
+        for (const b of bindings) {
+          ;(grouped[b.project_id] ??= []).push(b)
+        }
+      }
+      bindingsByProject.value = grouped
+    }
     page.value = Math.min(page.value, Math.max(1, Math.ceil(filtered.value.length / size)))
   })
 }
-onMounted(() => void load(false))
-watch([query, status], () => { page.value = 1 })
+
+onMounted(() => {
+  void load(false)
+  if (!isArchivedView.value && route.query.discover === '1') discoveryOpen.value = true
+})
+
+watch([query, () => props.viewMode], () => {
+  page.value = 1
+  deletionNotice.value = ''
+})
+
 function resetFilters() {
-  query.value = status.value = ''
+  query.value = ''
   page.value = 1
 }
+
 function created() {
   resetFilters()
   void load(true)
 }
+
 function requestStatusChange(project: Project) {
   update.error.value = undefined
   if (project.status === 'ACTIVE') archiving.value = project
-  else void toggle(project)
+  else restoring.value = project
 }
+
 function toggle(project: Project) {
   return update.run(async () => {
-    await api.json<Project>(projectPath(project.id), { method: 'PATCH',
-      body: { version_no: project.version_no, status: project.status === 'ACTIVE' ? 'ARCHIVED' : 'ACTIVE' } })
+    const nextStatus = project.status === 'ACTIVE' ? 'ARCHIVED' : 'ACTIVE'
+    const updated = await api.json<Project>(projectPath(project.id), {
+      method: 'PATCH',
+      body: { version_no: project.version_no, status: nextStatus },
+    })
+    projectContext.rememberProject(updated)
     archiving.value = undefined
+    restoring.value = undefined
     await load(true)
   })
+}
+
+function openDelete(project: Project) {
+  deletionNotice.value = ''
+  deleteTarget.value = project
+  deleteOpen.value = true
+}
+
+function onDeleted(res: ProjectDeletionResult) {
+  deletionNotice.value = res.artifact_cleanup.failed > 0
+    ? t('Project deleted, but some artifact files failed to unlink on disk.')
+    : t('Project deleted successfully.')
+  deleteTarget.value = null
+  void load(true)
+}
+
+function openArchivedPage() {
+  void router.push('/archived-projects')
 }
 </script>
 
 <template>
   <section class="page">
     <div class="page-head">
-      <h1>{{ t('Projects') }}</h1>
-      <el-button type="primary" :disabled="listing.busy.value" @click="dialog = true"><Plus :size="17" />{{ t('New Project') }}</el-button>
+      <div>
+        <h1>{{ t(isArchivedView ? 'Archived Projects' : 'Projects') }}</h1>
+        <p v-if="isArchivedView" class="meta">
+          {{ t('Archived projects are read-only and excluded from daily workspace selectors. Restore a project to resume work or permanently delete it to free its local directory.') }}
+        </p>
+      </div>
+      <div class="toolbar">
+        <template v-if="!isArchivedView">
+          <el-button type="primary" :disabled="listing.busy.value" @click="dialog = true"><Plus :size="17" />{{ t('New Project') }}</el-button>
+          <el-button :disabled="listing.busy.value" @click="discoveryOpen = true"><FolderSearch :size="16" />{{ t('Discover Local Projects') }}</el-button>
+        </template>
+        <RouterLink v-else to="/projects" class="nav-btn nav-btn--subtle">{{ t('Active Projects') }}</RouterLink>
+      </div>
     </div>
+
     <section class="panel project-list" v-loading="listing.busy.value && !data">
       <div class="section-head">
         <div class="filters">
           <el-input v-model="query" clearable :prefix-icon="Search" :placeholder="t('Search name, slug or repository')"
             :aria-label="t('Search name, slug or repository')" />
-          <el-select v-model="status" :aria-label="t('Status')" :placeholder="t('All statuses')">
-            <el-option :label="t('All statuses')" value="" />
-            <el-option v-for="value in ['ACTIVE', 'ARCHIVED']" :key="value" :label="t(value)" :value="value" />
-          </el-select>
         </div>
-        <el-button :loading="listing.busy.value" :disabled="update.busy.value" @click="load(true)">
-          <RefreshCw v-if="!listing.busy.value" :size="15" />{{ t('Refresh') }}
-        </el-button>
+        <div class="toolbar">
+          <el-button
+            v-if="!isArchivedView && projectContext.archivedProjects.length"
+            text
+            size="small"
+            @click="openArchivedPage"
+          >
+            <Archive :size="14" />{{ t('Archived Projects') }} ({{ projectContext.archivedProjects.length }})
+          </el-button>
+          <el-button :loading="listing.busy.value" :disabled="update.busy.value" @click="load(true)">
+            <RefreshCw v-if="!listing.busy.value" :size="15" />{{ t('Refresh') }}
+          </el-button>
+        </div>
       </div>
-      <Failure :error="listing.error.value || (archiving ? undefined : update.error.value)" />
+
+      <Failure :error="listing.error.value || (archiving || restoring ? undefined : update.error.value)" />
+      <el-alert v-if="deletionNotice" type="success" :title="deletionNotice" show-icon closable @close="deletionNotice = ''" />
+
       <div v-if="data && !rows.length" class="empty">
-        {{ t('No projects found') }}
-        <el-button v-if="query || status" link type="primary" @click="resetFilters">{{ t('Clear filters') }}</el-button>
+        <p>{{ t(isArchivedView && !query ? 'No archived projects' : 'No projects found') }}</p>
+        <div class="toolbar">
+          <el-button v-if="query" link type="primary" @click="resetFilters">{{ t('Clear filters') }}</el-button>
+          <template v-else-if="!isArchivedView">
+            <el-button type="primary" size="small" @click="dialog = true"><Plus :size="15" />{{ t('New Project') }}</el-button>
+            <el-button size="small" @click="discoveryOpen = true"><FolderSearch :size="15" />{{ t('Discover Local Projects') }}</el-button>
+          </template>
+        </div>
       </div>
-      <article v-for="row in rows" :key="row.id" class="project-row">
+
+      <article v-for="row in rows" :key="row.id" class="project-row" :data-testid="'project-row-' + row.slug">
         <ProjectIcon :provider="row.provider" />
         <div class="project-name">
           <RouterLink :to="projectPath(row.id)">{{ row.name }}</RouterLink>
           <div class="meta">{{ row.slug }}</div>
         </div>
         <div class="repo">
-          <div><GitBranch :size="14" /> {{ row.default_branch }}</div>
-          <div class="meta" :title="row.repository_url">{{ t(row.provider) }} · {{ row.repository_url }}</div>
+          <template v-if="isLocalOnlyProject(row)">
+            <div><Laptop :size="14" /> {{ t('Local Project') }}</div>
+            <div v-if="localSummaries[row.id]" class="meta">
+              {{ localSummaries[row.id].running_services }}/{{ localSummaries[row.id].total_services }} {{ t('Services running') }}
+              <template v-if="localSummaries[row.id].active_endpoints.length">
+                · {{ localSummaries[row.id].active_endpoints.join(', ') }}
+              </template>
+            </div>
+            <div v-if="bindingsByProject[row.id]?.length" class="meta">
+              {{ t('Local Binding') }}:
+              <code>{{ bindingsByProject[row.id].map(b => b.relative_path).join(', ') }}</code>
+            </div>
+            <div v-else-if="!localSummaries[row.id]" class="meta">{{ t('No local binding') }}</div>
+          </template>
+          <template v-else>
+            <div><GitBranch :size="14" /> {{ row.default_branch }}</div>
+            <div class="meta" :title="row.repository_url ?? ''">{{ t(row.provider ?? 'local') }} · {{ row.repository_url }}</div>
+            <div v-if="bindingsByProject[row.id]?.length" class="meta">
+              {{ t('Local Binding') }}: <code>{{ bindingsByProject[row.id].map(b => b.relative_path).join(', ') }}</code>
+            </div>
+          </template>
+          <div v-if="localSummaries[row.id]" class="local-pill-row">
+            <Status :value="localSummaries[row.id].overall_status" />
+          </div>
         </div>
         <Status :value="row.status" />
         <div class="actions">
-          <RouterLink :to="projectPath(row.id) + '/runs'" class="nav-btn nav-btn--subtle nav-btn--sm"><ListChecks :size="15" />{{ t('View runs') }}</RouterLink>
-          <RouterLink :to="projectPath(row.id) + '/pipeline'" class="icon-button"
-            :title="t('Pipeline Designer')" :aria-label="t('Pipeline Designer') + ' · ' + row.name"><Workflow /></RouterLink>
-          <button class="icon-button" type="button" :disabled="listing.busy.value || update.busy.value"
-            :title="t(row.status === 'ACTIVE' ? 'Archive' : 'Restore')"
-            :aria-label="t(row.status === 'ACTIVE' ? 'Archive' : 'Restore') + ' · ' + row.name"
-            @click="requestStatusChange(row)">
-            <component :is="row.status === 'ACTIVE' ? Archive : ArchiveRestore" />
+          <template v-if="!isArchivedView">
+            <RouterLink v-if="isLocalOnlyProject(row)" :to="projectPath(row.id)" class="nav-btn nav-btn--subtle nav-btn--sm">
+              <Laptop :size="15" />{{ t('Open Local Workbench') }}
+            </RouterLink>
+            <template v-else>
+              <RouterLink :to="projectPath(row.id) + '/runs'" class="nav-btn nav-btn--subtle nav-btn--sm">
+                <ListChecks :size="15" />{{ t('View runs') }}
+              </RouterLink>
+              <RouterLink :to="projectPath(row.id) + '/pipeline'" class="icon-button"
+                :title="t('Pipeline Designer')" :aria-label="t('Pipeline Designer') + ' · ' + row.name">
+                <Workflow />
+              </RouterLink>
+            </template>
+            <button class="icon-button" type="button" :disabled="listing.busy.value || update.busy.value"
+              :title="t('Archive')" :aria-label="t('Archive') + ' · ' + row.name"
+              @click="requestStatusChange(row)">
+              <Archive />
+            </button>
+          </template>
+          <template v-else>
+            <el-button size="small" type="primary" plain :disabled="listing.busy.value || update.busy.value"
+              @click="requestStatusChange(row)">
+              <ArchiveRestore :size="14" />{{ t('Restore') }}
+            </el-button>
+          </template>
+          <button class="icon-button danger-icon" type="button"
+            :data-testid="'delete-project-' + row.slug"
+            :disabled="listing.busy.value || update.busy.value"
+            :title="t('Delete Project')" :aria-label="t('Delete Project') + ' · ' + row.name"
+            @click="openDelete(row)">
+            <Trash2 />
           </button>
         </div>
       </article>
       <Pager :page="page" :size="size" :total="filtered.length" :busy="listing.busy.value || update.busy.value" @change="page = $event" />
     </section>
-    <NewProjectDialog v-model="dialog" @created="created" />
+
+    <NewProjectDialog v-if="!isArchivedView" v-model="dialog" @created="created" />
+    <LocalDiscoveryDialog v-if="!isArchivedView" v-model="discoveryOpen" :existing-projects="data ?? []" @registered="created" />
+    <ProjectDeleteDialog v-model="deleteOpen" :project="deleteTarget" @deleted="onDeleted" />
+
     <el-dialog :model-value="!!archiving" :title="t('Archive') + ' · ' + (archiving?.name ?? '')" width="440px"
       :close-on-click-modal="false" :close-on-press-escape="!update.busy.value" :show-close="!update.busy.value"
       @close="archiving = undefined">
@@ -114,7 +274,20 @@ function toggle(project: Project) {
       <template #footer>
         <div class="toolbar actions">
           <el-button :disabled="update.busy.value" @click="archiving = undefined">{{ t('Cancel') }}</el-button>
-          <el-button type="danger" :loading="update.busy.value" @click="archiving && toggle(archiving)">{{ t('Archive') }}</el-button>
+          <el-button type="warning" :loading="update.busy.value" @click="archiving && toggle(archiving)">{{ t('Archive') }}</el-button>
+        </div>
+      </template>
+    </el-dialog>
+
+    <el-dialog :model-value="!!restoring" :title="t('Restore Project') + ' · ' + (restoring?.name ?? '')" width="440px"
+      :close-on-click-modal="false" :close-on-press-escape="!update.busy.value" :show-close="!update.busy.value"
+      @close="restoring = undefined">
+      <p>{{ t('Restore this archived project to resume daily operations? Original project ID, directory bindings, and history will be preserved.') }}</p>
+      <Failure :error="update.error.value" />
+      <template #footer>
+        <div class="toolbar actions">
+          <el-button :disabled="update.busy.value" @click="restoring = undefined">{{ t('Cancel') }}</el-button>
+          <el-button type="primary" :loading="update.busy.value" @click="restoring && toggle(restoring)">{{ t('Restore Project') }}</el-button>
         </div>
       </template>
     </el-dialog>
@@ -123,7 +296,6 @@ function toggle(project: Project) {
 
 <style scoped>
 .filters { flex: 1; }
-.filters > .el-select { width: 150px; }
 .filters > .el-input { flex: 0 1 320px; }
 .project-row {
   display: grid;
@@ -142,7 +314,8 @@ function toggle(project: Project) {
 .repo { font-size: 13px; color: var(--text); overflow-wrap: anywhere; }
 .repo svg { color: var(--muted); }
 .actions { display: flex; gap: 6px; align-items: center; justify-content: flex-end; }
-.primary-link { display: inline-flex; align-items: center; gap: 7px; padding: 7px 8px; font-size: 13px; font-weight: 550; }
+.danger-icon { color: var(--el-color-danger); }
+.danger-icon:hover { background: var(--el-color-danger-light-9); color: var(--el-color-danger); }
 .empty { display: grid; place-content: center; gap: 10px; min-height: 180px; color: var(--muted); text-align: center; }
 
 @media (width <= 1040px) {
@@ -150,13 +323,11 @@ function toggle(project: Project) {
   .repo { grid-column: 1 / -1; grid-row: 2; display: grid; grid-template-columns: auto minmax(40px, 1fr); align-items: center; gap: 14px; }
   .repo .meta { margin-top: 0; }
   .actions { grid-column: 1 / -1; justify-content: flex-start; }
-  .primary-link { padding-left: 0; }
 }
 
 @media (width <= 640px) {
   .project-list > .section-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
   .filters { display: contents; }
   .filters > .el-input { grid-column: 1 / -1; }
-  .filters > .el-select { width: 100%; }
 }
 </style>

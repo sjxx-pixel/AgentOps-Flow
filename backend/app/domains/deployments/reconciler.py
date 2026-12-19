@@ -15,6 +15,7 @@ from app.core.context import Principal
 from app.core.security_guards import controller_identity
 from app.domains.audit import append
 from app.domains.evaluations.runs import clean
+from app.domains.projects import require_git_binding
 from app.domains.workspaces.governance import redactor_for
 from app.domains.workspaces.membership import resolve
 from app.models import DeploymentEnvironment, PipelineRun, Project, Release, User, Workspace
@@ -192,6 +193,7 @@ def reconcile_release(state, ctx, identifier):
         if first and row.status == "DEPLOYING" and "execution" not in metadata:
             initial_version = row.version_no
             try:
+                _, url, _ = require_git_binding(project)
                 _validate_pre_dispatch_state(db, ctx, row, env, run, project)
             except ServiceError as exc:
                 fail(db, ctx, env, row, exc.code, unsubmitted=True)
@@ -211,7 +213,7 @@ def reconcile_release(state, ctx, identifier):
             else:
                 pre_check = (
                     "COMPOSE",
-                    RepoRef(project.repository_url, project.credential_id),
+                    RepoRef(url, project.credential_id),
                     row.commit_sha,
                     env.compose_file,
                     env.entry_service,
@@ -358,6 +360,7 @@ def reconcile_release(state, ctx, identifier):
             row.health_check_json = {"dispatch_claimed": True}
         if env.locked_until <= utcnow() + timedelta(seconds=40):
             set_owner(env, row.id, row.id)
+        _, url, default_branch = require_git_binding(project)
         spec = ComposeReleaseSpec(
             row.id,
             env.id,
@@ -375,8 +378,8 @@ def reconcile_release(state, ctx, identifier):
             health_path=env.health_path,
             ready_path=env.ready_path,
             project_id=row.project_id,
-            repository_url=project.repository_url,
-            branch=run.branch or project.default_branch,
+            repository_url=url,
+            branch=run.branch or default_branch,
             env_credential_id=env.env_credential_id,
             allowed_bind_prefixes=tuple(env.allowed_bind_prefixes_json or ()),
             ssh_host=env.ssh_host,

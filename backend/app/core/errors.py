@@ -1,7 +1,18 @@
+from typing import Any
+
+
 class ServiceError(Exception):
-    def __init__(self, status: int, code: str, message: str):
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        *,
+        details: dict[str, Any] | None = None,
+    ):
         self.status = status
         self.code = code
+        self.details = details or {}
         super().__init__(message)
 
 

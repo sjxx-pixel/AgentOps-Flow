@@ -7,12 +7,50 @@ export interface AuditEntry {
   resource_id: string | null; correlation_id: string; actor_id: string
 }
 export type Provider = 'github' | 'gitee' | 'local'
+export type SourceKind = 'LOCAL_ONLY' | 'GIT_BOUND'
 export interface Project {
-  id: string; slug: string; name: string; provider: Provider; repository_url: string
-  default_branch: string; credential_id: string | null; version_no: number; status: 'ACTIVE' | 'ARCHIVED'
+  id: string; slug: string; name: string; provider: Provider | null; repository_url: string | null
+  default_branch: string | null; credential_id: string | null; version_no: number; status: 'ACTIVE' | 'ARCHIVED'
+  source_kind?: SourceKind
   webhook_credential_id?: string | null; webhook_branch_filter?: string | null
   webhook_blueprint_id?: string | null; auto_deploy_environment_id?: string | null
   baseline_eval_run_id?: string | null
+}
+export interface ProjectDeletionBlocker {
+  code: string
+  count: number
+  message: string
+}
+export interface ProjectDeletionPreview {
+  project_id: string
+  project_name: string
+  project_slug: string
+  project_status: 'ACTIVE' | 'ARCHIVED'
+  version_no: number
+  can_delete: boolean
+  has_business_history: boolean
+  confirmation_mode: 'NORMAL' | 'PROJECT_NAME'
+  impact_digest: string
+  counts: Record<string, number>
+  preserved_shared_resources: string[]
+  blockers: ProjectDeletionBlocker[]
+  warnings: ProjectDeletionBlocker[]
+}
+export interface ArtifactCleanupSummary {
+  cleaned: number
+  shared_preserved: number
+  already_missing: number
+  failed: number
+  deferred: number
+}
+export interface ProjectDeletionResult {
+  deleted: true
+  project_id: string
+  project_slug: string
+  project_name: string
+  has_business_history: boolean
+  deleted_counts: Record<string, number>
+  artifact_cleanup: ArtifactCleanupSummary
 }
 export interface Branch { name: string; head_sha: string }
 export interface Commit { sha: string; subject: string; committed_at: string }
@@ -233,6 +271,273 @@ export interface RemediationProposal {
   approved_by: string | null; approved_at: string | null; decision_note: string | null
   failure_code: string | null; cancel_requested_at: string | null
 }
+export type HostOS = 'WINDOWS' | 'WSL2' | 'LINUX' | 'MACOS' | 'UNKNOWN'
+export type ServiceKind = 'FRONTEND' | 'BACKEND' | 'WORKER' | 'AGENT' | 'FULLSTACK' | 'OTHER'
+export interface DevelopmentHost {
+  id: string; workspace_id: string; version_no: number; name: string; os_family: HostOS
+  host_fingerprint: string | null; device_key_id: string | null; status: string
+  last_seen_at: string | null; created_at?: string
+}
+export interface PairingTokenView {
+  host_id: string; name: string; pairing_token: string; expires_at: string; version_no: number
+}
+export interface RootDiscoveryCuration {
+  excluded_paths: string[]
+  pinned_roots: string[]
+  merged_groups: Record<string, string[]>
+}
+export interface AuthorizedRoot {
+  id: string; workspace_id: string; version_no: number; host_id: string
+  opaque_root_key: string; display_label: string; revoked_at: string | null
+  discovery_curation_json?: RootDiscoveryCuration | null
+}
+export type PythonEnvSpec =
+  | { kind: 'host_default' }
+  | { kind: 'uv' }
+  | { kind: 'project_venv'; relative_dir: string }
+  | { kind: 'conda'; env_name: string }
+export interface LaunchProfile {
+  kind?: 'direct' | 'package_script'
+  executable: string
+  args?: string[]
+  port: number
+  shell: false
+  python_env?: PythonEnvSpec | null
+  script_name?: string
+  script_command?: string
+  script_sha256?: string
+}
+export interface HealthProbeSpec {
+  kind: 'HTTP' | 'TCP'; path?: string | null; interval_seconds: number; timeout_seconds: number
+}
+export interface ExternalDependencyHint {
+  name: string; kind: string; source: string
+}
+export interface HostEnvironments {
+  conda_envs: string[]; has_uv: boolean; has_node: boolean; package_managers: string[]
+}
+export type DirectoryRole = 'CONTAINER' | 'PROJECT_ROOT' | 'INTERNAL_SERVICE' | 'UNCERTAIN'
+export type ProjectClassification =
+  | 'APP_PROJECT'
+  | 'NESTED_REPO'
+  | 'LIBRARY_OR_CLI'
+  | 'AUXILIARY_OR_BACKUP'
+  | 'CONTAINER'
+  | 'UNCERTAIN'
+export interface DiscoveredService {
+  name: string; service_kind: ServiceKind; relative_root: string
+  launch_profile_json?: LaunchProfile; health_probe_json?: HealthProbeSpec | null
+  env_confidence?: 'AUTO' | 'NEEDS_SELECTION'
+  available_scripts?: Record<string, string>
+  has_node_modules?: boolean
+}
+export interface DiscoveredProject {
+  relative_path: string
+  suggested_name: string
+  discovery_digest: string
+  is_authorized_root?: boolean
+  directory_role?: DirectoryRole
+  classification: ProjectClassification
+  signals: string[]
+  recommended_selected: boolean
+  has_children?: boolean
+  has_git: boolean
+  has_compose: boolean
+  has_env_file: boolean
+  has_env_example: boolean
+  languages: string[]
+  frameworks: string[]
+  package_managers: string[]
+  python_envs_detected: PythonEnvSpec[]
+  external_dependencies: ExternalDependencyHint[]
+  service_relations: { from: string; to: string; proxy_port_hint?: number | null }[]
+  services: DiscoveredService[]
+  evidence_paths: string[]
+}
+export interface BrowseDirectoryEntry {
+  name: string
+  relative_path: string
+  has_git: boolean
+  has_package_json: boolean
+  has_pyproject: boolean
+  has_compose: boolean
+  has_venv: boolean
+  is_excluded: boolean
+  has_children: boolean
+  is_authorized_root?: boolean
+  directory_role?: DirectoryRole
+  classification?: ProjectClassification
+  signals?: string[]
+  recommended_selected?: boolean
+}
+export interface BrowseDirectoryResult {
+  mode: 'browse'
+  relative_path: string
+  truncated: boolean
+  is_authorized_root?: boolean
+  directory_role?: DirectoryRole
+  classification?: ProjectClassification
+  signals?: string[]
+  recommended_selected?: boolean
+  has_children?: boolean
+  current_markers: {
+    has_git: boolean; has_package_json: boolean; has_pyproject: boolean
+    has_compose: boolean; has_venv: boolean
+  }
+  entries: BrowseDirectoryEntry[]
+  host_environments?: HostEnvironments
+}
+export interface InspectProjectResult {
+  mode: 'inspect'
+  project: DiscoveredProject
+  host_environments?: HostEnvironments
+}
+export interface PortCheckEntry {
+  available: boolean
+  owner_kind?: 'EXTERNAL' | 'MANAGED' | 'UNKNOWN' | null
+  pid?: number | null
+  process_name?: string | null
+  recommended_port?: number | null
+}
+export interface CheckPortsResult {
+  mode: 'check_ports'
+  bind_address: string
+  ports: Record<string, PortCheckEntry>
+}
+export interface PortOverrideCapability {
+  mode: 'CLI_FLAG' | 'ENV_PORT' | 'UNSUPPORTED'
+  supported: boolean
+  reason_code: string
+  downstream_impact_hint: boolean
+}
+export interface DiscoveryCandidate {
+  relative_path: string; services: DiscoveredService[]; evidence_paths?: string[]
+  languages?: string[]; frameworks?: string[]
+}
+export interface DiscoveryResult {
+  mode?: 'projects' | 'legacy'
+  discovery_digest: string; truncated: boolean; candidates: DiscoveryCandidate[]
+  projects?: DiscoveredProject[]
+  host_environments?: HostEnvironments
+}
+export interface HostCommand {
+  id: string; workspace_id: string; version_no: number; host_id: string
+  command_type: string; target_type: string; target_id: string; client_run_token: string
+  payload_json: Record<string, unknown>; status: string; expires_at: string
+  claimed_at: string | null; finished_at: string | null
+  result_json: DiscoveryResult | Record<string, unknown> | null; error_code: string | null
+}
+export interface LocalProjectBinding {
+  id: string; workspace_id: string; version_no: number; host_id: string
+  authorized_root_id: string; relative_path: string; project_id: string
+  project_name?: string | null; project_status?: 'ACTIVE' | 'ARCHIVED' | null
+  discovery_digest: string | null; local_stack_evidence_json: Record<string, unknown> | null
+}
+export interface DirectoryConflictItem {
+  binding_id: string
+  project_id: string
+  project_name: string
+  project_status: 'ACTIVE' | 'ARCHIVED'
+  authorized_root_id: string
+  relative_path: string
+  relation: 'EXACT' | 'INSIDE_BOUND_PARENT' | 'CONTAINS_BOUND_CHILD'
+}
+export type DirectoryOwnershipStatus =
+  | 'UNBOUND'
+  | 'BOUND_ACTIVE'
+  | 'BOUND_ARCHIVED'
+  | 'CONTAINS_BOUND_CHILD'
+  | 'INSIDE_BOUND_PARENT'
+export interface DirectoryPathStatus {
+  relative_path: string
+  status: DirectoryOwnershipStatus
+  conflicts: DirectoryConflictItem[]
+}
+export interface DirectoryConflictCheckResponse {
+  statuses: Record<string, DirectoryPathStatus>
+}
+export interface DevelopmentService {
+  id: string; workspace_id: string; version_no: number; binding_id: string
+  name: string; service_kind: ServiceKind; relative_root: string
+  launch_profile_json: LaunchProfile; health_probe_json: HealthProbeSpec | null
+  confirmed_by: string | null; confirmed_at: string | null
+}
+export interface PortLease {
+  id: string; bind_address: string; port: number; protocol: string; leased_until: string
+}
+export interface DevelopmentRuntime {
+  id: string; workspace_id: string; version_no: number; service_id: string; host_id: string
+  client_run_token: string; status: string; health_status: string
+  os_pid: number | null; process_started_at: string | null; os_group_id: string | null
+  started_at: string | null; finished_at: string | null; failure_reason: string | null
+  configured_port?: number | null; target_port?: number | null
+  observed_port?: number | null; is_temporary_port?: boolean
+  port_lease: PortLease | null
+}
+export interface LocalServiceStatus {
+  service: DevelopmentService; latest_runtime: DevelopmentRuntime | null
+  port_override?: PortOverrideCapability | null
+}
+export interface LocalBindingRuntime {
+  binding: LocalProjectBinding; host_name: string; host_status: string; host_os_family: HostOS
+  root_display_label: string; root_revoked_at: string | null; services: LocalServiceStatus[]
+}
+export interface ProjectLocalSummary {
+  project_id: string; host_name: string | null; host_status: string | null
+  total_services: number; confirmed_services: number; running_services: number
+  healthy_services: number; unhealthy_services: number; unknown_services: number
+  overall_status: string; active_endpoints: string[]
+}
+export interface ProjectLocalWorkspace {
+  project_id: string; summary: ProjectLocalSummary; bindings: LocalBindingRuntime[]
+  local_runtime_logs_enabled: false
+}
+export interface ProjectContextView {
+  schema_version: 1
+  consumer_role: 'local_dev_workspace'
+  projection: {
+    identity: {
+      project_id: string; slug: string; name: string; status: string; source_kind: SourceKind
+      provider: string | null; repository_url: string | null; default_branch: string | null
+      has_git_credential: boolean
+    }
+    stack: {
+      commit_sha: string | null; languages: string[]; frameworks: string[]
+      package_managers: string[]; test_runners: string[]; container_manifests: string[]
+      compose_files: string[]; compose_services: string[]; container_port: number | null
+      entry_service: string | null
+    }
+    local_workspace_summary: {
+      overall_status: string; total_services: number; confirmed_services: number
+      running_services: number; healthy_services: number; unhealthy_services: number
+      unknown_services: number; active_endpoints: string[]
+    }
+    local_bindings: {
+      binding_id: string; host_id: string; host_name: string; host_status: string
+      host_os_family: string; root_label: string; root_revoked: boolean; relative_path: string
+      discovery_digest: string | null; detected_languages: string[]; detected_frameworks: string[]
+      detected_package_managers?: string[]; external_dependencies?: ExternalDependencyHint[]
+      services: {
+        service_id: string; name: string; service_kind: string; relative_root: string
+        confirmed: boolean; launch_profile: LaunchProfile; health_probe: HealthProbeSpec | null
+        latest_runtime: {
+          runtime_id: string; status: string; health_status: string
+          bind_address: string | null; port: number | null; failure_reason: string | null
+        } | null
+      }[]
+    }[]
+    capabilities: Record<string, string>
+  }
+  provenance: {
+    digest_sha256: string; project_version_no: number; stack_commit_sha: string | null
+    binding_digests: string[]; generated_at: string
+  }
+  effective_egress: {
+    external_llm_allowed: boolean; reason: string; dataset_count: number; restricted_dataset_count: number
+  }
+}
+export const isLocalOnlyProject = (project?: Project | null) =>
+  !!project && (project.source_kind === 'LOCAL_ONLY' || project.provider === null)
 export const projectPath = (id: string) => '/projects/' + encodeURIComponent(id)
 export const runPath = (id: string) => '/runs/' + encodeURIComponent(id)
 export const releasePath = (id: string) => '/releases/' + encodeURIComponent(id)

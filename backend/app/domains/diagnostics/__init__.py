@@ -20,7 +20,7 @@ from app.core.errors import forbidden, missing
 from app.core.redaction import Redactor
 from app.domains.audit import append
 from app.domains.pipelines.runs import load_run, scoped
-from app.domains.projects import load_project, require_operator
+from app.domains.projects import load_project, require_git_binding, require_operator
 from app.models import (
     Credential,
     DiagnosticReport,
@@ -273,7 +273,8 @@ class Diagnostics:
             )
             if sha:
                 project = load_project(self.db, ctx, run.project_id)
-                repo = RepoRef(project.repository_url, project.credential_id)
+                _, url, _ = require_git_binding(project)
+                repo = RepoRef(url, project.credential_id)
         self.db.commit()
 
         tail = console_tail(self.root, ctx, run_id, redactor)

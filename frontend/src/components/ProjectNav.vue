@@ -1,13 +1,17 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
-import { activeProjectSection, projectSectionPath, projectSections, type ProjectSectionKey } from '../navigation'
+import type { Project } from '../contracts'
+import { activeProjectSection, projectSectionPath, projectSectionsFor, type ProjectSectionKey } from '../navigation'
+import { useProjectContext } from '../projectContext'
 import { t } from '../i18n'
 
-const props = defineProps<{ id: string; section?: ProjectSectionKey }>()
+const props = defineProps<{ id: string; section?: ProjectSectionKey; project?: Project | null }>()
 const route = useRoute()
+const ctx = useProjectContext()
 const currentKey = computed(() => props.section ?? activeProjectSection(route?.path ?? ''))
-const links = computed(() => projectSections.map((item, index) => ({
+const resolvedProject = computed(() => props.project ?? ctx.projects.find(item => item.id === props.id) ?? null)
+const links = computed(() => projectSectionsFor(resolvedProject.value).map((item, index) => ({
   key: item.key,
   step: index + 1,
   to: projectSectionPath(props.id, item.key),

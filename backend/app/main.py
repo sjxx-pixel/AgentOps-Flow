@@ -27,6 +27,9 @@ from app.adapters.protocols import RedactedEvent, SealedSecret
 from app.adapters.identity import LocalJwtIdentityAdapter
 from app.adapters.observability import StructuredLogObservabilityAdapter
 from app.adapters.secrets import LocalEncryptedSecretAdapter
+from app.adapters.local_workspace import CompanionCommandRuntimeProvider
+from app.domains.local_workspace.companion_auth import CompanionReplayCache
+from app.api.local_workspace_routes import router as local_workspace_router
 from app.api.deps import canonical_id
 from app.adapters.ci import JenkinsAdapter
 from app.adapters.deploy import JenkinsComposeDeploymentAdapter
@@ -110,6 +113,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     ).one_or_none()
                     return SealedSecret(*row) if row else None
 
+            app.state.settings = settings
+            app.state.companion_replay_cache = CompanionReplayCache()
+            app.state.development_runtime_provider = CompanionCommandRuntimeProvider(app.state)
             app.state.identity = LocalJwtIdentityAdapter(signing, lookup)
             app.state.throttle = LoginThrottle()
             app.state.engine = engine
@@ -181,6 +187,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(lifespan=lifespan)
     app.include_router(router)
+    app.include_router(local_workspace_router)
     app.include_router(projects_router)
     app.include_router(runs_router)
     app.include_router(deployments_router)
@@ -190,14 +197,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(quality_gates_router)
     app.include_router(remediations_router)
 
-    def error(request, status, code, message):
+    def error(request, status, code, message, details=None):
         correlation = request.state.correlation_id
         return JSONResponse(
             {
                 "error": {
                     "code": code,
                     "message": message,
-                    "details": {},
+                    "details": details if isinstance(details, dict) else {},
                     "correlation_id": correlation,
                 }
             },
@@ -214,7 +221,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     request.headers["x-correlation-id"]
                 )
         except ServiceError as exc:
-            return error(request, exc.status, exc.code, str(exc))
+            return error(request, exc.status, exc.code, str(exc), exc.details)
         response = await call_next(request)
         response.headers["X-Correlation-Id"] = request.state.correlation_id
         ctx = getattr(request.state, "access_context", None)
@@ -238,7 +245,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(ServiceError)
     async def service_error(request, exc):
-        return error(request, exc.status, exc.code, str(exc))
+        return error(request, exc.status, exc.code, str(exc), exc.details)
 
     @app.exception_handler(RequestValidationError)
     async def invalid(request, exc):

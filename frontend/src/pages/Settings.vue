@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { ElTable, ElTableColumn } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
-import { Boxes, History, KeyRound, RefreshCw, Server } from 'lucide-vue-next'
+import { Boxes, History, KeyRound, Laptop, RefreshCw, Server } from 'lucide-vue-next'
 import { ApiError, useApi } from '../api'
 import { useAction } from '../async'
 import type { AuditEntry, Credential, Dependency, DiagnosticRouting, JenkinsSettings, ModelProfile, ModelProtocol, ModelSettings, Page } from '../contracts'
 import { t, time } from '../i18n'
 import Failure from '../components/Failure.vue'
+import LocalHostsPanel from '../components/LocalHostsPanel.vue'
 import Pager from '../components/Pager.vue'
 import Status from '../components/Status.vue'
 
@@ -15,6 +16,7 @@ const AuditEntryColumn = ElTableColumn<AuditEntry>
 
 const sections = [
   { key: 'jenkins', label: 'jenkins', icon: Server },
+  { key: 'local-hosts', label: 'Local Hosts', icon: Laptop },
   { key: 'models', label: 'Models', icon: Boxes },
   { key: 'credentials', label: 'Credentials', icon: KeyRound },
   { key: 'audit', label: 'Audit', icon: History },
@@ -258,6 +260,7 @@ function saveCredential() {
           <el-button type="primary" native-type="submit" :loading="jenkinsSave.busy.value">{{ t('Save') }}</el-button><span v-if="jenkinsSaved" role="status">{{ t('Saved') }}</span></div>
       </form>
     </section>
+    <LocalHostsPanel v-if="section === 'local-hosts'" />
     <section v-show="section === 'models'" class="panel" v-loading="modelLoad.busy.value">
       <div class="section-head"><h2>{{ t('Model Endpoints & Multi-Vendor Profiles') }}</h2>
         <el-button :disabled="!model || modelSave.busy.value" @click="addProfile">{{ t('Add Model Profile') }}</el-button>

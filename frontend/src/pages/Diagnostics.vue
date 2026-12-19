@@ -25,7 +25,8 @@ watch(() => [props.id, route?.query.project_id, props.initialRun, route?.query.r
 const projects = useLatest(() => '', (_, signal) => projectContext.loadProjects(api, { signal }))
 watch(projects.data, list => {
   if (!project.value && list?.length && route && route.path === '/diagnostics') {
-    const preferred = projectContext.resolvedId || list[0].id
+    const preferred = projectContext.resolvedId || list.find(item => item.status === 'ACTIVE')?.id || ''
+    if (!preferred) return
     project.value = preferred
     if (router) void router.replace(projectSectionPath(preferred, 'diagnostics'))
   }
@@ -43,7 +44,9 @@ const selected = computed(() => runs.data.value?.find(item => item.id === run.va
     <section class="panel">
       <div class="grid form-stack">
         <label v-if="!props.id">{{ t('Project') }}<el-select v-model="project" filterable :placeholder="t('Select a Project')" @change="run = ''">
-          <el-option v-for="item in projects.data.value" :key="item.id" :label="item.name" :value="item.id" />
+          <el-option v-for="item in projects.data.value" :key="item.id"
+            :label="item.status === 'ARCHIVED' ? `${item.name} (${t('ARCHIVED')})` : item.name"
+            :value="item.id" />
         </el-select></label>
         <label>{{ t('Pipeline Run') }}<el-select v-model="run" filterable :no-data-text="t('No failed or gate-blocked runs')" :disabled="!project" :loading="runs.busy.value">
           <el-option v-for="item in runs.data.value" :key="item.id" :value="item.id"

@@ -6,10 +6,13 @@ without coupling any domain reconciler to another domain's reconciler.
 
 from __future__ import annotations
 
+import logging
+
 from sqlalchemy import select
 
 from app.core.context import Principal
 from app.domains.deployments.reconciler import reconcile_releases
+from app.domains.local_workspace.reconciler import reconcile_local_runtimes
 from app.domains.pipelines.reconciler import reconcile_pipelines
 from app.domains.remediations.reconciler import reconcile_remediations
 from app.domains.workspaces.membership import resolve
@@ -39,6 +42,12 @@ def reconcile_once(app) -> None:
                 ctx = resolve(db, wid, Principal(actor, wid, machine=True), new_id())
                 if ctx.role == "viewer":
                     continue
+            try:
+                reconcile_local_runtimes(state, ctx)
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "Local workspace reconciliation interrupted for workspace %s", wid
+                )
             reconcile_releases(state, ctx)
             reconcile_remediations(state, ctx)
             if reconcile_pipelines(state, ctx):

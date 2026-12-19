@@ -29,7 +29,7 @@ Multi-pass independent Codex audits during `v1.4-A` (5 passes, `ISS-014`), Platf
    - Persist key test outputs, audit reports, and fix records as independent local files bound to the exact candidate revision; keep main session replies to concise summaries and paths; create recoverable checkpoints and handover artifacts per independent stage rather than relying on chat context.
 4. **External Dependency Stop Boundary & Quota Discipline**:
    - When acceptance depends on unavailable external independent QA, sealed corpora, human annotations, production credentials, or real user actions, mark the gate `BLOCKED` / awaiting external acceptance and stop autonomous development—never substitute extra code, synthetic tests, defensive layers, or extra audits.
-   - Execute only user-authorized actions, match external audit/coding model tiers and effort dynamically to risk within budget, and report remaining account quota after external coding-agent invocations without exposing credentials.
+   - Execute only user-authorized actions, match Codex model/effort dynamically to risk within budget, and report remaining Codex account quota (`codex-dispatch --status`) after every Codex invocation.
 5. **Unchanged Core Trust, Fail-Closed Gates, & External Platform QA Standards**:
    - Protected-gate Fail Closed enforcement, Platform R&D QA physical isolation, anti-gaming and anti-lexical-rule-stacking boundaries, 10-root-cause classification, coordinated 6-point generalization verification, Wave Q3 blind cross-project verification, and 6-variant ablation (`V1–V6`) (`AGENTS.md` §§7–9, `ADR-0004`, `ADR-0007`..`0014`) remain strictly enforced without relaxation.
 

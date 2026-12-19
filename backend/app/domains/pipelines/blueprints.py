@@ -16,10 +16,11 @@ from app.domains.audit import append
 from app.domains.projects import (
     check_version,
     load_project,
+    require_git_binding,
     require_operator,
     stack_profile,
 )
-from app.models import PipelineBlueprint
+from app.models import EvalDataset, EvalDatasetVersion, PipelineBlueprint
 from app.models.base import new_id
 from app.schemas.blueprints import (
     BlueprintInput,
@@ -93,22 +94,44 @@ class PipelineBlueprints:
     ) -> tuple[BlueprintPreview, int]:
         require_operator(ctx)
         project = load_project(self.db, ctx, project_id)
+        provider, url, default_branch = require_git_binding(project)
         if expected is not None:
             self._check_revision(ctx, project_id, expected)
         existing = data.existing_jenkinsfile_mode == "EXISTING"
         for stage in data.stages:
             if stage.key == "eval":
                 validate_eval_options(stage.parameters, existing=existing)
+                dvid = stage.parameters.get("dataset_version_id")
+                if isinstance(dvid, str) and dvid:
+                    owned = self.db.scalar(
+                        select(EvalDatasetVersion.id)
+                        .join(
+                            EvalDataset,
+                            (EvalDataset.workspace_id == EvalDatasetVersion.workspace_id)
+                            & (EvalDataset.id == EvalDatasetVersion.dataset_id),
+                        )
+                        .where(
+                            EvalDatasetVersion.workspace_id == ctx.workspace_id,
+                            EvalDatasetVersion.id == dvid,
+                            EvalDataset.project_id == project_id,
+                        )
+                    )
+                    if owned is None:
+                        raise ServiceError(
+                            422,
+                            "VALIDATION_ERROR",
+                            "Evaluation dataset version must belong to this Project",
+                        )
         if existing and not data.commit_sha:
             raise invalid_blueprint(
                 "Existing Jenkinsfile mode requires a pinned commit"
             )
         stack = stack_profile(project).effective.model_dump()
-        repo = RepoRef(project.repository_url, project.credential_id)
-        branch = data.branch or project.default_branch
+        repo = RepoRef(url, project.credential_id)
+        branch = data.branch or default_branch
         version = project.version_no
         operation = "POST /projects/{id}/pipeline-blueprints"
-        repository_url = self.git.checkout_url(repo, local=project.provider == "local")
+        repository_url = self.git.checkout_url(repo, local=provider == "local")
         if repo.credential_id:
             append(
                 self.db,

@@ -2,9 +2,11 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from decimal import Decimal
 from pathlib import Path
+from typing import Any, cast
+
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import create_engine, event, func, select
-from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.engine import CursorResult, Engine, make_url
 from sqlalchemy.orm import Session
 
 from app.core.errors import missing
@@ -71,6 +73,11 @@ def one(db, query):
     if row is None:
         raise missing()
     return row
+
+
+def exec_rowcount(db: Session, stmt: Any) -> int:
+    res = cast(CursorResult[Any], db.execute(stmt))
+    return int(res.rowcount or 0)
 
 
 def record(row):

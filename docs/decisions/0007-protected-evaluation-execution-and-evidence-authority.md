@@ -1,6 +1,6 @@
 # ADR 0007 — Protected evaluation execution and evidence authority
 
-**Status:** Accepted architectural direction (`v1.4-A` Control Plane authority separation); `v1.4-B` execution-plane wire & signing mechanics **Proposed** (not yet implemented).
+**Status:** Accepted architectural direction (`v1.4-A` Control Plane authority separation audited at `0e2d7d8`; `v1.4-B` Control Plane `EvalExecution`, Ed25519 Wire v2 ingestion, `MetricRegistry`/`derived_status`, and `eval_call_records` implemented at `fb906b9`, `Alembic 0005–0007`). **Execution-plane production topology** (Stage 1 Dedicated Linux Verifier Worker, Control-Plane Ed25519 bootstrap private-key decoupling from `main.py`/`attestation.py`, verifier-only authoritative source separation outside SUT-visible `input_json`, and production slimming of `protected_runner.py` / `protected_judge.py`) is consolidated under **`v1.6-B` (`P11-C`)** per [ADR 0016](0016-agent-workflow-architecture-and-roadmap-realignment.md); protected `PLATFORM_ATTESTED` production qualification remains strictly **`BLOCKED` / Fail-Closed** until verified live.
 **Supersedes / Extends:** Extends [ADR 0002](0002-jenkins-jcasc-trust-split.md) without weakening existing `untrusted-eval` vs `trusted-cd` isolation.
 
 ## Context

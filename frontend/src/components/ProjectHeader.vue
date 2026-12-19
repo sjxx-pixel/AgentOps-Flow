@@ -30,10 +30,22 @@ const emit = defineEmits<{ select: [id: string] }>()
 const router = useRouter()
 const ctx = useProjectContext()
 
-const list = computed(() => (props.projects && props.projects.length ? props.projects : ctx.projects))
+const list = computed(() => (props.projects !== undefined ? props.projects : ctx.activeProjects))
+const currentRecord = computed(() =>
+  (props.projects ?? ctx.projects).find(item => item.id === props.projectId)
+  ?? ctx.projects.find(item => item.id === props.projectId),
+)
+const isArchivedCurrent = computed(() => currentRecord.value?.status === 'ARCHIVED')
+const switcherItems = computed(() => {
+  const base = list.value.filter(item => item.status === 'ACTIVE')
+  if (props.projects !== undefined && base.length !== list.value.length && isArchivedCurrent.value && currentRecord.value) {
+    return [currentRecord.value, ...base]
+  }
+  return base
+})
 const title = computed(() =>
   props.projectName
-  || list.value.find(item => item.id === props.projectId)?.name
+  || currentRecord.value?.name
   || t(props.fallbackTitle),
 )
 
@@ -51,16 +63,19 @@ function onSwitch(nextId: string) {
   <div class="project-header-wrap">
     <div class="page-head">
       <div class="page-head-start">
-        <RouterLink to="/projects" class="nav-btn nav-btn--back">
+        <RouterLink :to="isArchivedCurrent ? '/archived-projects' : '/projects'" class="nav-btn nav-btn--back">
           <ArrowLeft :size="15" />
-          <span>{{ t('All Projects') }}</span>
+          <span>{{ t(isArchivedCurrent ? 'Archived Projects' : 'All Projects') }}</span>
         </RouterLink>
         <div class="project-identity">
           <h1>{{ title }}</h1>
-          <el-select v-if="showSwitcher && (list.length > 0 || !projectId)" :model-value="projectId" size="small"
+          <el-tag v-if="isArchivedCurrent" size="small" type="info">{{ t('ARCHIVED') }}</el-tag>
+          <el-select v-if="showSwitcher && !isArchivedCurrent && (switcherItems.length > 0 || !projectId)" :model-value="projectId" size="small"
             filterable class="project-switcher" :disabled="disabled" :placeholder="t('Select a Project')"
             :aria-label="t('Project')" @update:model-value="onSwitch">
-            <el-option v-for="item in list" :key="item.id" :label="item.name" :value="item.id" />
+            <el-option v-for="item in switcherItems" :key="item.id"
+              :label="item.status === 'ARCHIVED' ? `${item.name} (${t('ARCHIVED')})` : item.name"
+              :value="item.id" />
           </el-select>
         </div>
       </div>
@@ -68,7 +83,7 @@ function onSwitch(nextId: string) {
         <slot name="actions" />
       </div>
     </div>
-    <ProjectNav v-if="projectId" :id="projectId" :section="section" />
+    <ProjectNav v-if="projectId" :id="projectId" :section="section" :project="currentRecord" />
   </div>
 </template>
 

@@ -46,7 +46,9 @@ const runs = useLatest(() => [project.value, status.value, page.value, refresh.v
       <div class="section-head">
         <div class="filters">
           <el-select v-if="!props.id" v-model="project" clearable filterable :value-on-clear="''" :placeholder="t('All Projects')" :aria-label="t('Project')" @change="page = 1">
-            <el-option v-for="item in projects.data.value" :key="item.id" :label="item.name" :value="item.id" />
+            <el-option v-for="item in projects.data.value" :key="item.id"
+              :label="item.status === 'ARCHIVED' ? `${item.name} (${t('ARCHIVED')})` : item.name"
+              :value="item.id" />
           </el-select>
           <el-select v-model="status" clearable :value-on-clear="''" :placeholder="t('All statuses')" :aria-label="t('Status')" @change="page = 1">
             <el-option v-for="item in ['COMPLETED', 'ERROR']" :key="item" :label="t(item)" :value="item" />

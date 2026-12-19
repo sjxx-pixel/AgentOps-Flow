@@ -1,4 +1,5 @@
 from copy import deepcopy
+from contextlib import nullcontext
 from dataclasses import dataclass
 import hashlib
 from io import BytesIO
@@ -37,7 +38,7 @@ from app.domains.pipelines.authority import (
     authority_input_for,
     validate_execution_authority,
 )
-from app.domains.projects import load_project, stack_profile
+from app.domains.projects import load_project, require_git_binding, stack_profile
 from app.domains.quality_gates.policy import evaluate_run_gate
 from app.domains.quality_gates.reviews import (
     ensure_pending_review,
@@ -254,15 +255,16 @@ def _dispatch_spec(
     params = {**run.parameters_json, **evaluation_params, "AOF_PIPELINE_RUN_ID": run.id}
     if verification:
         project = load_project(db, ctx, run.project_id)
+        provider, url, _ = require_git_binding(project)
         candidate = plan.get("remediation_repo_url")
-        if (project.provider == "local") != bool(candidate):
+        if (provider == "local") != bool(candidate):
             raise ServiceError(422, "SOURCE_CHANGED", "Invalid verification checkout")
         return RemediationExecutionSpec(
             run.project_id,
             run.commit_sha,
             blueprint.revision,
             params,
-            repository_url=candidate or project.repository_url,
+            repository_url=candidate or url,
             stages=tuple(config["stages"]),
             stack=stack_profile(project).effective.model_dump(),
         )
@@ -278,6 +280,8 @@ def _prepare_pre_dispatch(state, ctx, identifier) -> _PreDispatchPrep:
     with state.sessions() as db:
         pre_run = load_run(db, ctx, identifier)
         if pre_run.status == "CREATED" and pre_run.cancel_requested_at is None:
+            pre_project = load_project(db, ctx, pre_run.project_id)
+            _, url, _ = require_git_binding(pre_project)
             pre_ver = pre_run.version_no
             pre_bp = db.scalars(
                 scoped(ctx, PipelineBlueprint).where(
@@ -285,9 +289,8 @@ def _prepare_pre_dispatch(state, ctx, identifier) -> _PreDispatchPrep:
                 )
             ).one()
             if pre_bp.existing_jenkinsfile_mode == "EXISTING":
-                pre_project = load_project(db, ctx, pre_run.project_id)
                 existing_check = (
-                    RepoRef(pre_project.repository_url, pre_project.credential_id),
+                    RepoRef(url, pre_project.credential_id),
                     authority_input_for(pre_bp),
                     pre_run.commit_sha,
                     pre_run.trigger_type,
@@ -671,10 +674,13 @@ def _settle_terminal_run(
 
 
 def _one(state, ctx, identifier, journal):
-    prep = _prepare_pre_dispatch(state, ctx, identifier)
-    if prep.aborted:
-        return
-    run_ctx = _claim_or_load_run(state, ctx, identifier, prep)
+    artifact_store = getattr(state, "artifacts", None)
+    pub_scope = getattr(artifact_store, "publishing_scope", None)
+    with pub_scope(ctx) if callable(pub_scope) else nullcontext():
+        prep = _prepare_pre_dispatch(state, ctx, identifier)
+        if prep.aborted:
+            return
+        run_ctx = _claim_or_load_run(state, ctx, identifier, prep)
     if run_ctx is None:
         return
     if run_ctx.status in ("CREATED", "TRIGGERING"):
@@ -684,10 +690,11 @@ def _one(state, ctx, identifier, journal):
     if observed is None:
         return
     ref, snapshot = observed
-    artifacts = _fetch_terminal_artifacts(state, ctx, ref, snapshot, run_ctx)
-    paused_for_review = _settle_terminal_run(
-        state, ctx, identifier, snapshot, run_ctx, artifacts
-    )
+    with pub_scope(ctx) if callable(pub_scope) else nullcontext():
+        artifacts = _fetch_terminal_artifacts(state, ctx, ref, snapshot, run_ctx)
+        paused_for_review = _settle_terminal_run(
+            state, ctx, identifier, snapshot, run_ctx, artifacts
+        )
     if not paused_for_review and snapshot.status not in {"ABORTED", "NOT_BUILT"}:
         _maybe_auto_deploy(state, ctx, identifier)
 
@@ -722,7 +729,8 @@ def _maybe_auto_deploy(state, ctx, run_id: str) -> None:
         )
         if project is None or project.status == "ARCHIVED" or not project.auto_deploy_environment_id:
             return
-        expected_branch = project.webhook_branch_filter or project.default_branch
+        _, _, default_branch = require_git_binding(project)
+        expected_branch = project.webhook_branch_filter or default_branch
         if run.branch != expected_branch:
             return
         current_digest, effective_bp, env = resolve_effective_automation_policy(

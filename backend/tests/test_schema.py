@@ -33,7 +33,7 @@ def test_migration(tmp_path):
         else:
             command.upgrade(cfg, "head")
             with engine.connect() as conn:
-                assert len(Base.metadata.tables) == 27
+                assert len(Base.metadata.tables) == 34
                 table_names = set(sa.inspect(conn).get_table_names())
                 assert {
                     "eval_executions",
@@ -41,6 +41,13 @@ def test_migration(tmp_path):
                     "eval_call_records",
                     "judge_calibrations",
                     "gate_human_reviews",
+                    "development_hosts",
+                    "authorized_roots",
+                    "local_project_bindings",
+                    "development_services",
+                    "development_runtimes",
+                    "port_leases",
+                    "development_host_commands",
                 }.issubset(table_names)
                 assert (
                     compare_metadata(MigrationContext.configure(conn), Base.metadata)
@@ -60,7 +67,7 @@ def test_precision_time_and_concurrency(platform):
             workspace_id=wid,
             name="Example",
             slug="sample",
-            provider="git",
+            provider="github",
             repository_url="repo",
             default_branch="main",
             created_at=moment,

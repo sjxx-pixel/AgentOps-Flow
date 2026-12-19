@@ -122,7 +122,7 @@ onMounted(() => {
     ])
     project.value = record
     projectContext.rememberProject(record)
-    branch.value = record.default_branch
+    branch.value = record.default_branch ?? ''
     const latest = result.items[0]
     revision.value = latest?.revision ?? 0
     if (latest) {

@@ -1,14 +1,15 @@
 import {
-  ArrowRightLeft, ChartNoAxesCombined, Database, FolderGit2, LayoutDashboard,
+  Archive, ArrowRightLeft, ChartNoAxesCombined, Database, FolderGit2, LayoutDashboard,
   ListChecks, Rocket, Settings2, ShieldCheck, Stethoscope, Workflow,
 } from 'lucide-vue-next'
-import { projectPath, type Project } from './contracts'
+import { isLocalOnlyProject, projectPath, type Project } from './contracts'
 
 export const navigation = [
   { label: 'Workspace', links: [
     { path: '/', title: 'Dashboard', icon: LayoutDashboard },
     { path: '/projects', title: 'Projects', icon: FolderGit2 },
-    { path: '/runs', title: 'Workspace Runs', icon: ListChecks },
+    { path: '/archived-projects', title: 'Archived Projects', icon: Archive },
+    { path: '/runs', title: 'Pipeline Runs (CI/CD)', icon: ListChecks },
     { path: '/datasets', title: 'Datasets', icon: Database },
   ] },
   { label: '', links: [
@@ -28,6 +29,13 @@ export const projectSections = [
 ] as const
 
 export type ProjectSectionKey = typeof projectSections[number]['key']
+
+export function projectSectionsFor(project?: Project | null) {
+  if (isLocalOnlyProject(project)) {
+    return projectSections.filter(item => item.key === 'overview')
+  }
+  return projectSections
+}
 
 export const pages = navigation.flatMap(group => group.links)
 

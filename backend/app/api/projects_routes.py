@@ -10,6 +10,12 @@ from app.domains.evaluations.baseline import validate_baseline_eligibility
 from app.domains.pipelines.blueprints import PipelineBlueprints
 from app.domains.projects import Projects
 from app.domains.quality_gates.service import ensure_default_policy
+from app.project_context import ConsumerRole, ProjectContextView, read_project_context
+from app.project_deletion import (
+    assert_project_archivable,
+    delete_project as run_delete_project,
+    inspect_project_deletion,
+)
 from app.schemas.blueprints import (
     BlueprintInput,
     BlueprintPreview,
@@ -24,7 +30,11 @@ from app.schemas.projects import (
     ConnectionCheck,
     ConnectionView,
     DetectStack,
+    ProjectAttachGit,
     ProjectCreate,
+    ProjectDeleteRequest,
+    ProjectDeletionPreviewView,
+    ProjectDeletionResultView,
     ProjectPatch,
     ProjectView,
     ReplaceStackOverrides,
@@ -41,6 +51,7 @@ def _projects(request: Request, db: Database) -> Projects:
         request.app.state.project_detector,
         on_project_created=ensure_default_policy,
         validate_baseline=validate_baseline_eligibility,
+        before_archive=assert_project_archivable,
     )
 
 
@@ -80,11 +91,52 @@ def get_project(id: UUID, ctx: Context, service: ProjectService) -> ProjectView:
     return service.get(ctx, str(id))
 
 
+@router.get("/{id}/context")
+def get_project_context(
+    id: UUID,
+    ctx: Context,
+    request: Request,
+    response: Response,
+    db: Database,
+    service: ProjectService,
+    role: ConsumerRole = "local_dev_workspace",
+) -> ProjectContextView:
+    response.headers["Cache-Control"] = "no-store"
+    return read_project_context(
+        db, request.app.state, ctx, str(id), service, consumer_role=role
+    )
+
+
 @router.patch("/{id}")
 def patch_project(
     id: UUID, data: ProjectPatch, ctx: Context, service: ProjectService
 ) -> ProjectView:
     return service.patch(ctx, str(id), data)
+
+
+@router.get("/{id}/deletion-preview")
+def get_deletion_preview(
+    id: UUID, ctx: Context, db: Database
+) -> ProjectDeletionPreviewView:
+    return inspect_project_deletion(db, ctx, str(id))
+
+
+@router.delete("/{id}")
+def delete_project(
+    id: UUID,
+    data: ProjectDeleteRequest,
+    ctx: Context,
+    request: Request,
+    db: Database,
+) -> ProjectDeletionResultView:
+    return run_delete_project(db, request.app.state, ctx, str(id), data)
+
+
+@router.post("/{id}/attach-git")
+def attach_git(
+    id: UUID, data: ProjectAttachGit, ctx: Context, service: ProjectService
+) -> ProjectView:
+    return service.attach_git(ctx, str(id), data)
 
 
 @router.post("/{id}/test-connection")

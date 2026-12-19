@@ -1,31 +1,42 @@
-# ADR 0009 — External knowledge connectors, authority tiers, and governed test generation
+# ADR 0009 — External knowledge connectors, authority tiers, evaluation playbooks, and governed test generation
 
-**Status:** Accepted scope, boundaries & MVP connector set (`v1.5`); specific driver libraries and optional synthesis worker packaging **Proposed** (pending ADR-0005 license review).
-**Extends:** [ADR 0001](0001-modular-monolith-without-celery.md), [ADR 0003](0003-workspace-scoped-portable-persistence.md), [ADR 0005](0005-apache2-license-and-dependency-policy.md).
+**Status:** Accepted scope, boundaries & MVP connector set (rescheduled to **`v1.6-A`** by [ADR 0016](0016-agent-workflow-architecture-and-roadmap-realignment.md) on `2026-12-15`, preserving `AC77–AC94`); specific driver libraries, static Evaluation Playbook packaging, and optional synthesis worker packaging **Proposed** (pending ADR-0005 license review).
+**Extends:** [ADR 0001](0001-modular-monolith-without-celery.md), [ADR 0003](0003-workspace-scoped-portable-persistence.md), [ADR 0005](0005-apache2-license-and-dependency-policy.md), [ADR 0016](0016-agent-workflow-architecture-and-roadmap-realignment.md).
+**Amendment (`2026-12-15`):** Realigned from former `v1.5` to **`v1.6-A`** (`P11-A` Knowledge, `P11-B` Playbooks & Governed Test Generation) so `Local Dev Workspace` (`v1.5`) establishes shared `Project` identity and minimal `Project Context` first. Added methodology-driven **Evaluation Playbooks**, formalized the 10-probe library and 11-group provenance, unified the candidate-generation adapter contract over existing `adapters/llm` 3-protocol transport, and required independent 5-metric Playbook ROI validation. `EvaluationCandidate` remains inside `domains/evaluations/` (no separate `test_assets` or `playbooks` domain).
 
 ## Context
 
-Enterprise RAG and Agent teams maintain business knowledge in existing document stores, REST services, Milvus vector indexes, and MySQL operational views, and cannot copy proprietary knowledge into GitHub/Gitee or accept unreviewed AI-generated test answers as production gate ground truth.
+Enterprise RAG and Agent teams maintain business knowledge in existing document stores, REST services, Milvus vector indexes, and MySQL operational views, and cannot copy proprietary knowledge into GitHub/Gitee or accept unreviewed AI-generated test answers (or SUT self-claims) as production gate ground truth. Furthermore, unguided LLM case generation frequently produces redundant, brittle, or non-deterministic cases unless anchored in verifiable human-expert evaluation methodologies.
 
 ## Decision
 
-1. **Unified Read-Only `KnowledgeConnector` Protocol**:
+1. **Unified Read-Only `KnowledgeConnector` Protocol (`domains/knowledge/`, `v1.6-A / P11-A`)**:
    - Isolate external knowledge access behind `backend/app/adapters/knowledge/` using 12 explicit capabilities (`TEST_CONNECTION`, `DISCOVER_SOURCES`, `READ_METADATA`, `LIST_DOCUMENTS`, `PAGINATE_DOCUMENTS`, `READ_DOCUMENT`, `SAMPLE_DOCUMENTS`, `SEARCH`, `RESOLVE_CHUNK_IDS`, `DETECT_VERSION`, `CONTENT_HASH`, `EGRESS_AND_SCOPE_ENFORCEMENT`).
    - Compute effective capability as `Adapter ∩ Source ∩ Credential ∩ Workspace ∩ Project ∩ RequestedOperation`; fail closed with `UNSUPPORTED_KNOWLEDGE_OPERATION` before dispatch.
    - Enforce dedicated read-only `Credential.kind` (`knowledge_*`), SSRF/DNS-pinned transport, object/path allowlists, and cumulative read budgets.
-2. **Four MVP Read-Only Connectors (`v1.5`, Zero Forced Vector DB or Redis)**:
+2. **Four MVP Read-Only Connectors (`v1.6-A`, Zero Forced Vector DB or Redis)**:
    - **Local Files & Directories** (standard library, jailed read-only roots)
    - **Generic Read-Only HTTP API** (`httpx` + DNS-pinned transport + endpoint/field allowlists)
    - **Milvus REST Read-Only** (lightweight HTTP REST against user-managed Milvus; no `pymilvus` or mandatory local Milvus container)
    - **MySQL Read-Only Views** (least-privilege read-only DB credential, explicit view/table & column allowlist, fixed parameterized bounded pagination, zero arbitrary or model-generated SQL; Python driver subject to ADR-0005 MIT/Apache-2.0 license verification)
-3. **Immutable `KnowledgeSnapshot` & Five Authority Tiers (`T1–T5`)**:
-   - Record snapshot version strength (`IMMUTABLE`, `CONSISTENT_SNAPSHOT`, `OBSERVED_HASH`, `WEAK`, `UNKNOWN`) and separate `T1` (original authoritative docs), `T2` (human-reviewed standards/FAQs), `T3` (ingested/indexed knowledge), `T4` (runtime retrieved context), and `T5` (final agent answer).
+3. **Immutable `KnowledgeSnapshot`, Five Authority Tiers (`T1–T5`), & Anti-Circularity Hierarchy**:
+   - Record snapshot version strength (`IMMUTABLE`, `CONSISTENT_SNAPSHOT`, `OBSERVED_HASH`, `WEAK`, `UNKNOWN`) and separate:
+     - `T1` original authoritative documents/specs (authoritative expectations with provenance; unresolved conflicts never auto-resolved),
+     - `T2` human-reviewed standards/FAQs (approved business expectations; never silently override `T1`),
+     - `T3` ingested/indexed knowledge (variation & ingestion-defect discovery; presence alone is not truth),
+     - `T4` runtime retrieved context (conditional faithfulness & retrieval quality only; never establishes business truth alone),
+     - `T5` final SUT answer & SUT README/prompts/code (**observation & failure discovery only — strictly forbidden from generating authoritative expected answers**).
    - Never equate conditional faithfulness against `T4` with authoritative factual correctness against `T1`. Display honest limitation badges (`Runtime Groundedness Only`) and `null` coverage when full enumeration is unsupported.
    - Bind `reference_knowledge_sha256`, `runtime_knowledge_sha256`, and `retrieval_config_sha256` into Cache Key v2 so knowledge or index updates invalidate/bypass cached evaluations.
-4. **Governed Test Generation & Mandatory Human Approval**:
-   - Ship the lightweight native `UniversalLLMClient` 10-probe generator first (`HUMAN`, `NATIVE_TEMPLATE`, `NATIVE_LLM`), followed by optional isolated Execution-Plane `uv` workers for **Ragas `TestsetGenerator`** and **DeepEval `Synthesizer`** (never installed in the FastAPI Control Plane; subject to ADR-0005 transitive license audit).
-   - Store drafts in `EvaluationCandidate` with all 11 provenance groups. Block unapproved generated answers from entering protected `DatasetVersion`s across every ingestion path (generation, import, bulk import, diagnostic suggestions, failure promotion, API).
+4. **Methodology-Driven `Evaluation Playbooks` & Safe Deterministic-First Test Generation (`v1.6-A / P11-B`)**:
+   - Package verified public methodologies—Andrew Ng / DeepLearning.AI (Evals-Driven Development, trace-based Error Analysis, Human-Level Performance [HLP], end-to-end vs component-level evals), Anthropic (*Building Effective Agents*, *Demystifying Evals for AI Agents* — code-based → model-based → human graders, outcome vs path grading, two-expert rubric test, transcript reading, `pass@k` vs `pass^k`), and ISTQB Foundation v4.0.1 §4.2 (equivalence partitioning, boundary values, decision tables, state transitions, negative testing)—as immutable, source-attributed static **Evaluation Playbooks** (`templates/evaluations/playbooks/<id>/<version>/manifest.json` + optional Workspace-approved Artifact Store digests, zero mandatory RAG/fine-tuning/new domain/expert agents).
+   - Each manifest declares closed platform-defined identifiers for `source_attribution`, `methodology_tags`, `required_inputs`, `allowed_operations`, `grader_selection_rules` (`DETERMINISTIC` first -> `JUDGE` -> `HUMAN_REVIEW`), `anti_circularity_checks`, `output_schema`, and `version_sha256`.
+   - **Conditional 10-Probe Library:** (1) end-to-end task completion, (2) component-level fault isolation, (3) equivalence partitioning, (4) boundary & limit conditions, (5) state transitions & invalid transitions, (6) negative inputs & failure recovery, (7) adversarial & instruction-conflict behavior, (8) tool & API contract conformance, (9) knowledge grounding & `T1/T2` vs `T4` factual correctness, (10) historical failure regression & reliability.
+   - **Safe Deterministic Assertions Only:** Represent programmatic checks strictly via existing `CaseInput` exact/tool/context fields, bounded JSON schema subsets, typed declarative predicates, or human-reviewed committed repo tests executed inside Jenkins—never arbitrary LLM-generated Python/SQL/shell code.
+   - **Unified Generation Adapter & Optional Workers:** Add one typed `CandidateGenerator` contract reusing existing `backend/app/adapters/llm` 3-protocol transport (`openai_compatible`, `anthropic_messages`, `gemini_generate_content`) and egress/redaction controls (`HUMAN`, `NATIVE_TEMPLATE`, `NATIVE_LLM`), followed by optional isolated Execution-Plane `uv` workers for **Ragas `TestsetGenerator`** and **DeepEval `Synthesizer`** (never installed in FastAPI; subject to ADR-0005 transitive license audit).
+   - **11-Group Candidate Provenance & Single Approval Choke Point:** Store drafts in `EvaluationCandidate` (inside `domains/evaluations/`) recording all 11 provenance groups: (1) scope, (2) producer, (3) generation config, (4) methodology (`playbook_id`, `version`, `playbook_sha256`, probe IDs), (5) project context projection digest, (6) knowledge snapshot refs & tiers, (7) historical failure/trace evidence refs, (8) independent expected-answer oracle & spans, (9) test design & grader/rubric/trial plan, (10) governance/egress, (11) content hash & human review decision. Enforce mandatory content-hash-bound human approval inside `evaluations/datasets.py:publish()` across every ingestion path (generation, import, bulk import, diagnostic suggestions, failure promotion, agent APIs) without silently altering the existing canonical `DatasetVersion` hash algorithm (`protected_runner.py:135–140`).
+   - **Independent 5-Metric Playbook ROI Benchmark:** Validate Playbook-enhanced `Test Agent` against a competent generic-prompt baseline on blinded unseen defect families across **(M1)** independent defect detection rate, **(M2)** authoritative oracle accuracy, **(M3)** false failure rate on valid reference behaviors, **(M4)** accepted unique coverage, and **(M5)** cost per accepted useful test before promoting Playbooks beyond experimental status.
 
 ## Consequences
 
-- Delivers practical RAG knowledge verification and test generation while preserving `< 2 GiB` Developer Edition idle RAM and strict ground-truth governance.
+- Delivers practical RAG knowledge verification and methodology-grounded test generation in `v1.6-A` while preserving `< 2 GiB` Developer Edition idle RAM, zero forced vector DB/Redis, strict anti-circularity, and independent Playbook ROI accountability.

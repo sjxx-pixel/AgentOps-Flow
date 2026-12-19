@@ -358,6 +358,109 @@ class RemediationGitProvider(Protocol):
     ) -> PreparedCandidate: ...
 
 
+@dataclass(frozen=True)
+class DiscoveryRequest:
+    host_id: str
+    opaque_root_key: str
+    relative_path: str = "."
+
+
+@dataclass(frozen=True)
+class DiscoveredServiceCandidate:
+    name: str
+    service_kind: str
+    relative_root: str
+
+
+@dataclass(frozen=True)
+class DiscoveryCandidate:
+    relative_path: str
+    discovery_digest: str
+    services: tuple[DiscoveredServiceCandidate, ...]
+    evidence_paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DiscoveryResult:
+    candidates: tuple[DiscoveryCandidate, ...]
+    truncated: bool
+
+
+@dataclass(frozen=True)
+class RuntimeLaunchSpec:
+    host_id: str
+    opaque_root_key: str
+    relative_path: str
+    service_id: str
+    service_version: int
+    relative_root: str
+    executable: str
+    args: tuple[str, ...] = field(repr=False)
+    port: int
+    bind_address: str = "127.0.0.1"
+    shell: Literal[False] = False
+    kind: str = "direct"
+    python_env_kind: str | None = None
+    python_env_target: str | None = None
+    script_name: str | None = None
+    script_sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class RuntimeProcessIdentity:
+    os_pid: int
+    process_started_at: datetime
+    os_group_id: str
+
+
+@dataclass(frozen=True)
+class RuntimeHandle:
+    host_id: str
+    client_run_token: str
+    process: RuntimeProcessIdentity
+
+
+@dataclass(frozen=True)
+class RuntimeLookupResult:
+    status: Literal["FOUND", "ABSENT", "UNKNOWN"]
+    handle: RuntimeHandle | None
+
+
+@dataclass(frozen=True)
+class RuntimeObservation:
+    status: Literal[
+        "STARTING", "RUNNING", "STOPPING", "STOPPED", "EXITED", "FAILED", "UNKNOWN"
+    ]
+    health_status: Literal["UNKNOWN", "HEALTHY", "UNHEALTHY"] = "UNKNOWN"
+    failure_reason: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class RuntimeLogChunk:
+    content: bytes = field(repr=False)
+    next_cursor: int
+
+
+class DevelopmentRuntimeProvider(Protocol):
+    """Execution-side operations. Only the host resolves opaque root keys."""
+
+    def discover(self, ctx: AccessContext, request: DiscoveryRequest) -> DiscoveryResult: ...
+    def inspect(
+        self, ctx: AccessContext, host_id: str, opaque_root_key: str, relative_path: str
+    ) -> DiscoveryCandidate: ...
+    def start(
+        self, ctx: AccessContext, spec: RuntimeLaunchSpec, client_run_token: str
+    ) -> RuntimeHandle: ...
+    def find(
+        self, ctx: AccessContext, host_id: str, client_run_token: str
+    ) -> RuntimeLookupResult: ...
+    def observe(self, ctx: AccessContext, handle: RuntimeHandle) -> RuntimeObservation: ...
+    def stop(self, ctx: AccessContext, handle: RuntimeHandle) -> RuntimeObservation: ...
+    def logs(
+        self, ctx: AccessContext, handle: RuntimeHandle, cursor: int
+    ) -> RuntimeLogChunk: ...
+
+
 class CIEngine(Protocol):
     def dispatch(
         self, ctx: AccessContext, spec: ExecutionSpec, client_run_token: str
@@ -397,6 +500,7 @@ class ArtifactStore(Protocol):
         self, ctx: AccessContext, content: BinaryIO, sha256: str
     ) -> ArtifactRef: ...
     def read(self, ctx: AccessContext, ref: ArtifactRef) -> BinaryIO: ...
+    def delete(self, ctx: AccessContext, sha256: str) -> str: ...
 
 
 class IdentityProvider(Protocol):

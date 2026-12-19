@@ -30,6 +30,7 @@ ALLOWED_DOMAIN_DEPS: dict[str, frozenset[str]] = {
     "audit": frozenset(),
     "workspaces": frozenset({"audit"}),
     "projects": frozenset({"audit", "workspaces"}),
+    "local_workspace": frozenset({"audit", "workspaces", "projects"}),
     "evaluations": frozenset({"audit", "projects", "workspaces"}),
     "quality_gates": frozenset({"audit", "projects", "evaluations"}),
     "deployments": frozenset({"audit", "workspaces", "projects", "evaluations", "quality_gates"}),
@@ -58,6 +59,13 @@ LEGACY_PRIVATE_IMPORTS: frozenset[tuple[str, str, str]] = frozenset(
 # Single write-ownership table for core ORM aggregates.
 AGGREGATE_OWNERS: dict[str, str] = {
     "AuditEntry": "audit",
+    "DevelopmentHost": "local_workspace",
+    "AuthorizedRoot": "local_workspace",
+    "LocalProjectBinding": "local_workspace",
+    "DevelopmentService": "local_workspace",
+    "DevelopmentRuntime": "local_workspace",
+    "PortLease": "local_workspace",
+    "DevelopmentHostCommand": "local_workspace",
     "EvalDataset": "evaluations",
     "EvalDatasetVersion": "evaluations",
     "EvalCase": "evaluations",
@@ -439,3 +447,18 @@ def test_citation_report_outcome_authoritative_three_state():
     assert citation_report_outcome({"existence_passed": False, "integrity_passed": True, "support_passed": None, "total_citations": 1, "all_passed": False}) == "FAILED"
     assert citation_report_outcome({"existence_passed": True, "integrity_passed": True, "support_passed": False, "total_citations": 1, "all_passed": False}) == "FAILED"
     assert citation_report_outcome({"existence_passed": True, "integrity_passed": True, "support_passed": True, "total_citations": 0, "all_passed": True}) == "PASSED"
+
+
+def test_project_deletion_coordinator_respects_aggregate_ownership():
+    coordinator = Path(__file__).resolve().parents[1] / "app" / "project_deletion.py"
+    tree = ast.parse(coordinator.read_text(encoding="utf-8"))
+    direct_model_imports: list[str] = []
+    direct_dml_calls: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("app.models"):
+            direct_model_imports.extend(a.name for a in node.names)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in {"delete", "update", "insert"}:
+                direct_dml_calls.append(node.func.id)
+    assert not direct_model_imports, f"Coordinator must delegate to domains, not import models: {direct_model_imports}"
+    assert not direct_dml_calls, f"Coordinator must not execute direct DML: {direct_dml_calls}"

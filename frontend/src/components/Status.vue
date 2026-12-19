@@ -4,10 +4,10 @@ import { t } from '../i18n'
 
 const props = defineProps<{ value: string }>()
 const tone = computed(() => {
-  if (['UP', 'ACTIVE', 'SUCCEEDED', 'PASS', 'COMPLETED', 'HEALTHY', 'ROLLED_BACK'].includes(props.value)) return 'good'
-  if (['DOWN', 'FAILED', 'FAIL', 'ERROR', 'GATE_BLOCKED', 'SYNC_ERROR'].includes(props.value)) return 'bad'
-  if (['WARNING', 'PENDING_APPROVAL', 'DEGRADED', 'WAIVED'].includes(props.value)) return 'attention'
-  if (['RUNNING', 'TRIGGERING', 'QUEUED', 'GATE_EVALUATING', 'ACQUIRING_LOCK', 'DEPLOYING', 'VERIFYING_HEALTH', 'ROLLING_BACK'].includes(props.value)) return 'pending'
+  if (['UP', 'ACTIVE', 'SUCCEEDED', 'PASS', 'COMPLETED', 'HEALTHY', 'ROLLED_BACK', 'ONLINE'].includes(props.value)) return 'good'
+  if (['DOWN', 'FAILED', 'FAIL', 'ERROR', 'GATE_BLOCKED', 'SYNC_ERROR', 'OFFLINE', 'REVOKED', 'UNHEALTHY'].includes(props.value)) return 'bad'
+  if (['WARNING', 'PENDING_APPROVAL', 'DEGRADED', 'WAIVED', 'NEEDS_CONFIRMATION', 'PARTIAL', 'PENDING_PAIRING'].includes(props.value)) return 'attention'
+  if (['RUNNING', 'STARTING', 'STOPPING', 'TRIGGERING', 'QUEUED', 'GATE_EVALUATING', 'ACQUIRING_LOCK', 'DEPLOYING', 'VERIFYING_HEALTH', 'ROLLING_BACK'].includes(props.value)) return 'pending'
   return 'neutral'
 })
 </script>

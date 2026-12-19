@@ -12,7 +12,7 @@ from app.core.errors import ServiceError, invalid_header, missing
 from app.core.idempotency import Acceptance, IdempotencyService
 from app.domains.audit import append
 from app.domains.evaluations.executions import revoke_active_executions_for_run
-from app.domains.projects import check_version, load_project, require_operator
+from app.domains.projects import check_version, load_project, require_git_binding, require_operator
 from app.domains.quality_gates import reviews as gate_reviews, service as gate_service
 from app.models import Artifact, GateWaiver, IdempotencyRecord, PipelineBlueprint, PipelineRun, QualityGateDecision, QualityGatePolicy, StageExecution
 from app.models.base import new_id, utcnow
@@ -115,6 +115,7 @@ def create_run_intent(
     automation_policy_sha256: str | None = None,
 ) -> PipelineRun:
     """Pin policy, Baseline and enabled stages in the caller's transaction."""
+    require_git_binding(project)
     if trigger_type != "REMEDIATION":
         _require_ordinary_branch(branch)
     if blueprint.existing_jenkinsfile_mode == "EXISTING":
@@ -168,6 +169,7 @@ def create_remediation_run(
     """Attach verification to the proposal transaction without committing it."""
     require_operator(ctx)
     project = load_project(db, ctx, project_id, lock=True)
+    require_git_binding(project)
     if project.status == "ARCHIVED":
         raise ServiceError(409, "CONFLICT", "Project is archived")
     blueprint = db.scalar(scoped(ctx, PipelineBlueprint).where(
@@ -309,7 +311,8 @@ class Runs:
         if not key or len(key)>128 or any(not 33 <= ord(c) <= 126 for c in key):
             raise invalid_header()
         project = load_project(self.db,ctx,project_id)
-        branch = data.branch or project.default_branch
+        _, url, default_branch = require_git_binding(project)
+        branch = data.branch or default_branch
         _require_ordinary_branch(branch)
         operation = "POST /runs/{run_id}/retry" if retry else "POST /projects/{id}/runs"
         path = f"/runs/{retry}/retry" if retry else f"/projects/{project_id}/runs"
@@ -331,7 +334,7 @@ class Runs:
                 "VALIDATION_ERROR",
                 "Cannot disable AI evaluation on an Existing Jenkinsfile blueprint",
             )
-        repo = RepoRef(project.repository_url, project.credential_id)
+        repo = RepoRef(url, project.credential_id)
         version = project.version_no
         blueprint_id = blueprint.id
         authority_input = authority_input_for(blueprint)

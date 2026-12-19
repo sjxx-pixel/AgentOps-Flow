@@ -225,7 +225,7 @@ volumes:
                 "LLM_PROVIDER": "deepseek",
                 "DEEPSEEK_MODEL": "deepseek-v4-pro",
                 "DEEPSEEK_BASE_URL": "https://api.deepseek.com",
-                "BGE_M3_MODEL_PATH": "/opt/app/models/bge-m3",
+                "BGE_M3_MODEL_PATH": "/opt/mbz/models/bge-m3",
                 "ENABLE_AUTH": "true",
                 "DEEPSEEK_API_KEY": ds_key,
                 "REDIS_URL": redis_dsn,
@@ -237,12 +237,12 @@ volumes:
     redactor_mixed = redactor_for(app.state, ctx)
     sample = (
         f"provider=deepseek model=deepseek-v4-pro url=https://api.deepseek.com "
-        f"path=/opt/app/models/bge-m3 enabled=true key={ds_key} "
+        f"path=/opt/mbz/models/bge-m3 enabled=true key={ds_key} "
         f"redis={redis_dsn} custom={opaque_secret}"
     )
     assert redactor_mixed.redact(sample) == (
         "provider=deepseek model=deepseek-v4-pro url=https://api.deepseek.com "
-        "path=/opt/app/models/bge-m3 enabled=true key=******** "
+        "path=/opt/mbz/models/bge-m3 enabled=true key=******** "
         "redis=******** custom=********"
     )
 

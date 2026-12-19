@@ -2,11 +2,12 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, Field, model_validator
+from pydantic import AfterValidator, BaseModel, Field, computed_field, model_validator
 
 from app.schemas.governance import Endpoint, Input, Resource
 
 Provider = Literal["github", "gitee", "local"]
+SourceKind = Literal["LOCAL_ONLY", "GIT_BOUND"]
 ProjectStatus = Literal["ACTIVE", "ARCHIVED"]
 Name = Annotated[str, Field(min_length=1, max_length=160)]
 Version = Annotated[int, Field(strict=True, ge=1)]
@@ -39,6 +40,26 @@ BranchName = Annotated[
 class ProjectCreate(Input):
     slug: str = Field(min_length=1, max_length=80, pattern=r"^[a-z0-9][a-z0-9_-]*$")
     name: Name
+    provider: Provider | None = None
+    repository_url: Endpoint | None = None
+    default_branch: BranchName | None = None
+    credential_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def validate_git_binding(self):
+        binding = (self.provider, self.repository_url, self.default_branch)
+        if any(value is None for value in binding):
+            if any(value is not None for value in binding):
+                raise ValueError(
+                    "Provider, repository URL and default branch must be supplied together"
+                )
+            if self.credential_id is not None:
+                raise ValueError("LOCAL_ONLY projects cannot have a Git credential")
+        return self
+
+
+class ProjectAttachGit(Input):
+    version_no: Version
     provider: Provider
     repository_url: Endpoint
     default_branch: BranchName
@@ -72,9 +93,9 @@ class ProjectView(Resource):
     slug: str
     name: str
     status: str
-    provider: str
-    repository_url: str
-    default_branch: str
+    provider: str | None
+    repository_url: str | None
+    default_branch: str | None
     credential_id: str | None
     webhook_credential_id: str | None = None
     webhook_branch_filter: str | None = None
@@ -84,6 +105,10 @@ class ProjectView(Resource):
     stack_profile_json: dict | None
     stack_overrides_json: dict
     version_no: int
+
+    @computed_field
+    def source_kind(self) -> SourceKind:
+        return "GIT_BOUND" if self.provider is not None else "LOCAL_ONLY"
 
 
 class ConnectionCheck(Input):
@@ -164,3 +189,52 @@ class StackProfileView(BaseModel):
     overrides: dict[str, list[str] | int | str]
     effective: StackValues
     version_no: int
+
+
+class ProjectDeletionBlocker(BaseModel):
+    code: str
+    count: int = 1
+    message: str
+
+
+class ProjectDeletionPreviewView(BaseModel):
+    project_id: str
+    project_name: str
+    project_slug: str
+    project_status: str
+    version_no: int
+    can_delete: bool
+    has_business_history: bool
+    confirmation_mode: Literal["NORMAL", "PROJECT_NAME"]
+    impact_digest: str
+    counts: dict[str, int] = Field(default_factory=dict)
+    preserved_shared_resources: list[str] = Field(default_factory=list)
+    blockers: list[ProjectDeletionBlocker] = Field(default_factory=list)
+    warnings: list[ProjectDeletionBlocker] = Field(default_factory=list)
+
+
+class ProjectDeleteRequest(Input):
+    version_no: Version
+    confirmed: bool = True
+    confirm_project_name: str | None = Field(default=None, max_length=160)
+    impact_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ArtifactCleanupSummary(BaseModel):
+    cleaned: int = 0
+    shared_preserved: int = 0
+    already_missing: int = 0
+    failed: int = 0
+    deferred: int = 0
+
+
+class ProjectDeletionResultView(BaseModel):
+    deleted: Literal[True] = True
+    project_id: str
+    project_slug: str
+    project_name: str
+    has_business_history: bool
+    deleted_counts: dict[str, int] = Field(default_factory=dict)
+    artifact_cleanup: ArtifactCleanupSummary = Field(
+        default_factory=ArtifactCleanupSummary
+    )

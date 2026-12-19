@@ -21,7 +21,11 @@ const datasets = useLatest(() => [projectId.value, refresh.value] as const,
   ([id], signal) => api.all<Dataset>('/datasets?' + new URLSearchParams(id ? { project_id: id } : {}), signal),
   { keepPrevious: (next, previous) => Boolean(previous && next[0] === previous[0]) })
 const search = ref('')
-const byId = computed(() => new Map(projects.data.value?.map(item => [item.id, item.name])))
+const activeProjects = computed(() => (projects.data.value ?? []).filter(item => item.status === 'ACTIVE'))
+const byId = computed(() => new Map(projects.data.value?.map(item => [item.id, item])))
+const selectedProjectArchived = computed(() =>
+  Boolean(selected.value && byId.value.get(selected.value.project_id)?.status === 'ARCHIVED'),
+)
 const visible = computed(() => datasets.data.value?.filter(item =>
   item.name.toLowerCase().includes(search.value.trim().toLowerCase())) ?? [])
 const versions = useLatest(() => [selected.value?.id, refreshVersions.value] as const,
@@ -40,7 +44,8 @@ const cases = computed(() => {
 })
 function open(mode: 'create' | 'import') {
   save.error.value = undefined
-  project.value = projectId.value
+  const selectedIsActive = activeProjects.value.some(item => item.id === projectId.value)
+  project.value = selectedIsActive ? projectId.value : (activeProjects.value[0]?.id ?? '')
   name.value = tag.value = input.value = ''
   sensitivity.value = 'INTERNAL'
   egress.value = false
@@ -98,7 +103,9 @@ function download(version: DatasetVersion) {
       <div class="filters">
         <el-input v-model="search" :prefix-icon="Search" clearable :aria-label="t('Search datasets')" :placeholder="t('Search datasets')" />
         <el-select v-model="projectId" filterable clearable :value-on-clear="''" :placeholder="t('All Projects')" :aria-label="t('Projects')" @change="selected = undefined">
-        <el-option v-for="item in projects.data.value" :key="item.id" :label="item.name" :value="item.id" />
+        <el-option v-for="item in projects.data.value" :key="item.id"
+          :label="item.status === 'ARCHIVED' ? `${item.name} (${t('ARCHIVED')})` : item.name"
+          :value="item.id" />
       </el-select></div>
       <Failure :error="projects.error.value || datasets.error.value" />
       <el-table v-loading="datasets.busy.value && !datasets.data.value" class="section-gap" :data="visible"
@@ -106,7 +113,10 @@ function download(version: DatasetVersion) {
         <DatasetColumn :label="t('Name')" min-width="170">
           <template #default="{ row }">
             <el-button link type="primary" @click="selected = row">{{ row.name }}</el-button>
-            <p class="meta">{{ byId.get(row.project_id) ?? row.project_id }}</p>
+            <p class="meta">
+              {{ byId.get(row.project_id)?.name ?? row.project_id }}
+              <el-tag v-if="byId.get(row.project_id)?.status === 'ARCHIVED'" size="small" type="info">{{ t('ARCHIVED') }}</el-tag>
+            </p>
           </template>
         </DatasetColumn>
         <DatasetColumn :label="t('Sensitivity')" min-width="130"><template #default="{ row }"><el-tag effect="plain">{{ t(row.sensitivity_level) }}</el-tag></template></DatasetColumn>
@@ -115,7 +125,11 @@ function download(version: DatasetVersion) {
       </el-table>
     </section>
     <el-drawer :model-value="!!selected" :title="t('Dataset Versions')" size="min(760px, 94vw)" @close="selected = undefined">
-      <div class="section-head"><h2>{{ selected?.name }}</h2><el-button @click="open('import')">{{ t('Import Version') }}</el-button></div>
+      <div class="section-head">
+        <h2>{{ selected?.name }}</h2>
+        <el-button v-if="!selectedProjectArchived" @click="open('import')">{{ t('Import Version') }}</el-button>
+        <el-tag v-else size="small" type="info">{{ t('ARCHIVED') }}</el-tag>
+      </div>
       <Failure :error="versions.error.value || downloadAction.error.value" />
       <el-table v-loading="versions.busy.value && !versions.data.value" :data="versions.data.value ?? []" size="small">
         <DatasetVersionColumn prop="version_tag" :label="t('Version Tag')" />
@@ -129,7 +143,7 @@ function download(version: DatasetVersion) {
       <Failure :error="save.error.value" />
       <form class="form-stack" @submit.prevent="submit">
         <template v-if="dialog === 'create'">
-          <label>{{ t('Project') }}<el-select v-model="project" filterable><el-option v-for="item in projects.data.value" :key="item.id" :label="item.name" :value="item.id" /></el-select></label>
+          <label>{{ t('Project') }}<el-select v-model="project" filterable><el-option v-for="item in activeProjects" :key="item.id" :label="item.name" :value="item.id" /></el-select></label>
           <label>{{ t('Name') }}<el-input v-model="name" maxlength="160" required /></label>
           <label>{{ t('Sensitivity') }}<el-select v-model="sensitivity" @change="updateSensitivity"><el-option v-for="level in sensitivityLevels" :key="level" :label="t(level)" :value="level" /></el-select></label>
           <el-checkbox v-model="egress" :disabled="sensitivity === 'RESTRICTED'">{{ t('Allow External LLM') }}</el-checkbox>

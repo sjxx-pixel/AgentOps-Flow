@@ -24,6 +24,7 @@ from app.domains.pipelines.authority import (
     validate_execution_authority,
 )
 from app.domains.pipelines.runs import create_run_intent
+from app.domains.projects import require_git_binding
 from app.domains.workspaces.governance import credential_digest
 from app.domains.workspaces.membership import resolve as resolve_membership
 from app.models import (
@@ -160,6 +161,7 @@ def handle_webhook(
     project = db.scalar(select(Project).where(Project.id == project_id))
     if project is None:
         raise missing()
+    _, url, default_branch = require_git_binding(project)
     if not project.webhook_credential_id:
         raise forbidden()
     actor_id = db.scalar(
@@ -277,7 +279,7 @@ def handle_webhook(
     if project.status == "ARCHIVED":
         return 200, {"triggered": False, "reason": "Project is archived"}
 
-    expected_branch = project.webhook_branch_filter or project.default_branch
+    expected_branch = project.webhook_branch_filter or default_branch
     if branch != expected_branch:
         return 200, {
             "triggered": False,
@@ -307,7 +309,7 @@ def handle_webhook(
     initial_webhook_cred_sha = credential_digest(db, ctx, project.webhook_credential_id)
     initial_bp_id = blueprint.id
     if need_gitee_commit_verify or need_existing_verify:
-        repo = RepoRef(project.repository_url, project.credential_id)
+        repo = RepoRef(url, project.credential_id)
         authority_input = authority_input_for(blueprint)
         # Close transaction BEFORE external Git I/O and use frozen value objects only (F15).
         db.commit()
@@ -370,6 +372,7 @@ def handle_webhook(
         )
         if current_project is None:
             raise missing()
+        _, _, current_branch = require_git_binding(current_project)
         current_cred_sha = credential_digest(
             db, refreshed_ctx, current_project.webhook_credential_id
         )
@@ -378,7 +381,7 @@ def handle_webhook(
             or current_project.version_no != initial_version
             or current_project.webhook_credential_id != initial_webhook_cred
             or current_cred_sha != initial_webhook_cred_sha
-            or (current_project.webhook_branch_filter or current_project.default_branch) != branch
+            or (current_project.webhook_branch_filter or current_branch) != branch
         ):
             raise ServiceError(
                 409,

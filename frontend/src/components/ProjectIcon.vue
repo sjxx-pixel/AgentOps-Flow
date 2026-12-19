@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { FolderGit2, Github, HardDrive } from 'lucide-vue-next'
+import { FolderGit2, Github, HardDrive, Laptop } from 'lucide-vue-next'
 import type { Provider } from '../contracts'
-defineProps<{ provider?: Provider }>()
+defineProps<{ provider?: Provider | null }>()
 </script>
 
 <template>
-  <span class="provider-icon" :class="provider" aria-hidden="true">
-    <component :is="provider === 'local' ? HardDrive : provider === 'github' ? Github : FolderGit2" :size="19" />
+  <span class="provider-icon" :class="provider ?? 'local-only'" aria-hidden="true">
+    <component :is="!provider ? Laptop : provider === 'local' ? HardDrive : provider === 'github' ? Github : FolderGit2" :size="19" />
   </span>
 </template>
 
@@ -23,5 +23,5 @@ defineProps<{ provider?: Provider }>()
 }
 
 .github { color: var(--ink); background: var(--subtle); }
-.local { color: var(--success); background: var(--success-bg); }
+.local, .local-only { color: var(--success); background: var(--success-bg); }
 </style>

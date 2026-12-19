@@ -11,6 +11,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
     bind_host: str = "127.0.0.1"
+    host_offline_timeout: int = Field(default=60, ge=1)
     reconcile_interval_seconds: float = 2.0
     enable_background_reconciler: bool = True
     frontend_port: int = 15173

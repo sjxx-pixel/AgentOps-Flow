@@ -23,7 +23,8 @@ const endpoint = computed(() => project.value ? projectPath(project.value) : '')
 const projects = useLatest(() => '', (_, signal) => projectContext.loadProjects(api, { signal }))
 watch(projects.data, list => {
   if (!project.value && list?.length && route && route.path === '/quality-gates') {
-    const preferred = projectContext.resolvedId || list[0].id
+    const preferred = projectContext.resolvedId || list.find(item => item.status === 'ACTIVE')?.id || ''
+    if (!preferred) return
     project.value = preferred
     if (router) void router.replace(projectSectionPath(preferred, 'quality-gate'))
   }

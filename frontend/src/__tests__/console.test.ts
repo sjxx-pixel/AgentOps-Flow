@@ -25,7 +25,8 @@ async function setup(path: string) {
     history: createMemoryHistory(),
     routes: [
       { path: '/login', component: Login },
-      { path: '/projects', component: Projects },
+      { path: '/projects', component: Projects, props: { viewMode: 'active' } },
+      { path: '/archived-projects', component: Projects, props: { viewMode: 'archived' } },
       { path: '/runs', component: WorkspaceRuns },
       { path: '/runs/:id', component: { template: '<div />' } },
       { path: '/projects/:id/runs', component: { template: '<div />' } },
@@ -138,26 +139,31 @@ function page(items: unknown[]) {
 }
 
 describe('workspace navigation', () => {
-  it('filters across project pages by repository, slug and name together with status', async () => {
+  it('filters active projects separately and lists archived projects on /archived-projects', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => page(projects)))
     const wrapper = await setup('/projects')
     try {
       const input = wrapper.get('.filters input')
+      // Active view shows only 22 active projects (p21 is ARCHIVED and isolated to /archived-projects)
       expect(wrapper.findAll('.project-row')).toHaveLength(20)
       await wrapper.get('.pager button:last-child').trigger('click')
-      expect(wrapper.findAll('.project-row')).toHaveLength(3)
-      for (const query of ['INDEX-21', ' app-21 ', 'Project 21']) {
-        await input.setValue(query)
-        expect(wrapper.findAll('.project-row')).toHaveLength(1)
-        expect(wrapper.get('.project-row a').attributes('href')).toBe('/projects/p21')
-      }
-      wrapper.getComponent(Projects).getComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', 'ACTIVE')
-      await nextTick()
+      expect(wrapper.findAll('.project-row')).toHaveLength(2)
+      await input.setValue('Project 21')
       expect(wrapper.text()).toContain('No projects found')
       await wrapper.get('.empty button').trigger('click')
       expect(wrapper.findAll('.project-row')).toHaveLength(20)
       expect(wrapper.get('.project-row a').attributes('href')).toBe('/projects/p0')
     } finally { wrapper.unmount() }
+
+    const archivedWrapper = await setup('/archived-projects')
+    try {
+      const input = archivedWrapper.get('.filters input')
+      for (const query of ['INDEX-21', ' app-21 ', 'Project 21']) {
+        await input.setValue(query)
+        expect(archivedWrapper.findAll('.project-row')).toHaveLength(1)
+        expect(archivedWrapper.get('.project-row a').attributes('href')).toBe('/projects/p21')
+      }
+    } finally { archivedWrapper.unmount() }
   })
 
   it('offers a slug without replacing a manual edit', async () => {
@@ -184,7 +190,7 @@ describe('workspace navigation', () => {
       await wrapper.get('button[aria-label="Archive · Project 0"]').trigger('click')
       await flushPromises()
       expect(fetcher).toHaveBeenCalledTimes(1)
-      await wrapper.get('.el-dialog__footer .el-button--danger').trigger('click')
+      await wrapper.get('.el-dialog__footer .el-button--warning').trigger('click')
       await flushPromises()
       expect(fetcher).toHaveBeenCalledWith('/api/v1/projects/p0',
         expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ version_no: 3, status: 'ARCHIVED' }) }))
@@ -218,6 +224,7 @@ describe('workspace navigation', () => {
 function activityApi(path: string) {
   if (path.includes('/system/health')) return Response.json({ status: 'ok' })
   if (path.includes('/system/dependencies')) return Response.json({ items: [] })
+  if (path.includes('/local-workspace/hosts') || path.includes('/local-workspace/projects/summary')) return Response.json([])
   if (path.includes('/runs?')) {
     const project = path.includes('/p1/') ? 1 : 0
     return page(Array.from({ length: 10 }, (_, index) => ({
@@ -242,7 +249,7 @@ describe('recent pipeline activity', () => {
       expect(urls()).toEqual([1, 3, 5, 7, 9].map(index => '/runs/run-' + index))
       await failed.trigger('click')
       expect(urls()).toHaveLength(10)
-      expect(fetcher).toHaveBeenCalledTimes(5)
+      expect(fetcher).toHaveBeenCalledTimes(7)
     } finally { wrapper.unmount() }
   })
 

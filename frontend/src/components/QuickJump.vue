@@ -6,7 +6,7 @@ import { useApi } from '../api'
 import { projectPath, type Project } from '../contracts'
 import { useLatest } from '../evaluation'
 import { t } from '../i18n'
-import { matchesProject, pages, projectSectionPath, projectSections } from '../navigation'
+import { matchesProject, pages, projectSectionPath, projectSectionsFor } from '../navigation'
 import { useProjectContext } from '../projectContext'
 import Failure from './Failure.vue'
 
@@ -22,11 +22,12 @@ const projects = useLatest(() => '', (_, signal) => ctx.loadProjects(api, { sign
 const options = computed(() => {
   const search = query.value.trim().toLowerCase()
   const activeId = ctx.resolvedId
-  const activeName = ctx.activeProject?.name ?? t('Current Project')
+  const activeProj = ctx.activeProject
+  const activeName = activeProj?.name ?? t('Current Project')
   const links = pages.filter(page => (t(page.title) + ' ' + page.title).toLowerCase().includes(search))
     .map(page => ({ ...page, title: t(page.title), hint: t('Workspace') }))
-  const projectLinks = activeId
-    ? projectSections.filter(section => (t(section.title) + ' ' + section.title).toLowerCase().includes(search))
+  const projectLinks = activeId && activeProj
+    ? projectSectionsFor(activeProj).filter(section => (t(section.title) + ' ' + section.title).toLowerCase().includes(search))
       .map(section => ({
         title: t(section.title),
         path: projectSectionPath(activeId, section.key),
@@ -34,7 +35,8 @@ const options = computed(() => {
         hint: activeName,
       }))
     : []
-  const matches = (projects.data.value ?? []).filter(project => matchesProject(project, search))
+  const matches = (projects.data.value ?? [])
+    .filter(project => project.status === 'ACTIVE' && matchesProject(project, search))
     .map(project => ({ title: project.name, path: projectPath(project.id), icon: FolderGit2, hint: project.slug }))
   return search ? [...matches, ...projectLinks, ...links] : [...links, ...projectLinks, ...matches]
 })

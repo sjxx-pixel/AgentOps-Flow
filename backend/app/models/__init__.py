@@ -25,4 +25,11 @@ from .evaluation import GateWaiver as GateWaiver
 from .delivery import DeploymentEnvironment as DeploymentEnvironment
 from .delivery import Release as Release
 from .delivery import DiagnosticReport as DiagnosticReport
+from .local_workspace import DevelopmentHost as DevelopmentHost
+from .local_workspace import AuthorizedRoot as AuthorizedRoot
+from .local_workspace import LocalProjectBinding as LocalProjectBinding
+from .local_workspace import DevelopmentService as DevelopmentService
+from .local_workspace import DevelopmentRuntime as DevelopmentRuntime
+from .local_workspace import PortLease as PortLease
+from .local_workspace import DevelopmentHostCommand as DevelopmentHostCommand
 from .remediation import RemediationProposal as RemediationProposal

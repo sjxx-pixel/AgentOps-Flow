@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.5.0-preview.1 (Developer Edition — Local Dev Workspace, Windows MVP)
+
+> Open-source preview release of the `v1.5` Local Dev Workspace Windows MVP (built from verified `v1.5.0-windows-rc` baseline `a56227d`). Local runtime log collection (`Option C`) remains intentionally disabled, and Linux/macOS host companions (`P10-D`) remain deferred.
+
+### Live-Verified Capabilities Added Since `1.4.0-preview.1` (Windows Host & Browser Tested)
+
+- **Git-Optional Projects & Local Dev Workspace Schema (`P10-A`, Alembic `0008–0011`)**:
+  - Unified `Project` identity supporting `LOCAL_ONLY` and `GIT_BOUND` lifecycles with audited Git attachment preserving `project_id`.
+  - Added `local_workspace` aggregates (`development_hosts`, `authorized_roots`, `local_project_bindings`, `development_services`, `development_runtimes`, physical host-scoped `port_leases`), discovery curation persistence (`0009`), runtime port observability (`0010`), and normalized directory ownership identity (`0011`).
+- **Opt-In Windows Host Companion (`aof-hostd`, `P10-B` Option C)**:
+  - One-time human-approved host pairing with revocable Workspace-scoped device credentials, fail-closed physical host identity (`MachineGuid` + DPAPI), outbound polling to `127.0.0.1`, bounded static directory browsing & multi-service project discovery (symlink/junction rejection, `package.json` minimal script exposure with `SCRIPT_CONTAINS_HOST_PATH` & `script_sha256` integrity), typed confirmed launch profiles (`shell=False`), Win32 Job Object + `GetProcessTimes` ownership, loopback TCP/HTTP health probes, and physical port-conflict detection.
+- **Directory Ownership Invariants, Controlled Project Deletion, & Dedicated Archived Navigation**:
+  - Enforced exact, case-folded, parent/child overlap, and cross-root directory ownership invariants with live conflict previews.
+  - Added two-step `deletion-preview` + controlled permanent project deletion (exact name strong confirmation when business history exists, 1:1 `impact_digest` scope parity including terminal `DevelopmentHostCommand` IDs, preserving sibling projects, shared credentials/artifacts, and host source files, while remaining strictly fail-closed on `LIVE_DEPLOYMENT_PRESENT`).
+  - Dedicated `/archived-projects` view, `ACTIVE`-only daily workspace selectors, and `/runs` clarified as `Pipeline Runs (CI/CD)`.
+- **Developer-First Local Workspace UI & `ProjectContextReader` v1 (`P10-C`)**:
+  - Read-only `GET /api/v1/projects/{id}/context` (`schema_version=1`, `Cache-Control: no-store`, zero secrets/host absolute paths) and local workspace overview APIs.
+  - Vue 3 UI for `Settings -> Local Hosts`, `Discover Local Projects` (aligned two-tier browse rows, inline scoped directory scan inside Tab 1, explicit exclude/restore hints), `Dashboard` paired `New Project` + `Discover Local Projects` empty-state CTAs, and `ProjectDetail -> Local Dev Workspace`.
+
+### Explicitly Disabled / Deferred in `1.5.0-preview.1`
+
+- **Local Runtime Log Collection (`Option C`, Disabled)**: Companion child stdio is redirected to `os.devnull` and local log endpoints return `501 LOCAL_LOGS_DISABLED` (Jenkins CI/CD `Journal` is unchanged).
+- **Linux / macOS Host Companion (`P10-D`, Deferred to `v1.5.x`)**: Separate per-OS live certification on Linux (`cgroup v2`/PGID) and macOS (POSIX PGID) is pending.
+- **Active Deployment Environment Decommissioning (`LIVE_DEPLOYMENT_PRESENT`, Deferred to CD Follow-Up)**: Projects with active deployed environments remain fail-closed on permanent deletion until controlled environment decommissioning is implemented.
+- **Downstream Milestones**: `v1.6-A`, `v1.6-B` (Stage 1 Verifier Worker), `v1.7`, and external `Wave Q3` / `V1–V6` remain deferred / `BLOCKED`.
+
+---
+
 ## 1.4.0-preview.1 (Developer Edition — Open-Source Preview)
 
 ### Live-Verified Capabilities Added Since `1.1.0` (Real Container & Runtime Tested)
@@ -12,9 +40,8 @@
   - Per-run `run_eval` toggle with `-noeval` job isolation and `QualityGatePolicy.allow_skipped_eval` (preserving protected-environment guards), SQLite write concurrency (`busy_timeout=15000` + `BEGIN IMMEDIATE`), manifest-first bounded stack scanning, paginated remote Git commit fetching, and Jenkins post-failure stage normalization + ANSI console-note stripping.
 - **Offline & Online Failure Diagnostics Hardening**:
   - Evidence-driven `OFFLINE` / `FAST` / `DEEP` diagnostic routing with recursive Baseline/cache egress enforcement (`403 EGRESS_DENIED`), configurable segmented HTTP timeouts (`llm_connect_timeout_seconds`, `llm_diagnose_timeout_seconds`, `llm_remediation_timeout_seconds`) and diagnostic output token budget (`llm_diagnose_max_tokens=4096`), explicit classification of `output_truncated` vs. `unexpected_model_action` vs. `invalid_diagnostic_schema`, and redacted structured failure warning logs (live-verified with DeepSeek online diagnosis `HTTP 201`).
-- **Protected-Environment Trust Guard, Web Console Pipeline Workbench, & Windows Clean Cold-Start**:
-  - Live-verified `409 GATE_BLOCKED` rejection when `SELF_REPORTED` evidence targets a `PROTECTED` environment, isolated `REPO_COMPOSE` local deployment & volume-preserving rollback, and Windows PowerShell + Docker Desktop clean cold-start (`scripts/quickstart.ps1` + `scripts/init_demo_repo.py`; `PARTIAL-PASS` on initial cold-cache wheel download timeout, warmed-cache run passed).
-  - Reorganized Web Console navigation into a Workspace Global + 8-step Current Project Pipeline Workbench (`Overview → Pipeline Designer → Quality Gates → Pipeline Runs → Evaluations → Version Comparison → Deployments → Diagnostics`) with top-left back navigation and unified semantic button hierarchy; verified via `77/77` frontend Vitest, `vue-tsc`, Vite build, and manual authenticated browser walkthrough.
+- **Protected-Environment Trust Guard & Windows Clean Cold-Start**:
+  - Live-verified `409 GATE_BLOCKED` rejection when `SELF_REPORTED` evidence targets a `PROTECTED` environment, isolated `REPO_COMPOSE` local deployment & volume-preserving rollback, and Windows PowerShell + Docker Desktop clean cold-start (`scripts/quickstart.ps1` + `scripts/init_demo_repo.py`).
 
 ### Automated-Test Verified Capabilities Added Since `1.1.0` (Not Separately Live-Tested in Preview)
 
@@ -32,8 +59,9 @@
 - **Guarded Auto-Remediation (`domains/remediations/`)**:
   - Security guardrails (`patch_guard` path restrictions to top-level `app/`/`src/`/`prompts/`/`contexts/`, `403` egress block, isolated bare-repo preparation, zero deployment/waiver/baseline authority `409`) are verified via live/automated tests. End-to-end cloud LLM unified-diff acceptance and verification replay remain incomplete (deferred to the post-preview Auto-Remediation Enhancement Track; remote Git repositories also require manually pushing `aof-remediation/<id8>` before `/verify`).
 
-### Deferred / Not Yet Shipped in This Preview
+### Pending Manual Verification & Deferred / Not Yet Shipped in This Preview
 
+- **Authenticated Web Console Interactive UI Walkthrough (Pending Manual Sign-Off)**: Frontend typecheck, `64` Vitest unit tests, production Vite build, and Nginx proxy `200 OK` checks pass; full authenticated browser sign-off across all preview views remains pending manual execution.
 - **Dedicated Linux Verifier Worker & End-to-End Protected `PLATFORM_ATTESTED` Execution (Deferred)**: `protected_runner.py` / `protected_judge.py` remain frozen and unwired in the container topology; protected production Judge releases remain strictly **Fail-Closed**.
 - **External Independent Platform QA & Ablation Experiments (Blocked / Deferred)**: `qa/platform_qa/` scaffold is verified by automated tests, while external sealed cross-project blind testing and `V1–V6` ablations remain blocked on external QA splits and human adjudications.
 - **Additional Deferred / Known Items**: `MANAGED_IMAGE` CI build in the default local Compose stack (requires external `BUILDKIT_HOST`), native Linux/macOS cold-start live testing (`scripts/quickstart.sh` statically reviewed only), and tracked low-priority debt (such as short-secret substring over-redaction in `Redactor`).

@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import hashlib
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -13,7 +14,7 @@ from app.core.security_guards import canonical_digest
 from app.domains.audit import append
 from app.domains.evaluations.baseline import TRUST_RANK
 from app.domains.evaluations.runs import serialize_eval_run
-from app.domains.projects import load_project, require_operator
+from app.domains.projects import load_project, require_git_binding, require_operator
 from app.domains.quality_gates.policy import check_delivery_gate_eligibility
 from app.domains.workspaces.governance import credential_digest
 from app.models import (
@@ -125,6 +126,7 @@ def authorization_snapshot_digest(
     automation_policy_sha256: str | None = None,
     compose_content_sha256: str | None = None,
 ) -> str:
+    _, url, _ = require_git_binding(project)
     proj_cred_sha = (
         credential_digest(db, ctx, project.credential_id)
         if db is not None and ctx is not None
@@ -142,7 +144,7 @@ def authorization_snapshot_digest(
             "decision_eval_run_id": decision.eval_run_id if decision else None,
             "waiver_id": waiver.id if waiver else None,
             "project_status": project.status,
-            "repository_url": project.repository_url,
+            "repository_url": url,
             "project_credential_id": project.credential_id,
             "project_credential_sha256": proj_cred_sha,
             "deploy_mode": env.deploy_mode,
@@ -251,7 +253,8 @@ def resolve_effective_automation_policy(
     )
     if blueprint is None or blueprint.existing_jenkinsfile_mode != "GENERATED":
         return None, blueprint, target_env
-    effective_branch = project.webhook_branch_filter or project.default_branch
+    _, _, default_branch = require_git_binding(project)
+    effective_branch = project.webhook_branch_filter or default_branch
     cred_sha = credential_digest(db, ctx, project.webhook_credential_id)
     if cred_sha in (None, "MISSING"):
         return None, blueprint, target_env
@@ -594,12 +597,13 @@ def create(
 
     # Pre-read external inputs (stored OCI bytes or committed Compose file) outside the mutating tx.
     pre_project = load_project(db, ctx, project_id)
+    _, pre_url, _ = require_git_binding(pre_project)
     pre_env_row = environment(db, ctx, str(data.environment_id))
     pre_run = _load_pipeline_run(db, ctx, str(data.pipeline_run_id))
     if pre_env_row.project_id != project_id or pre_run.project_id != project_id:
         raise missing()
     pre_mode = pre_env_row.deploy_mode
-    pre_repo = RepoRef(pre_project.repository_url, pre_project.credential_id)
+    pre_repo = RepoRef(pre_url, pre_project.credential_id)
     pre_commit = pre_run.commit_sha
     pre_compose_file = pre_env_row.compose_file
     pre_entry = pre_env_row.entry_service
@@ -627,6 +631,7 @@ def create(
     def execute():
         nonlocal binding
         project = load_project(db, ctx, project_id)
+        _, url, _ = require_git_binding(project)
         if project.status == "ARCHIVED":
             raise ServiceError(409, "CONFLICT", "Project is archived")
         env = environment(db, ctx, str(data.environment_id))
@@ -639,7 +644,7 @@ def create(
         compose_sha: str | None = None
         if env.deploy_mode == "REPO_COMPOSE":
             resolved_tag = data.image_tag or f"repo-compose:{run.commit_sha[:12]}"
-            cache_key = (project.repository_url, run.commit_sha, env.compose_file)
+            cache_key = (url, run.commit_sha, env.compose_file)
             compose_bytes = compose_bytes_cache.get(cache_key)
             if env.protection_level == "PROTECTED" and compose_bytes is None:
                 raise ServiceError(
@@ -741,19 +746,22 @@ def create(
             raise
     db.rollback()
     token, build_num, commit_sha, ctrl = binding
-    stored = manifests.fetch(
-        ctx,
-        token,
-        build_num,
-        commit_sha,
-        data.image_tag,
-        data.image_digest,
-        expected_controller=ctrl,
-    )
-    if not stored:
-        raise unverified()
-    # Recheck authorization, image binding and ownership after external I/O.
-    return command(db, ctx, "release.create", project_id, data, key, execute)
+    artifact_store = getattr(manifests, "artifacts", None)
+    pub_scope = getattr(artifact_store, "publishing_scope", None)
+    with pub_scope(ctx) if callable(pub_scope) else nullcontext():
+        stored = manifests.fetch(
+            ctx,
+            token,
+            build_num,
+            commit_sha,
+            data.image_tag,
+            data.image_digest,
+            expected_controller=ctrl,
+        )
+        if not stored:
+            raise unverified()
+        # Recheck authorization, image binding and ownership after external I/O.
+        return command(db, ctx, "release.create", project_id, data, key, execute)
 
 
 def current_subject(db, ctx, env, subject):

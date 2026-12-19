@@ -25,7 +25,10 @@ defineProps<{ rows: Run[]; blueprints?: Blueprint[]; projects?: Map<string, Proj
       </RouterLink>
       <code class="run-id" :title="run.id">{{ run.id.slice(0, 8) }}</code>
       <div class="source">
-        <RouterLink v-if="projects" :to="projectPath(run.project_id) + '/runs'">{{ projects.get(run.project_id)?.name ?? run.project_id }}</RouterLink>
+        <div v-if="projects" class="source-proj">
+          <RouterLink :to="projectPath(run.project_id) + '/runs'">{{ projects.get(run.project_id)?.name ?? run.project_id }}</RouterLink>
+          <el-tag v-if="projects.get(run.project_id)?.status === 'ARCHIVED'" size="small" type="info">{{ t('ARCHIVED') }}</el-tag>
+        </div>
         <div class="branch"><GitBranch :size="13" /><span>{{ run.branch }}</span></div>
       </div>
       <div class="commit">
@@ -70,6 +73,7 @@ defineProps<{ rows: Run[]; blueprints?: Blueprint[]; projects?: Map<string, Proj
 .run-record > svg { justify-self: end; }
 .run-id { font-size: 12.5px; font-weight: 500; color: var(--ink); white-space: nowrap; }
 .source { display: grid; justify-items: center; gap: 2px; min-width: 0; }
+.source-proj { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: center; }
 .source a { font-weight: 600; }
 .branch { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
 .commit { display: flex; flex-wrap: nowrap; justify-content: center; gap: 8px; align-items: center; min-width: 0; }
