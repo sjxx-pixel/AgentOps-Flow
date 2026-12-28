@@ -110,13 +110,22 @@ describe('console states', () => {
   })
 
   it('renders project rows from the response and surfaces a structured refresh failure', async () => {
-    const fetcher = vi.fn(async () => Response.json({ items: [], total: 0, page: 1, page_size: 20 }))
-      .mockResolvedValueOnce(Response.json({ items: [{ id: 'p1', name: 'Order Support', slug: 'order-support',
-        status: 'ACTIVE', provider: 'local', default_branch: 'main', repository_url: '/mnt/demo-repos/order-support-agent' }],
-        total: 1, page: 1, page_size: 20 }))
-      .mockResolvedValueOnce(Response.json({ error: {
-        code: 'DEPENDENCY_UNAVAILABLE', message: 'Service unavailable', correlation_id: 'request-a',
-      } }, { status: 503 }))
+    let projectCalls = 0
+    const fetcher = vi.fn(async (url: string) => {
+      if (url.includes('/local-workspace/')) return Response.json([])
+      if (url.includes('/projects')) {
+        projectCalls += 1
+        if (projectCalls === 1) {
+          return Response.json({ items: [{ id: 'p1', name: 'Order Support', slug: 'order-support',
+            status: 'ACTIVE', provider: 'local', default_branch: 'main', repository_url: '/mnt/demo-repos/order-support-agent' }],
+            total: 1, page: 1, page_size: 20 })
+        }
+        return Response.json({ error: {
+          code: 'DEPENDENCY_UNAVAILABLE', message: 'Service unavailable', correlation_id: 'request-a',
+        } }, { status: 503 })
+      }
+      return Response.json({ items: [], total: 0, page: 1, page_size: 20 })
+    })
     vi.stubGlobal('fetch', fetcher)
     const wrapper = await setup('/projects')
     expect(wrapper.get('main a[href="/projects/p1"]').text()).toBe('Order Support')
@@ -182,14 +191,17 @@ describe('workspace navigation', () => {
   })
 
   it('does not send an archive command until the project is confirmed', async () => {
-    const fetcher = vi.fn(async (_url: string, options: RequestInit) =>
-      options.method === 'PATCH' ? Response.json({}) : page([projects[0]]))
+    const fetcher = vi.fn(async (url: string, options: RequestInit) => {
+      if (options.method === 'PATCH') return Response.json({})
+      if (url.includes('/local-workspace/')) return Response.json([])
+      return page([projects[0]])
+    })
     vi.stubGlobal('fetch', fetcher)
     const wrapper = await setup('/projects')
     try {
       await wrapper.get('button[aria-label="Archive · Project 0"]').trigger('click')
       await flushPromises()
-      expect(fetcher).toHaveBeenCalledTimes(1)
+      expect(fetcher.mock.calls.filter(([, opts]) => opts?.method === 'PATCH')).toHaveLength(0)
       await wrapper.get('.el-dialog__footer .el-button--warning').trigger('click')
       await flushPromises()
       expect(fetcher).toHaveBeenCalledWith('/api/v1/projects/p0',

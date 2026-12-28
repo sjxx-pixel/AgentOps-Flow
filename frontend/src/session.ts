@@ -20,5 +20,5 @@ export const useSession = defineStore('session', () => {
   function authenticated() {
     return !!token.value && !!workspace.value && Date.parse(expiresAt.value) > Date.now()
   }
-  return { token, workspace, start, end, authenticated }
+  return { token, workspace, expiresAt, start, end, authenticated }
 })

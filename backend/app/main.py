@@ -25,11 +25,19 @@ from app.adapters.git.remediation import RemediationGitAdapter
 from app.adapters.llm import ModelProviders
 from app.adapters.protocols import RedactedEvent, SealedSecret
 from app.adapters.identity import LocalJwtIdentityAdapter
-from app.adapters.observability import StructuredLogObservabilityAdapter
+from app.adapters.observability import (
+    LangfuseObservabilityAdapter,
+    StructuredLogObservabilityAdapter,
+)
 from app.adapters.secrets import LocalEncryptedSecretAdapter
 from app.adapters.local_workspace import CompanionCommandRuntimeProvider
+from app.adapters.knowledge import build_knowledge_connectors
+from app.adapters.knowledge.host_companion_bridge import make_host_companion_file_reader
+from app.domains.knowledge import KnowledgeService
 from app.domains.local_workspace.companion_auth import CompanionReplayCache
+from app.api.knowledge_routes import router as knowledge_router
 from app.api.local_workspace_routes import router as local_workspace_router
+from app.api.mcp_routes import router as mcp_router
 from app.api.deps import canonical_id
 from app.adapters.ci import JenkinsAdapter
 from app.adapters.deploy import JenkinsComposeDeploymentAdapter
@@ -44,6 +52,7 @@ from app.api.evaluations_routes import router as evaluations_router
 from app.api.quality_gates_routes import router as quality_gates_router
 from app.api.projects_routes import router as projects_router
 from app.api.remediations_routes import router as remediations_router
+from app.api.snapshots_routes import router as snapshots_router
 from app.domains.workspaces.membership import membership_query
 from app.api.routes import router
 from app.core.attestation import VerifierKeyRing, load_or_bootstrap_verifier_public_key
@@ -52,10 +61,31 @@ from app.core.context import AccessContext
 from app.core.db import create_db_engine
 from app.core.errors import ServiceError
 from app.core.redaction import Redactor
+from app.core.security_guards import GitNetworkPolicy
 from app.core.throttle import LoginThrottle
 from app.domains.workspaces.bootstrap import bootstrap
+from app.domains.workspaces.governance import (
+    GIT_HTTP_CREDENTIAL_KINDS,
+    GIT_SSH_CREDENTIAL_KINDS,
+    load_git_network_policy,
+    redactor_for,
+)
 from app.models import Credential, User
 from app.models.base import new_id, utcnow
+
+
+def _alembic_config(database_url: str) -> Config:
+    import sys
+
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass and (Path(meipass) / "alembic.ini").is_file():
+        root = Path(meipass)
+    else:
+        root = Path(__file__).resolve().parents[1]
+    cfg = Config(str(root / "alembic.ini"))
+    cfg.set_main_option("script_location", str(root / "migrations"))
+    cfg.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
+    return cfg
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -63,9 +93,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        cfg = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
-        cfg.set_main_option("sqlalchemy.url", settings.database_url.replace("%", "%%"))
-        command.upgrade(cfg, "head")
+        command.upgrade(_alembic_config(settings.database_url), "head")
         engine = create_db_engine(settings.database_url)
         sessions = sessionmaker(engine)
         try:
@@ -100,6 +128,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         else None
                     )
 
+            git_cred_kinds = tuple(
+                sorted(GIT_HTTP_CREDENTIAL_KINDS | GIT_SSH_CREDENTIAL_KINDS)
+            )
+
             def git_credential(
                 ctx: AccessContext, identifier: str
             ) -> SealedSecret | None:
@@ -108,21 +140,45 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         select(Credential.ciphertext, Credential.key_version).where(
                             Credential.workspace_id == ctx.workspace_id,
                             Credential.id == identifier,
-                            Credential.kind.in_(['git','github','gitee']),
+                            Credential.kind.in_(git_cred_kinds),
                         )
                     ).one_or_none()
                     return SealedSecret(*row) if row else None
 
+            def git_policy(ctx: AccessContext) -> GitNetworkPolicy:
+                with sessions() as db:
+                    return load_git_network_policy(db, ctx, settings=settings)
+
             app.state.settings = settings
             app.state.companion_replay_cache = CompanionReplayCache()
             app.state.development_runtime_provider = CompanionCommandRuntimeProvider(app.state)
-            app.state.identity = LocalJwtIdentityAdapter(signing, lookup)
+            app.state.identity = LocalJwtIdentityAdapter(
+                signing,
+                lookup,
+                session_ttl_minutes=settings.session_ttl_minutes,
+            )
             app.state.throttle = LoginThrottle()
             app.state.engine = engine
             app.state.sessions = sessions
             app.state.secrets = LocalEncryptedSecretAdapter(master)
+            app.state.knowledge_connectors = build_knowledge_connectors(
+                settings.local_knowledge_roots,
+                shared_control_plane_roots=settings.shared_local_knowledge_roots,
+                host_companion_reader=make_host_companion_file_reader(sessions),
+            )
+            app.state.knowledge = KnowledgeService(
+                sessions,
+                app.state.knowledge_connectors,
+                app.state.secrets,
+                redactor_factory=lambda ctx: redactor_for(app.state, ctx),
+            )
             app.state.git = RoutingGitProvider(
-                settings.local_git_roots, app.state.secrets, git_credential
+                settings.local_git_roots,
+                app.state.secrets,
+                git_credential,
+                policy_lookup=git_policy,
+                mirrors_dir=settings.git_mirrors_dir,
+                ca_bundles_dir=settings.git_ca_bundles_dir,
             )
             app.state.remediation_git = RemediationGitAdapter(
                 app.state.git, settings.remediation_repos_dir
@@ -144,7 +200,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             eval_verifier_keys.register(verifier_pub_key)
             app.state.active_verifier_key_id = active_verifier_key_id
             app.state.eval_verifier_keys = eval_verifier_keys
-            app.state.observability = StructuredLogObservabilityAdapter(Redactor())
+            app.state.observability = LangfuseObservabilityAdapter(
+                sessions,
+                app.state.secrets,
+                fallback=StructuredLogObservabilityAdapter(Redactor()),
+                redactor_factory=lambda ctx: redactor_for(app.state, ctx),
+            )
             with sessions() as db:
                 app.state.bootstrap_workspace_id = bootstrap(db, settings)
             app.state.ci = JenkinsAdapter(sessions, app.state.secrets)
@@ -189,6 +250,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(router)
     app.include_router(local_workspace_router)
     app.include_router(projects_router)
+    app.include_router(snapshots_router)
     app.include_router(runs_router)
     app.include_router(deployments_router)
     app.include_router(diagnostics_router)
@@ -196,6 +258,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(evaluations_router)
     app.include_router(quality_gates_router)
     app.include_router(remediations_router)
+    app.include_router(knowledge_router)
+    app.include_router(mcp_router)
 
     def error(request, status, code, message, details=None):
         correlation = request.state.correlation_id

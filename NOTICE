@@ -1,0 +1,34 @@
+AgentOpsFlow
+Copyright 2026 AgentOpsFlow Contributors
+
+This product includes software developed by the AgentOpsFlow Contributors,
+licensed under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+Third-Party Open-Source Acknowledgements
+================================================================================
+
+AgentOpsFlow integrates with, builds upon, or optionally connects to the
+following open-source projects and specifications. Each component remains
+governed by its own license terms:
+
+- DeepEval — Apache License 2.0 (optional LLM/RAG evaluation provider)
+- Promptfoo — MIT License (optional black-box E2E and red-team evaluation provider)
+- Langfuse — MIT License (core; optional external observability integration,
+  not bundled or required)
+- Jenkins — MIT License (execution-plane CI/CD orchestration)
+- FastAPI — MIT License (control-plane HTTP API framework)
+- SQLAlchemy & Alembic — MIT License (ORM and database schema migrations)
+- Vue 3 — MIT License (web and desktop console UI framework)
+- Element Plus — MIT License (UI component library)
+- Apache ECharts — Apache License 2.0 (data visualization and charting)
+- Tauri 2 — MIT / Apache License 2.0 (native desktop application shell)
+- Model Context Protocol (MCP) — open protocol specification for agent tool
+  integration
+
+Disclaimer of Affiliation
+-------------------------
+AgentOpsFlow is an independent open-source project and is not affiliated with,
+endorsed by, or sponsored by any of the upstream projects, organizations, or
+trademark holders listed above. All product names, logos, and trademarks are
+the property of their respective owners.

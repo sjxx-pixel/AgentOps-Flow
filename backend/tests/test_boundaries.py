@@ -95,13 +95,14 @@ def test_benchmark_fakeip_requires_https_git_host_and_opt_in(monkeypatch, url, a
 
 def test_git_fakeip_setting_and_pinned_tls_hostname(monkeypatch, platform):
     app, _, _ = platform
+    ctx = context(app.state.bootstrap_workspace_id)
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(0, 0, 0, "", ("198.18.0.12", 443))])
     repo = RepoRef("https://github.com/example/project", None)
     monkeypatch.setenv("ALLOW_BENCHMARK_FAKEIP_GIT_HOSTS", "false")
     assert not Settings().allow_benchmark_fakeip_git_hosts
     disabled = RoutingGitProvider((), app.state.secrets, lambda ctx, identifier: None)
     with pytest.raises(ServiceError):
-        disabled.validate_repository("github", repo)
+        disabled.validate_repository(ctx, "github", repo)
 
     def handle(transport, request):
         assert request.url.scheme == "https"
@@ -113,8 +114,8 @@ def test_git_fakeip_setting_and_pinned_tls_hostname(monkeypatch, platform):
     monkeypatch.setenv("ALLOW_BENCHMARK_FAKEIP_GIT_HOSTS", "true")
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle)
     enabled = RoutingGitProvider((), app.state.secrets, lambda ctx, identifier: None)
-    enabled.validate_repository("github", repo)
-    enabled.test_connection(context(app.state.bootstrap_workspace_id), repo)
+    enabled.validate_repository(ctx, "github", repo)
+    enabled.test_connection(ctx, repo)
 
 
 def test_artifacts(platform):

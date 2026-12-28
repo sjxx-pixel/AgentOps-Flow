@@ -1,89 +1,126 @@
 # Changelog
 
-## 1.5.0-preview.1 (Developer Edition — Local Dev Workspace, Windows MVP)
+All notable user-facing changes to **AgentOpsFlow (Developer Edition)** are documented in this file.
 
-> Open-source preview release of the `v1.5` Local Dev Workspace Windows MVP (built from verified `v1.5.0-windows-rc` baseline `a56227d`). Local runtime log collection (`Option C`) remains intentionally disabled, and Linux/macOS host companions (`P10-D`) remain deferred.
+## 1.9.0
 
-### Live-Verified Capabilities Added Since `1.4.0-preview.1` (Windows Host & Browser Tested)
+### Private & Self-Hosted Git
 
-- **Git-Optional Projects & Local Dev Workspace Schema (`P10-A`, Alembic `0008–0011`)**:
-  - Unified `Project` identity supporting `LOCAL_ONLY` and `GIT_BOUND` lifecycles with audited Git attachment preserving `project_id`.
-  - Added `local_workspace` aggregates (`development_hosts`, `authorized_roots`, `local_project_bindings`, `development_services`, `development_runtimes`, physical host-scoped `port_leases`), discovery curation persistence (`0009`), runtime port observability (`0010`), and normalized directory ownership identity (`0011`).
-- **Opt-In Windows Host Companion (`aof-hostd`, `P10-B` Option C)**:
-  - One-time human-approved host pairing with revocable Workspace-scoped device credentials, fail-closed physical host identity (`MachineGuid` + DPAPI), outbound polling to `127.0.0.1`, bounded static directory browsing & multi-service project discovery (symlink/junction rejection, `package.json` minimal script exposure with `SCRIPT_CONTAINS_HOST_PATH` & `script_sha256` integrity), typed confirmed launch profiles (`shell=False`), Win32 Job Object + `GetProcessTimes` ownership, loopback TCP/HTTP health probes, and physical port-conflict detection.
-- **Directory Ownership Invariants, Controlled Project Deletion, & Dedicated Archived Navigation**:
-  - Enforced exact, case-folded, parent/child overlap, and cross-root directory ownership invariants with live conflict previews.
-  - Added two-step `deletion-preview` + controlled permanent project deletion (exact name strong confirmation when business history exists, 1:1 `impact_digest` scope parity including terminal `DevelopmentHostCommand` IDs, preserving sibling projects, shared credentials/artifacts, and host source files, while remaining strictly fail-closed on `LIVE_DEPLOYMENT_PRESENT`).
-  - Dedicated `/archived-projects` view, `ACTIVE`-only daily workspace selectors, and `/runs` clarified as `Pipeline Runs (CI/CD)`.
-- **Developer-First Local Workspace UI & `ProjectContextReader` v1 (`P10-C`)**:
-  - Read-only `GET /api/v1/projects/{id}/context` (`schema_version=1`, `Cache-Control: no-store`, zero secrets/host absolute paths) and local workspace overview APIs.
-  - Vue 3 UI for `Settings -> Local Hosts`, `Discover Local Projects` (aligned two-tier browse rows, inline scoped directory scan inside Tab 1, explicit exclude/restore hints), `Dashboard` paired `New Project` + `Discover Local Projects` empty-state CTAs, and `ProjectDetail -> Local Dev Workspace`.
+- Added native support for self-hosted **GitLab**, **Gitea / Forgejo**, and **Generic HTTPS / SSH Git** repositories (including internal corporate servers, Codeup, Coding, Bitbucket, and LAN bare repositories).
+- Added workspace-level **Git & Network Settings**: admin-managed internal host / CIDR allowlist, optional custom CA bundle upload for self-signed TLS certificates, dedicated `git_ssh` credentials with pinned `ssh_known_hosts`, and signed GitLab / Gitea webhooks.
 
-### Explicitly Disabled / Deferred in `1.5.0-preview.1`
+### Local Immutable Source Snapshots
 
-- **Local Runtime Log Collection (`Option C`, Disabled)**: Companion child stdio is redirected to `os.devnull` and local log endpoints return `501 LOCAL_LOGS_DISABLED` (Jenkins CI/CD `Journal` is unchanged).
-- **Linux / macOS Host Companion (`P10-D`, Deferred to `v1.5.x`)**: Separate per-OS live certification on Linux (`cgroup v2`/PGID) and macOS (POSIX PGID) is pending.
-- **Active Deployment Environment Decommissioning (`LIVE_DEPLOYMENT_PRESENT`, Deferred to CD Follow-Up)**: Projects with active deployed environments remain fail-closed on permanent deletion until controlled environment decommissioning is implemented.
-- **Downstream Milestones**: `v1.6-A`, `v1.6-B` (Stage 1 Verifier Worker), `v1.7`, and external `Wave Q3` / `V1–V6` remain deferred / `BLOCKED`.
+- Enabled full CI, AI evaluation, quality gating, deployment, and volume-preserving rollback for **local-only projects without any remote Git server**.
+- Added one-click local folder capture via the built-in `aof-hostd` companion (4 MiB chunked transfer) and direct `.tar.gz` / `.zip` archive upload, with automatic exclusion of `.env` files, private keys, and secrets.
+- Added an ephemeral, route-restricted snapshot fetch endpoint so CI workers pull immutable source snapshots cleanly while keeping Desktop idle mode at **zero TCP ports**.
+- Added the `capture_local_snapshot` MCP tool (16 scoped MCP tools total).
 
----
+### Unified Open-Source AI Evaluation Engines & Optional Langfuse
 
-## 1.4.0-preview.1 (Developer Edition — Open-Source Preview)
+- Replaced the legacy custom judge stack with composable open-source evaluation engines behind a unified protocol:
+  - **Deterministic (Offline Default)**: zero-LLM assertions with zero external API cost.
+  - **DeepEval** (Apache-2.0): RAG and Agent semantic metrics (e.g., `Faithfulness`, `AnswerRelevancy`, `ContextRecall`).
+  - **Promptfoo** (MIT): black-box HTTP E2E assertions and AI red-team security testing (`PromptInjectionPassRate`, `PiiLeakagePassRate`, `RedTeamPassRate`).
+- Added pinned default engine versions with optional overrides and engine-version-aware comparability (`DIRECT` / `LIMITED` / `INCOMPATIBLE`), while preserving the deterministic 5-state Fail-Closed quality gate (`PASS` / `FAIL` / `WARNING` / `SKIPPED` / `ERROR`) and durable human review workflows.
+- Added optional external **Langfuse** observability integration (disabled by default, zero extra containers) supporting evaluation score links and failed-trace import into evaluation datasets.
 
-### Live-Verified Capabilities Added Since `1.1.0` (Real Container & Runtime Tested)
+### Multi-Vendor LLM Profiles & Pricing UX
 
-- **Python Sandbox & Persistent Wheel Cache (`untrusted-eval-1`)**:
-  - Pre-installed `uv` multi-Python CI sandbox and persistent pip/uv wheel cache (`aof_untrusted_cache`) with configurable PyPI timeouts/fallbacks, live-verified on real Python CI pipelines and local demos.
-- **Standard (Non-Protected) OpenAI-Compatible LLM Judge & Relative Gate Rules**:
-  - Multi-vendor `ModelProfile` configuration with stage-scoped Jenkins `withCredentials` secret injection, nested egress enforcement (`allow_external_llm`), standalone `templates/evaluations/universal_llm_judge.py` worker SDK, subset-applicable metric denominators, `RELATIVE` `BASELINE_DELTA` percentage rules, and honest `null` cost reporting when model pricing is unset (live-verified with DeepSeek `openai_compatible` endpoints).
-- **Optional AI Evaluation Toggle & Runtime Reliability Hardening (Alembic `0006`)**:
-  - Per-run `run_eval` toggle with `-noeval` job isolation and `QualityGatePolicy.allow_skipped_eval` (preserving protected-environment guards), SQLite write concurrency (`busy_timeout=15000` + `BEGIN IMMEDIATE`), manifest-first bounded stack scanning, paginated remote Git commit fetching, and Jenkins post-failure stage normalization + ANSI console-note stripping.
-- **Offline & Online Failure Diagnostics Hardening**:
-  - Evidence-driven `OFFLINE` / `FAST` / `DEEP` diagnostic routing with recursive Baseline/cache egress enforcement (`403 EGRESS_DENIED`), configurable segmented HTTP timeouts (`llm_connect_timeout_seconds`, `llm_diagnose_timeout_seconds`, `llm_remediation_timeout_seconds`) and diagnostic output token budget (`llm_diagnose_max_tokens=4096`), explicit classification of `output_truncated` vs. `unexpected_model_action` vs. `invalid_diagnostic_schema`, and redacted structured failure warning logs (live-verified with DeepSeek online diagnosis `HTTP 201`).
-- **Protected-Environment Trust Guard & Windows Clean Cold-Start**:
-  - Live-verified `409 GATE_BLOCKED` rejection when `SELF_REPORTED` evidence targets a `PROTECTED` environment, isolated `REPO_COMPOSE` local deployment & volume-preserving rollback, and Windows PowerShell + Docker Desktop clean cold-start (`scripts/quickstart.ps1` + `scripts/init_demo_repo.py`).
+- Added profile-level and per-request **Thinking / Non-Thinking Mode** (`default` / `enabled` / `disabled`) with protocol/vendor-aware parameter mapping across OpenAI-compatible (DeepSeek/Zhipu/Doubao `thinking`, Qwen `enable_thinking`, OpenAI `reasoning_effort`), Anthropic Messages, Gemini GenerateContent, and DeepEval worker execution.
+- Added selectable **USD / CNY** billing currency and optional **Peak / Off-Peak tiered pricing** (including official DeepSeek CNY and USD presets) on model profiles, with unique display-name validation and inline `+ New API Key` vault creation.
 
-### Automated-Test Verified Capabilities Added Since `1.1.0` (Not Separately Live-Tested in Preview)
+### Desktop Packaging & Release Readiness
 
-- **Additional Wire Protocols, Anti-Overfitting Demo, & GitHub Webhook Signing**:
-  - `anthropic_messages` and `gemini_generate_content` wire protocols in `ModelProfile`, 4-probe `examples/grounded-qa-agent` anti-overfitting demo, bilingual `Not Evaluated · Release Blocked` UI guard, and GitHub webhook signature verification (verified via backend/frontend automated tests).
-- **Parallel Evaluation, Multi-Trial Statistical Aggregation, & Control-Plane Eval Cache (Alembic `0003`)**:
-  - Bounded case-level parallelism (`eval_concurrency 1..16`), `strict-v1` multi-trial aggregation (`1..5`) with trial-aware `LIMITED` comparability, and zero-credential Control Plane evaluation cache skipping only `stage('eval')` on HIT.
-- **Control-Plane Execution Authority & Release Immutability (Alembic `0004`)**:
-  - Server-controlled `EvalRun` provenance (`origin`, `trust_level`, `integrity_status`), manual vs. scheduled isolation, unified `validate_execution_authority()` blocking `EXISTING` Jenkinsfiles from protected delivery, byte-exact OCI manifest verification & commit-pinned `REPO_COMPOSE` `compose_content_sha256`, immutable release authorization snapshots (`AUTHORIZATION_DRIFT`), Gitee replay & webhook role enforcement, Jenkins controller identity pinning, and admin-only `POST /api/v1/releases/{id}/recover`.
-- **Control-Plane Trustworthy-Eval Foundations, Architecture Simplification, & Internal QA Scaffold (Alembic `0005`, `0007`)**:
-  - Control-plane attested execution protocol (`EvalExecution` + Ed25519 Wire v2), versioned `MetricRegistry` + `derived_status`, Judge calibration statistics (`JudgeCalibration`), 3-state `citation_report_outcome`, durable `GateHumanReview`, unified evaluation report ingestion core, single authoritative `CompiledGatePolicy`, acyclic domain DAG enforced by AST boundary tests, single aggregate write ownership, slimmed `pipelines/reconciler.py`, composition-root `reconcile_once`, and internal `qa/platform_qa/` verification scaffold.
-
-### Experimental (Included with Explicit Limits)
-
-- **Guarded Auto-Remediation (`domains/remediations/`)**:
-  - Security guardrails (`patch_guard` path restrictions to top-level `app/`/`src/`/`prompts/`/`contexts/`, `403` egress block, isolated bare-repo preparation, zero deployment/waiver/baseline authority `409`) are verified via live/automated tests. End-to-end cloud LLM unified-diff acceptance and verification replay remain incomplete (deferred to the post-preview Auto-Remediation Enhancement Track; remote Git repositories also require manually pushing `aof-remediation/<id8>` before `/verify`).
-
-### Pending Manual Verification & Deferred / Not Yet Shipped in This Preview
-
-- **Authenticated Web Console Interactive UI Walkthrough (Pending Manual Sign-Off)**: Frontend typecheck, `64` Vitest unit tests, production Vite build, and Nginx proxy `200 OK` checks pass; full authenticated browser sign-off across all preview views remains pending manual execution.
-- **Dedicated Linux Verifier Worker & End-to-End Protected `PLATFORM_ATTESTED` Execution (Deferred)**: `protected_runner.py` / `protected_judge.py` remain frozen and unwired in the container topology; protected production Judge releases remain strictly **Fail-Closed**.
-- **External Independent Platform QA & Ablation Experiments (Blocked / Deferred)**: `qa/platform_qa/` scaffold is verified by automated tests, while external sealed cross-project blind testing and `V1–V6` ablations remain blocked on external QA splits and human adjudications.
-- **Additional Deferred / Known Items**: `MANAGED_IMAGE` CI build in the default local Compose stack (requires external `BUILDKIT_HOST`), native Linux/macOS cold-start live testing (`scripts/quickstart.sh` statically reviewed only), and tracked low-priority debt (such as short-secret substring over-redaction in `Redactor`).
+- Bundled pipeline Jinja templates and evaluation Playbooks directly into the frozen Windows desktop sidecar so generated pipelines and Playbooks work out of the box outside the source repository.
+- Upgraded the Windows NSIS `.exe` installer to perform single-window silent in-place upgrades (`/S /UPDATE` with user data, shortcuts, and remembered install directory preserved across reinstalls and upgrades).
+- Updated all workspace packages, desktop installers, and documentation to `1.9.0`, and added the Apache-2.0 `NOTICE` attribution file.
 
 ---
 
-## 1.1.0 (Developer Edition — Multi-Container Compose, Remote SSH Delivery, Webhooks, & Bilingual UI)
+## 1.8.0
 
-- **Port & Compose Topology Auto-Detection (`AC21`)**: Static `Dockerfile` (`EXPOSE`) and `docker-compose.yml` ingress service/port detection with manual user override (`container_port`, `entry_service`).
-- **Configurable Health Probes & Optional `/ready` Fallback (`AC22`)**: Per-environment `HTTP` or `TCP` probes, custom `health_path`, optional `ready_path` fallback, and external probing for Python-less ingress containers (such as `nginx:alpine`).
-- **Multi-Container `REPO_COMPOSE` Delivery & Static Security Guard (`AC23`)**: Deploy multi-service `docker-compose.yml` stacks (`nginx + backend + mysql + redis`) via `entry_service` verification, static `compose_guard.py` privilege/mount checks, and automatic commit-snapshot rollback preserving persistent data volumes.
-- **Private Gitee / GitHub Automatic Jenkins Checkout (`AC24`)**: Encrypted Control Plane PAT sync to Jenkins `credentials-binding` with stage-scoped `withCredentials` + ephemeral `0700` `GIT_ASKPASS` during `checkout`.
-- **Encrypted `.env` Bundles & Host Bind Mount Allowlist (`AC25`)**: AES-GCM `env_bundle` sealing (`env_keys` + `********` projection), automatic log/diagnostic redaction, `0600` `--env-file .aof.env` injection, and admin-configured `allowed_bind_prefixes` for host model/data directories.
-- **Remote Linux Server SSH Deployment & Signed Webhooks (`AC26`)**: `REMOTE_SSH_COMPOSE` over pinned OpenSSH (`StrictHostKeyChecking=yes` + `ssh_known_hosts`), plus signed Gitee & GitHub Push/Merged-PR webhooks (`POST /api/v1/webhooks/{gitee|github}/{project_id}`) with replay protection and optional `auto_deploy_environment_id`.
-- **Bilingual Web Console (`AC27`)**: Persistent `中文` / `English` (`zh-CN` / `en-US`) language switcher across Login and all Console pages with Element Plus localization.
+### Zero-Port Windows Desktop App (Tauri 2)
 
-## 1.0.0 (Developer Edition — Core CI, Deterministic AI Eval, Quality Gates, & Controlled Delivery)
+- Launched the native Windows Desktop App over Windows Named Pipe IPC (0 listening TCP ports by default) while keeping Browser / Docker Compose mode unchanged.
+- Added system tray integration (`--background` silent startup, close-to-tray, single-instance foreground wake, Launch-at-Login toggle) and Win32 Job Object process cleanup guaranteeing zero orphan sidecar processes.
+- Added built-in zero-port `aof-hostd` auto-pairing, native OS folder picker with automatic root registration, opt-in passwordless desktop login and local password management, and one-click atomic MCP config installation for Antigravity, Cursor, and Claude Desktop (including silent background auto-wake via `--pipe auto`).
+- Added a self-contained **CI Engine** dialog with guided Docker Desktop preflight and one-click start/stop + automatic Jenkins configuration.
+- Added an interactive 5-chapter **User Guide** and live Quick-Start Checklist directly in the console.
+- Packaged Simplified Chinese and English Windows installers (**NSIS** `.exe` and **MSI** `.msi`) with zero target-PC Python dependency.
 
-- Local Developer Compose stack, workspace authentication, and encrypted Credential storage.
-- GitHub, Gitee, and local Git Projects with static detection and versioned Pipeline Blueprints.
-- Jenkins execution, resumable logs, and JUnit reports.
-- Versioned Eval Datasets, per-case evidence, deterministic five-state Quality Gates, and baseline comparison.
-- Order Support Agent demo branches, bilingual quickstarts, and repository CI.
+*(Linux and macOS desktop installer packaging remain deferred.)*
 
-See the [verification record](docs/development/progress.md), [roadmap](docs/product/roadmap.md), [tasks & deferred ledger](docs/development/tasks.md), and [license audit](docs/product/license-and-naming-audit.md) for full engineering details.
+---
+
+## 1.7.0
+
+### Built-In MCP Server & CI/CD Onboarding Readiness
+
+- Added a built-in **Model Context Protocol (MCP)** server (Streamable HTTP `/mcp` + stdio bridge `python -m app.mcp`) with revocable workspace-scoped API tokens (`aof_tok_`, strictly rejected on REST endpoints), scoped tools, and read-only `aof://` resources.
+- Added **Project Readiness** checks grouping onboarding gaps into agent-automatable files, confirmation items, and secret-vault configuration items.
+
+### Hardened Guarded Auto-Remediation & Linux Local Workspace
+
+- Added Linux / WSL2 support for `aof-hostd` and bounded, redacted local runtime log viewing (up to 500 lines / 256 KiB per instance with a "View Logs" drawer).
+- Hardened opt-in auto-remediation with configurable allowed source roots, a strict unified Git diff size/file contract with redacted rejection diagnostics, a durable single-attempt ledger preventing repair loops, and an opt-in sandboxed external coding agent adapter (disabled by default).
+- Added human-admin **Environment Decommissioning** to safely retire active deployment environments and unblock controlled project deletion while preserving historical release records.
+
+---
+
+## 1.6.0
+
+### External Knowledge Connectors & Evaluation Playbooks
+
+- Added read-only external **Knowledge Connectors** (`LOCAL_FILE`, `HTTP_API`, `MYSQL_VIEW`, `MILVUS_REST`) producing immutable `KnowledgeSnapshot` artifacts with authority tiers (`T1–T5`) and cache invalidation.
+- Added versioned **Evaluation Playbooks** (`core-agent-eval`) and a governed **Test Agent** that proposes structured evaluation candidates requiring mandatory human review and approval before freezing into an immutable dataset version.
+
+---
+
+## 1.5.0
+
+### Local Dev Workspace (`aof-hostd`)
+
+- Added Git-optional local projects (`LOCAL_ONLY` with audited Git attachment preserving project identity).
+- Added the opt-in local host companion (`aof-hostd`) with human-approved pairing, bounded static project discovery inside authorized folders, confirmed launch profiles (`shell=False`), virtualenv / Conda / `uv` selection, host-scoped port conflict detection and temporary ports, and full process-tree cleanup.
+- Added directory ownership conflict checks, controlled two-step permanent project deletion, archived project navigation, and read-only project context projections.
+
+---
+
+## 1.3.0 – 1.4.0
+
+### Statistical Evaluation, Caching, Execution Authority & Diagnostics
+
+- Added bounded parallel case evaluation (`1..16`), multi-trial statistical aggregation (`1..5`), and control-plane evaluation caching.
+- Added per-run optional AI evaluation toggles (`run_eval`), offline / `FAST` / `DEEP` failure diagnostics with strict dataset egress enforcement, and experimental guarded auto-remediation proposals.
+- Hardened execution authority and release provenance: server-controlled `EvalRun` origin/trust levels, protected-environment guards blocking self-reported evidence and unmanaged repository Jenkinsfiles, byte-exact OCI digest verification, commit-pinned Compose hashes, immutable release authorization snapshots, webhook replay protection, and durable human review queues.
+
+---
+
+## 1.1.0 – 1.2.0
+
+### Multi-Vendor LLM Profiles, Compose/SSH Delivery & Bilingual UI
+
+- Added multi-vendor `ModelProfile` support (`openai_compatible`, `anthropic_messages`, `gemini_generate_content`), stage-scoped credential injection, relative baseline-delta gate rules, `uv` multi-Python CI sandbox caching, and the `examples/grounded-qa-agent` demo.
+- Added static `Dockerfile` / `docker-compose.yml` port and ingress detection, configurable `HTTP` / `TCP` health probes, multi-container `REPO_COMPOSE` deployment with static Compose security guards, encrypted `.env` bundles, remote Linux SSH deployment (`REMOTE_SSH_COMPOSE` with pinned `ssh_known_hosts`), signed GitHub / Gitee webhooks, and a bilingual `中文` / `English` console.
+
+---
+
+## 1.0.0
+
+### Initial Release (Developer Edition)
+
+- Local-first Docker Compose stack (`127.0.0.1`), workspace authentication, and AES-GCM encrypted credential storage with streaming log redaction.
+- GitHub, Gitee, and local Git projects with static stack detection and versioned Pipeline Blueprints.
+- Zero-executor Jenkins controller with isolated untrusted CI/eval agents, resumable SSE logs, and JUnit reporting.
+- Immutable SHA-256 versioned evaluation datasets, deterministic 5-state Fail-Closed Quality Gates, audited human waivers, baseline comparison, controlled deployment with mutex locks, and volume-preserving automatic rollback.
+- Official `order-support-agent` demo, quickstart scripts, and repository CI.
+
+---
+
+### Planned Future Editions (Not Yet Shipped)
+
+- **Team Edition (`v2.0`, Planned):** PostgreSQL, Redis distributed coordination, S3/MinIO artifact store, multi-user Workspace RBAC with separation of duties, and multi-node execution pools.
+- **Enterprise Edition (`v3.0`, Planned):** Federated OIDC/SAML, Vault/KMS signing, ephemeral Kubernetes workers, HA clusters, SIEM export, and Helm/ArgoCD delivery.
+
+See the [architecture overview](docs/architecture/system-design.md), [security boundaries](docs/architecture/security-boundaries.md), [roadmap](docs/product/roadmap.md), and [license audit](docs/product/license-and-naming-audit.md) for further details.

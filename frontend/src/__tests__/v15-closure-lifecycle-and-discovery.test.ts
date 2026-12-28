@@ -81,15 +81,26 @@ describe('v1.5 closure — archived isolation, permanent deletion, WorkspaceRuns
     expect(ctx.resolvedId).toBe('')
   })
 
-  it('shows LOCAL_ONLY empty guidance in WorkspaceRuns (CI/CD) and keeps archived Git history labeled', async () => {
+  it('includes LOCAL_ONLY snapshot projects in WorkspaceRuns (CI/CD) and keeps archived Git history labeled', async () => {
     const pinia = createPinia()
     setActivePinia(pinia)
     useSession(pinia).start('tok', 'ws-1', '2099-01-01T00:00:00Z')
     const router = makeRouter('/runs')
     await router.isReady()
 
-    // Case 1: Only LOCAL_ONLY active project -> shows local-only empty guidance, no /runs call
+    // Case 1: Active LOCAL_ONLY snapshot project is now included in WorkspaceRuns & fetches its snapshot runs
     const fetcher1 = vi.fn(async (url: string) => {
+      if (url.includes('/p-local/runs')) {
+        return Response.json({
+          items: [{
+            id: 'run-snap-1', project_id: 'p-local', status: 'SUCCEEDED', blueprint_id: 'bp-1',
+            version_no: 1, branch: 'local-snapshot', commit_sha: 'abcdef1234567890'.repeat(4),
+            source_snapshot_id: 'snap-1', source_kind: 'SNAPSHOT', trigger_type: 'MANUAL',
+            created_at: '2026-12-27T10:00:00Z', started_at: null, finished_at: null, cancel_requested_at: null,
+          }],
+          total: 1, page: 1, page_size: 20,
+        })
+      }
       if (url.includes('/projects')) {
         return Response.json({
           items: [{
@@ -108,8 +119,8 @@ describe('v1.5 closure — archived isolation, permanent deletion, WorkspaceRuns
     wrappers.push(w1)
     await flushPromises()
     expect(w1.text()).toContain('全局流水线运行（CI/CD）')
-    expect(w1.find('[data-testid="workspace-runs-local-only-empty"]').exists()).toBe(true)
-    expect(fetcher1).not.toHaveBeenCalledWith(expect.stringContaining('/p-local/runs'), expect.anything())
+    expect(fetcher1).toHaveBeenCalledWith(expect.stringContaining('/p-local/runs'), expect.anything())
+    expect(w1.get('[data-testid="run-snapshot-badge"]').text()).toContain('快照 · abcdef123456')
 
     // Case 2: Archived Git project still shows historical runs with 已归档 badge
     const pinia2 = createPinia()

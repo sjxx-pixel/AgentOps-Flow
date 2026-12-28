@@ -66,7 +66,7 @@ const slices = computed(() => {
   background: transparent;
   padding: 7px;
   border-radius: 7px;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
 }
 
 .legend button:hover { background: var(--subtle); }

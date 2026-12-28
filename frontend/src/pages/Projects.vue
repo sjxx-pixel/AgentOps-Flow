@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   Archive, ArchiveRestore, FolderSearch, GitBranch, Laptop, ListChecks, Plus,
@@ -58,7 +58,7 @@ const rows = computed(() => filtered.value.slice((page.value - 1) * size, page.v
 function load(force = false) {
   return listing.run(async () => {
     data.value = await projectContext.loadProjects(api, { force })
-    const needLocal = isArchivedView.value || data.value?.some(p => isLocalOnlyProject(p))
+    const needLocal = (data.value?.length ?? 0) > 0
     if (needLocal) {
       const [sums, bindings] = await Promise.all([
         api.json<ProjectLocalSummary[]>('/local-workspace/projects/summary').catch(() => []),
@@ -79,9 +79,18 @@ function load(force = false) {
   })
 }
 
+function onOpenDiscovery() {
+  if (!isArchivedView.value) discoveryOpen.value = true
+}
+
 onMounted(() => {
   void load(false)
   if (!isArchivedView.value && route.query.discover === '1') discoveryOpen.value = true
+  window.addEventListener('aof:open-local-discovery', onOpenDiscovery)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('aof:open-local-discovery', onOpenDiscovery)
 })
 
 watch([query, () => props.viewMode], () => {
@@ -229,15 +238,13 @@ function openArchivedPage() {
             <RouterLink v-if="isLocalOnlyProject(row)" :to="projectPath(row.id)" class="nav-btn nav-btn--subtle nav-btn--sm">
               <Laptop :size="15" />{{ t('Open Local Workbench') }}
             </RouterLink>
-            <template v-else>
-              <RouterLink :to="projectPath(row.id) + '/runs'" class="nav-btn nav-btn--subtle nav-btn--sm">
-                <ListChecks :size="15" />{{ t('View runs') }}
-              </RouterLink>
-              <RouterLink :to="projectPath(row.id) + '/pipeline'" class="icon-button"
-                :title="t('Pipeline Designer')" :aria-label="t('Pipeline Designer') + ' · ' + row.name">
-                <Workflow />
-              </RouterLink>
-            </template>
+            <RouterLink :to="projectPath(row.id) + '/runs'" class="nav-btn nav-btn--subtle nav-btn--sm">
+              <ListChecks :size="15" />{{ t('View runs') }}
+            </RouterLink>
+            <RouterLink :to="projectPath(row.id) + '/pipeline'" class="icon-button"
+              :title="t('Pipeline Designer')" :aria-label="t('Pipeline Designer') + ' · ' + row.name">
+              <Workflow />
+            </RouterLink>
             <button class="icon-button" type="button" :disabled="listing.busy.value || update.busy.value"
               :title="t('Archive')" :aria-label="t('Archive') + ' · ' + row.name"
               @click="requestStatusChange(row)">
@@ -295,39 +302,50 @@ function openArchivedPage() {
 </template>
 
 <style scoped>
+.project-list { container-type: inline-size; }
 .filters { flex: 1; }
 .filters > .el-input { flex: 0 1 320px; }
 .project-row {
   display: grid;
   align-items: center;
   gap: 14px;
-  grid-template-columns: auto minmax(130px, 1.05fr) minmax(160px, 1.45fr) minmax(95px, .5fr) auto;
+  grid-template-columns: auto minmax(140px, 1fr) minmax(200px, 1.45fr) auto auto;
   border-top: 1px solid var(--border);
   padding: 17px 8px;
 }
 
 .project-row:last-child { padding-bottom: 2px; }
-.project-name > a { color: var(--ink); font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
+.project-name > a { color: var(--ink); font-size: 15px; font-weight: 650; overflow-wrap: break-word; }
 .project-name > a:hover { color: var(--accent); }
 .project-row .meta { font-size: 12px; margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .project-name, .repo { min-width: 0; }
-.repo { font-size: 13px; color: var(--text); overflow-wrap: anywhere; }
-.repo svg { color: var(--muted); }
-.actions { display: flex; gap: 6px; align-items: center; justify-content: flex-end; }
+.repo {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 13px;
+  color: var(--text);
+  overflow-wrap: break-word;
+}
+.repo > div:first-child { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.repo svg { color: var(--muted); flex: none; }
+.local-pill-row { margin-top: 4px; }
+.actions { display: flex; gap: 6px; align-items: center; justify-content: flex-end; flex-shrink: 0; flex-wrap: wrap; }
 .danger-icon { color: var(--el-color-danger); }
 .danger-icon:hover { background: var(--el-color-danger-light-9); color: var(--el-color-danger); }
 .empty { display: grid; place-content: center; gap: 10px; min-height: 180px; color: var(--muted); text-align: center; }
 
-@media (width <= 1040px) {
-  .project-row { grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; padding-inline: 0; }
-  .repo { grid-column: 1 / -1; grid-row: 2; display: grid; grid-template-columns: auto minmax(40px, 1fr); align-items: center; gap: 14px; }
-  .repo .meta { margin-top: 0; }
-  .actions { grid-column: 1 / -1; justify-content: flex-start; }
+@container (width < 880px) {
+  .project-row { grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px 12px; padding-inline: 0; }
+  .repo { grid-column: 1 / -1; grid-row: 2; padding-left: 48px; }
+  .repo .meta { white-space: normal; overflow-wrap: break-word; }
+  .actions { grid-column: 1 / -1; justify-content: flex-start; padding-left: 48px; }
 }
 
 @media (width <= 640px) {
   .project-list > .section-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
   .filters { display: contents; }
   .filters > .el-input { grid-column: 1 / -1; }
+  .repo, .actions { padding-left: 0; }
 }
 </style>

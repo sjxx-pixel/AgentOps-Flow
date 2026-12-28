@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { ArrowLeft, GitBranch, RefreshCw, RotateCcw, Terminal } from 'lucide-vue-next'
+import { Archive, ArrowLeft, GitBranch, RefreshCw, RotateCcw, Terminal } from 'lucide-vue-next'
 import { useRouter } from 'vue-router'
 import { ApiError, useApi } from '../api'
 import { useAction } from '../async'
-import { canDiagnose, isMissingEvaluationDecision, projectPath, runPath, stageKeys, terminal,
+import { canDiagnose, isMissingEvaluationDecision, isSnapshotRun, projectPath, runPath, stageKeys, terminal,
   type EvalRun, type GateEvidence, type GateHumanReview, type GateWaiver, type Run, type RunDetail, type RunStatus, type Stage, type TestSummary } from '../contracts'
-import { evaluationPath } from '../evaluation'
+import { evalEngineChips, evaluationPath } from '../evaluation'
 import { number, t, time } from '../i18n'
 import { useProjectContext } from '../projectContext'
 import { consumeFrame, readFrames } from '../sse'
@@ -31,6 +31,7 @@ const evalRun = computed(() =>
   evalRuns.value?.find(item => item.id === evidence.value?.decision.eval_run_id)
   ?? evalRuns.value?.find(item => item.origin !== 'MANUAL_IMPORT')
 )
+const evalRunEngineChips = computed(() => evalEngineChips(evalRun.value))
 const evalStage = computed(() => stages.value.find(stage => stage.stage_key === 'eval'))
 const evalSkippedByUpstream = computed(() =>
   Boolean(
@@ -87,7 +88,7 @@ const countLabels = ['Passed', 'Failed', 'Skipped', 'Errors', 'Duration (ms)']
 const cancelAccepted = ref(false)
 const diagnosticsOpen = ref(false)
 const allowedCancel = computed(() => run.value && !terminal.has(run.value.status) && !run.value.cancel_requested_at && !cancelAccepted.value)
-const allowedRetry = computed(() => run.value?.commit_sha && terminal.has(run.value.status))
+const allowedRetry = computed(() => Boolean((run.value?.commit_sha || run.value?.source_snapshot_id) && run.value && terminal.has(run.value.status)))
 let refreshing: Promise<unknown> | undefined
 function refresh() {
   if (refreshing || controller.signal.aborted) return refreshing
@@ -315,8 +316,15 @@ onBeforeUnmount(() => {
     <Failure :error="details.error.value || command.error.value" />
     <div v-if="run" class="badge-row run-meta">
       <Status :value="run.status" />
-      <span><GitBranch :size="14" /> {{ run.branch }}</span>
-      <code class="sha" :title="run.commit_sha ?? ''">{{ run.commit_sha?.slice(0, 12) ?? '—' }}</code>
+      <template v-if="isSnapshotRun(run)">
+        <span class="snapshot-meta-pill" data-testid="run-detail-snapshot-badge" :title="run.commit_sha ?? run.source_snapshot_id ?? ''">
+          <Archive :size="14" /> {{ t('Snapshot') }} · <code>{{ (run.commit_sha ?? run.source_snapshot_id ?? '').slice(0, 12) || '—' }}</code>
+        </span>
+      </template>
+      <template v-else>
+        <span><GitBranch :size="14" /> {{ run.branch }}</span>
+        <code class="sha" :title="run.commit_sha ?? ''">{{ run.commit_sha?.slice(0, 12) ?? '—' }}</code>
+      </template>
       <span v-if="run.external_build_number != null" class="meta">{{ t('Jenkins Build') }} #{{ run.external_build_number }}</span>
       <span class="meta">{{ time(run.created_at) }}</span>
       <span v-if="run.cancel_requested_at || cancelAccepted" class="meta">{{ t('Cancellation requested') }}</span>
@@ -368,6 +376,15 @@ onBeforeUnmount(() => {
       <el-alert v-else-if="evalDisabled" type="info" show-icon :closable="false"
         :title="t('AI evaluation was disabled for this run')" />
       <Failure :error="evaluation.error.value" />
+      <div v-if="evalRun && evalRunEngineChips.length" class="badge-row eval-engine-badges" data-testid="run-eval-engine-badges">
+        <el-tag
+          v-for="chip in evalRunEngineChips"
+          :key="chip.provider + '@' + (chip.version ?? '')"
+          size="small"
+          effect="plain"
+          :type="chip.status === 'ERROR' ? 'danger' : chip.status === 'SKIPPED' ? 'info' : 'primary'"
+        >{{ chip.label }}</el-tag>
+      </div>
       <RouterLink v-if="evalRun" :to="evaluationPath(evalRun.id)">{{ t('Eval Run') }} · {{ evalRun.id }}</RouterLink>
       <p v-else-if="evalRuns && !notEvaluated && !evalSkippedByUpstream && !evalDisabled" class="meta">{{ t('No AI evaluation report yet') }}</p>
     </section>
@@ -410,8 +427,19 @@ onBeforeUnmount(() => {
 
 <style scoped>
 h1 code { font-weight: 500; color: var(--muted); font-size: .8em; }
-.run-meta { gap: 14px; color: var(--text); overflow-wrap: anywhere; }
-.run-meta .sha { background: var(--surface); border: 1px solid var(--border); }
+.run-meta { gap: 12px 14px; color: var(--text); overflow-wrap: break-word; }
+.run-meta .sha { background: var(--surface); border: 1px solid var(--border); white-space: nowrap; }
+.snapshot-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: 7px;
+  background: var(--active);
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 550;
+}
 .run-meta a { font-size: 13px; font-weight: 550; }
 .execution { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
 .timeline { list-style: none; padding: 0; margin: 0; max-height: 45vh; overflow-y: auto; }
@@ -419,10 +447,10 @@ h1 code { font-weight: 500; color: var(--muted); font-size: .8em; }
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: 6px;
+  gap: 6px 10px;
   padding-block: 12px;
   border-top: 1px solid var(--border);
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 .timeline strong { font-size: 13px; font-weight: 600; }

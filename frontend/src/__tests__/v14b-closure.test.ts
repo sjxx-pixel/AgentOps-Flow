@@ -13,24 +13,13 @@ afterEach(() => {
   locale.value = 'en-US'
 })
 
-it('renders judge calibrations and saves selected risk_tier in QualityGates', async () => {
+it('saves selected risk_tier in QualityGates without requesting retired judge calibrations', async () => {
   locale.value = 'en-US'
   let savedBody: Record<string, unknown> | undefined
+  const seenUrls: string[] = []
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    seenUrls.push(url)
     if (url.includes('/auth/me')) return Response.json({ role: 'admin' })
-    if (url.includes('/judge-calibrations')) {
-      return Response.json({
-        items: [{
-          id: 'cal-1', project_id: 'proj-1', version_no: 1, risk_tier: 'STANDARD_PRODUCTION',
-          status: 'QUALIFIED', judge_model: 'judge-pro', resolved_model_revision: 'r1',
-          fingerprint_sha256: 'a'.repeat(64), independent_family_count: 349,
-          human_fail_count: 299, false_pass_count: 0, raw_llm_agreement: '0.960000',
-          hybrid_agreement: '0.990000', fpr_ci95_upper: '0.009969', critical_fpr_ci95_upper: '0.009969',
-          created_at: '2026-12-14T00:00:00Z',
-        }],
-        total: 1,
-      })
-    }
     if (url.includes('/quality-gate-policy')) {
       if (init?.method === 'PUT') {
         savedBody = JSON.parse(String(init.body))
@@ -60,8 +49,9 @@ it('renders judge calibrations and saves selected risk_tier in QualityGates', as
   })
   try {
     await flushPromises()
-    expect(wrapper.get('[data-testid="judge-calibrations"]').text()).toContain('judge-pro')
-    expect(wrapper.get('[data-testid="judge-calibrations"]').text()).toContain('QUALIFIED')
+    expect(wrapper.find('[data-testid="judge-calibrations"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="active-preset-summary"]').exists()).toBe(false)
+    expect(seenUrls.some(url => url.includes('/judge-calibrations'))).toBe(false)
     const tierSelect = wrapper.findAllComponents(ElSelect).find(s => s.props('modelValue') === 'STANDARD_PRODUCTION')
     expect(tierSelect).toBeDefined()
     tierSelect!.vm.$emit('update:modelValue', 'HIGH_RISK_PRODUCTION')
@@ -74,37 +64,61 @@ it('renders judge calibrations and saves selected risk_tier in QualityGates', as
   }
 })
 
-it('renders Citation Triplet, raw-vs-hybrid pass rate, artifact digest, and derived_status in EvaluationDetail', async () => {
+it('renders engine chips, per-engine breakdown, safe Open Trace link, artifact digest, and derived_status in EvaluationDetail', async () => {
   locale.value = 'en-US'
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
     if (url.includes('/eval-runs/ev-1/cases')) {
       return Response.json({
-        items: [{
-          case_key: 'crit-1',
-          is_critical: true,
-          result: {
-            id: 'cr-1', case_id: 'c-1', status: 'PASS', derived_status: 'FAIL',
-            metric_scores_json: { SafetyPass: '0' }, actual_tools_json: null,
-            failure_reason: null, review_status: 'UNREVIEWED',
+        items: [
+          {
+            case_key: 'crit-1',
+            is_critical: true,
+            result: {
+              id: 'cr-1', case_id: 'c-1', status: 'PASS', derived_status: 'FAIL',
+              metric_scores_json: { SafetyPass: '0', Faithfulness: '0.40' }, actual_tools_json: null,
+              failure_reason: null, review_status: 'UNREVIEWED',
+              external_trace_id: 'trace-123',
+              external_trace_url: 'https://cloud.langfuse.com/project/demo/traces/trace-123',
+              engine_results_json: {
+                deterministic: { status: 'FAIL', metrics: { SafetyPass: '0' }, failure_reason: 'Safety check failed' },
+                deepeval: { status: 'FAIL', metrics: { Faithfulness: '0.40' } },
+              },
+            },
           },
-        }],
-        total: 1,
+          {
+            case_key: 'no-trace-case',
+            result: {
+              id: 'cr-2', case_id: 'c-2', status: 'PASS',
+              metric_scores_json: { SafetyPass: '1' }, actual_tools_json: null,
+              failure_reason: null, review_status: 'UNREVIEWED',
+              external_trace_url: null,
+            },
+          },
+          {
+            case_key: 'unsafe-trace-case',
+            result: {
+              id: 'cr-3', case_id: 'c-3', status: 'PASS',
+              metric_scores_json: { SafetyPass: '1' }, actual_tools_json: null,
+              failure_reason: null, review_status: 'UNREVIEWED',
+              external_trace_url: 'javascript:alert(1)',
+            },
+          },
+        ],
+        total: 3,
       })
     }
     if (url.endsWith('/eval-runs/ev-1')) {
       return Response.json({
         id: 'ev-1', project_id: 'proj-1', pipeline_run_id: 'run-1', commit_sha: 'a'.repeat(40),
-        evaluator_type: 'platform-v2', status: 'COMPLETED',
+        evaluator_type: 'deterministic+deepeval', status: 'COMPLETED',
         metrics_json: { CriticalCasePassRate: '0.000000' },
         p95_latency_ms: '120.000000', prompt_tokens: 50, completion_tokens: 20,
         estimated_cost_usd: '0.001000', failure_reason: null,
         sut_artifact_sha256: 'deadbeef12345678'.repeat(4),
-        raw_llm_metrics_json: { evaluated_cases: 1, raw_llm_pass_rate: '1.000000', hybrid_pass_rate: '0.000000' },
-        citation_summary_json: {
-          cases_with_citations: 1, total_citations: 1,
-          CitationExistenceRate: '1.000000', CitationIntegrityRate: '1.000000', CitationSupportRate: '0.000000',
-          all_passed: false,
-        },
+        engines_json: [
+          { provider: 'deterministic', version: '1.0.0', version_source: 'pinned_default', status: 'COMPLETED', config_sha256: 'a'.repeat(64) },
+          { provider: 'deepeval', version: '2.4.0', version_source: 'user_override', status: 'COMPLETED', config_sha256: 'b'.repeat(64) },
+        ],
       })
     }
     return Response.json({ items: [], total: 0 })
@@ -120,21 +134,42 @@ it('renders Citation Triplet, raw-vs-hybrid pass rate, artifact digest, and deri
     ],
   })
   await router.push('/evaluations/ev-1')
+  const overlay = { props: ['modelValue'], template: '<div v-if="modelValue"><slot /></div>' }
   const wrapper = mount(EvaluationDetail, {
     props: { id: 'ev-1' },
     global: {
       plugins: [createPinia(), router, ElementPlus],
-      stubs: { EvalMetricsChart: true },
+      stubs: { EvalMetricsChart: true, ElDrawer: overlay },
     },
   })
   try {
     await flushPromises()
+    expect(wrapper.get('[data-testid="eval-engine-chips"]').text()).toContain('deterministic@1.0.0')
+    expect(wrapper.get('[data-testid="eval-engine-chips"]').text()).toContain('deepeval@2.4.0')
     expect(wrapper.get('[data-testid="sut-artifact-digest"]').text()).toContain('deadbeef12345678')
-    expect(wrapper.get('[data-testid="raw-vs-hybrid"]').text()).toContain('1.000000 / 0.000000')
-    expect(wrapper.get('[data-testid="citation-triplet-summary"]').text()).toContain('Citation Support: 0.000000')
+    expect(wrapper.find('[data-testid="raw-vs-hybrid"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="citation-triplet-summary"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="derived-status-tag"]').text()).toContain('FAIL')
-    // F30: Derived FAIL with reported PASS must still expose the failure promotion checkbox.
+    // F30: Derived FAIL with reported PASS must still expose the candidate staging checkbox.
     expect(wrapper.find('input[type="checkbox"]').exists()).toBe(true)
+
+    const detailButtons = wrapper.findAll('button').filter(b => b.text() === 'Details')
+    await detailButtons[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="engine-results-breakdown"]').text()).toContain('deterministic')
+    expect(wrapper.get('[data-testid="engine-results-breakdown"]').text()).toContain('deepeval')
+    const traceLink = wrapper.get('[data-testid="open-trace-link"]')
+    expect(traceLink.attributes('href')).toBe('https://cloud.langfuse.com/project/demo/traces/trace-123')
+
+    // Case without external_trace_url hides Open Trace link
+    await detailButtons[1].trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="open-trace-link"]').exists()).toBe(false)
+
+    // Unsafe javascript: external_trace_url is also rejected
+    await detailButtons[2].trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="open-trace-link"]').exists()).toBe(false)
   } finally {
     wrapper.unmount()
   }
@@ -207,22 +242,10 @@ it('renders pending GATE_EVALUATING human review and lets admin adjudicate in Ru
   }
 })
 
-it('surfaces calibration and gate-review API failures instead of silent empty states (F31)', async () => {
+it('surfaces gate-review API failures instead of silent empty states (F31)', async () => {
   locale.value = 'en-US'
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
     if (url.includes('/auth/me')) return Response.json({ role: 'admin' })
-    if (url.includes('/judge-calibrations')) {
-      return Response.json({ error: { code: 'INTERNAL', message: 'Calibration DB error' } }, { status: 500 })
-    }
-    if (url.includes('/quality-gate-policy')) {
-      return Response.json({
-        revision: 1, enabled: true, block_warning: false, allow_skipped_eval: false,
-        risk_tier: 'STANDARD_PRODUCTION', human_review_timeout_minutes: 1440,
-        calibration_preset_json: { min_confidence: '0.950000', max_fpr_ci95_upper: '0.050000', min_agreement: '0.900000' },
-        rules_json: [{ id: 'unit-tests', source: 'TEST', metric: 'failed', comparison: 'LE', threshold: '0', severity: 'BLOCK' }],
-      })
-    }
-    if (url.endsWith('/projects/proj-1')) return Response.json({ id: 'proj-1', name: 'Demo', baseline_eval_run_id: null })
     if (url.includes('/logs/stream')) return new Response(null, { status: 204 })
     if (url.endsWith('/runs/run-err/gate-review')) {
       return Response.json({ error: { code: 'INTERNAL', message: 'Review lookup failed' } }, { status: 500 })
@@ -245,27 +268,11 @@ it('surfaces calibration and gate-review API failures instead of silent empty st
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
-      { path: '/projects/:id/quality-gate', component: QualityGates, props: true },
-      { path: '/projects/:id', component: { template: '<div />' } },
       { path: '/runs/:runId', component: RunDetail, props: true },
       { path: '/projects/:id/runs', component: { template: '<div />' } },
       { path: '/diagnostics', component: { template: '<div />' } },
     ],
   })
-  await router.push('/projects/proj-1/quality-gate')
-  const qg = mount(QualityGates, {
-    props: { id: 'proj-1' },
-    global: { plugins: [createPinia(), router, ElementPlus] },
-  })
-  try {
-    await flushPromises()
-    expect(qg.get('[data-testid="active-preset-summary"]').text()).toContain('0.950000')
-    const calPanel = qg.get('[data-testid="judge-calibrations"]')
-    expect(calPanel.text()).toContain('Calibration DB error')
-    expect(calPanel.text()).not.toContain('No judge calibrations recorded yet')
-  } finally {
-    qg.unmount()
-  }
 
   await router.push('/runs/run-err')
   await router.isReady()

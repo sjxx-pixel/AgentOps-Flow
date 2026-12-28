@@ -2,11 +2,13 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
-from pydantic import Field, JsonValue, StrictBool, StrictInt, model_validator
+from pydantic import BaseModel, Field, JsonValue, StrictBool, StrictInt, computed_field, model_validator
 from app.schemas.governance import Input, Resource
 
 Tag = Annotated[str, Field(min_length=1, max_length=80)]
 CaseKey = Annotated[str, Field(min_length=1, max_length=160)]
+EvaluationMode = Literal["DETERMINISTIC_COMPONENT", "HYBRID", "SEMANTIC_OR_HUMAN"]
+SemanticVerifier = Literal["NONE", "JUDGE", "HUMAN_REVIEW"]
 
 
 class NewDataset(Input):
@@ -27,20 +29,82 @@ class ExpectedTool(Input):
     arguments: dict[str, JsonValue]
 
 
+def _validate_case_verification_spec(
+    spec: dict[str, JsonValue],
+    *,
+    evaluation_mode: EvaluationMode,
+    requires_authoritative_verification: bool,
+) -> None:
+    if "spec_version" in spec and spec["spec_version"] is not None:
+        spec_ver = spec["spec_version"]
+        if type(spec_ver) is not int or spec_ver != 1:
+            raise ValueError("case_verification_spec_json.spec_version must be 1")
+    spec_mode = spec.get("evaluation_mode")
+    if spec_mode is not None and spec_mode != evaluation_mode:
+        raise ValueError("case_verification_spec_json.evaluation_mode conflicts with evaluation_mode")
+    spec_verifier = spec.get("semantic_verifier")
+    if spec_verifier is not None:
+        if evaluation_mode == "DETERMINISTIC_COMPONENT" and spec_verifier != "NONE":
+            raise ValueError("DETERMINISTIC_COMPONENT requires semantic_verifier='NONE'")
+        if evaluation_mode in ("HYBRID", "SEMANTIC_OR_HUMAN") and spec_verifier not in (
+            "JUDGE",
+            "HUMAN_REVIEW",
+        ):
+            raise ValueError(
+                f"evaluation_mode '{evaluation_mode}' requires semantic_verifier 'JUDGE' or 'HUMAN_REVIEW'"
+            )
+    if "requires_authoritative_verification" in spec:
+        spec_req = spec["requires_authoritative_verification"]
+        if not isinstance(spec_req, bool):
+            raise ValueError(
+                "case_verification_spec_json.requires_authoritative_verification must be a boolean"
+            )
+        if spec_req != requires_authoritative_verification:
+            raise ValueError(
+                "case_verification_spec_json.requires_authoritative_verification conflicts with requires_authoritative_verification"
+            )
+    for text_field in ("rule_statement", "design_rationale"):
+        val = spec.get(text_field)
+        if val is not None and not isinstance(val, str):
+            raise ValueError(f"case_verification_spec_json.{text_field} must be a string")
+
+
 class CaseInput(Input):
     case_key: CaseKey
     category: Tag
     tags_json: list[str]
     is_critical: StrictBool
+    requires_authoritative_verification: StrictBool = False
     input_json: JsonValue
     expected_output_json: JsonValue
     expected_tools_json: list[ExpectedTool] | None
     expected_contexts_json: list[str] | None
+    evaluation_mode: EvaluationMode | None = None
+    case_verification_spec_json: dict[str, JsonValue] | None = None
 
     @model_validator(mode="after")
     def validate_case(self):
         if not self.case_key.strip() or self.input_json is None or len(self.tags_json) != len(set(self.tags_json)):
             raise ValueError("Invalid case")
+        if self.evaluation_mode is None:
+            if self.case_verification_spec_json is not None:
+                raise ValueError("case_verification_spec_json requires explicit evaluation_mode")
+            return self
+        has_det = (
+            self.expected_output_json not in (None, {})
+            or self.expected_tools_json is not None
+            or self.expected_contexts_json is not None
+        )
+        if self.evaluation_mode in ("DETERMINISTIC_COMPONENT", "HYBRID") and not has_det:
+            raise ValueError(
+                f"evaluation_mode '{self.evaluation_mode}' requires at least one deterministic expectation"
+            )
+        if self.case_verification_spec_json is not None:
+            _validate_case_verification_spec(
+                self.case_verification_spec_json,
+                evaluation_mode=self.evaluation_mode,
+                requires_authoritative_verification=self.requires_authoritative_verification,
+            )
         return self
 
 
@@ -60,11 +124,29 @@ class Review(Input):
     review_status: Literal["UNREVIEWED", "ACCEPTED", "DISMISSED"]
 
 
-class Promotion(Input):
-    case_result_ids: list[UUID] = Field(min_length=1, max_length=10000)
-    dataset_id: UUID
-    base_version_tag: Tag
-    version_tag: Tag
+class EngineExecutionBlock(BaseModel):
+    provider: Literal["deterministic", "deepeval", "promptfoo"]
+    version: str
+    version_source: Literal["pinned_default", "user_override"]
+    status: Literal["COMPLETED", "ERROR", "SKIPPED"]
+    config_sha256: str
+    failure_reason: str | None = None
+
+
+class EngineCaseResultView(BaseModel):
+    status: Literal["PASS", "FAIL", "ERROR", "SKIPPED"]
+    metrics: dict[str, Decimal | None] = Field(default_factory=dict)
+    findings: list[dict[str, JsonValue]] = Field(default_factory=list)
+    failure_reason: str | None = None
+
+
+class ImportLangfuseTracesRequest(Input):
+    limit: Annotated[StrictInt, Field(ge=1, le=50)] = 20
+    since: datetime | None = None
+    tag: Annotated[str, Field(min_length=1, max_length=80)] | None = None
+    max_score: Annotated[
+        Decimal, Field(ge=0, le=1, max_digits=12, decimal_places=6, allow_inf_nan=False)
+    ] | None = None
 
 
 class MetricStats(Input):
@@ -121,10 +203,11 @@ class EvalRunView(Resource):
     verified_at: datetime | None = None
     metric_registry_version: str | None = None
     sut_artifact_sha256: str | None = None
-    judge_calibration_id: str | None = None
-    judge_fingerprint_sha256: str | None = None
-    raw_llm_metrics_json: dict[str, JsonValue] | None = None
-    citation_summary_json: dict[str, JsonValue] | None = None
+    engines_json: list[EngineExecutionBlock] | None = None
+    engine_versions_json: dict[str, str] | None = None
+    reference_knowledge_snapshot_id: str | None = None
+    runtime_knowledge_snapshot_id: str | None = None
+    retrieval_config_sha256: str | None = None
 
 
 class IssueExecutionRequest(Input):
@@ -173,113 +256,209 @@ class EvalCaseResultView(Resource):
     review_status: Literal["UNREVIEWED", "ACCEPTED", "DISMISSED"]
     trial_stats_json: TrialStats | None = None
     derived_status: Literal["PASS", "FAIL", "ERROR", "SKIPPED", "UNKNOWN"] | None = None
-    raw_evidence_artifact_id: str | None = None
-    citation_verification_json: dict[str, JsonValue] | None = None
-    judge_assessment_status: Literal["PASS", "FAIL", "UNKNOWN", "ERROR"] | None = None
+    engine_results_json: dict[str, EngineCaseResultView] | None = None
+    external_trace_id: str | None = None
+    external_trace_url: str | None = None
+
+    @model_validator(mode="after")
+    def project_engine_results(self):
+        if self.engine_results_json is not None or not isinstance(self.evidence_json, dict):
+            return self
+        raw = self.evidence_json.get("engine_results") or self.evidence_json.get("engines")
+        if not isinstance(raw, dict):
+            return self
+        projected: dict[str, EngineCaseResultView] = {}
+        for provider, payload in raw.items():
+            if isinstance(provider, str) and isinstance(payload, dict):
+                try:
+                    projected[provider] = EngineCaseResultView.model_validate(payload)
+                except ValueError:
+                    continue
+        if projected:
+            self.engine_results_json = projected
+        return self
 
 
-class EvalCallRecordView(Resource):
-    workspace_id: str
-    eval_run_id: str
-    case_result_id: str | None = None
-    trial_index: int
-    call_role: Literal["TARGET", "JUDGE", "VERIFIER", "TOOL", "RETRIEVAL"]
-    sequence_no: int
-    model_profile_id: str | None = None
-    model_name: str | None = None
-    resolved_model_revision: str | None = None
-    protocol: str | None = None
-    status: Literal["OK", "ERROR", "TIMEOUT"]
-    latency_ms: Decimal | None = None
-    prompt_tokens: int | None = None
-    completion_tokens: int | None = None
-    cost_usd: Decimal | None = None
-    request_sha256: str | None = None
-    response_sha256: str | None = None
-    raw_artifact_id: str | None = None
-    error_code: str | None = None
+class PlaybookProbeView(Input):
+    probe_id: str
+    title: str
+    methodology_tags: list[str]
+    required_inputs: list[str]
+    preferred_grader: str
+    defect_strategy: str
 
 
-class CalibrationSampleInput(Input):
-    case_key: CaseKey
-    business_case_group_id: Annotated[str, Field(min_length=1, max_length=160)] | None = None
-    is_critical: StrictBool = False
-    human_verdict: Literal["PASS", "FAIL"]
-    raw_judge_verdict: Literal["PASS", "FAIL", "UNKNOWN", "ERROR"] | None = None
-    hybrid_judge_verdict: Literal["PASS", "FAIL", "UNKNOWN", "ERROR"] | None = None
-    citation_existence_passed: StrictBool | None = None
-    citation_integrity_passed: StrictBool | None = None
-    citation_support_passed: StrictBool | None = None
-    is_cache_copy: StrictBool = False
+class PlaybookView(Input):
+    playbook_id: str
+    version: str
+    name: str
+    description: str
+    schema_version: int
+    version_sha256: str
+    source_attribution: list[dict[str, str]]
+    methodology_tags: list[str]
+    required_inputs: list[str]
+    allowed_operations: list[str]
+    grader_selection_rules: dict[str, JsonValue]
+    anti_circularity_checks: list[str]
+    probes: list[PlaybookProbeView]
+    bundled_files: dict[str, str]
 
 
-class CreateJudgeCalibrationInput(Input):
-    risk_tier: Literal["DEV_EXPLORATORY", "STANDARD_PRODUCTION", "HIGH_RISK_PRODUCTION"] = (
-        "STANDARD_PRODUCTION"
-    )
-    judge_model: Annotated[str, Field(min_length=1, max_length=160)]
-    resolved_model_revision: Annotated[str, Field(min_length=1, max_length=160)]
-    scoring_prompt_sha256: Annotated[str, Field(pattern=r"^[a-fA-F0-9]{64}$")]
-    rubric_sha256: Annotated[str, Field(pattern=r"^[a-fA-F0-9]{64}$")]
-    sampling_decoding_params_sha256: Annotated[str, Field(pattern=r"^[a-fA-F0-9]{64}$")]
-    calibration_dataset_version_id: UUID
-    evidence_dependency_sha256: Annotated[str, Field(pattern=r"^[a-fA-F0-9]{64}$")] | None = None
+NATIVE_TEMPLATE_DEFAULT_MAX_CANDIDATES = 12
+NATIVE_TEMPLATE_MAX_CANDIDATES_LIMIT = 50
+NATIVE_LLM_DEFAULT_MAX_CANDIDATES = 4
+NATIVE_LLM_MAX_CANDIDATES_LIMIT = 12
+NATIVE_LLM_DEFAULT_MAX_TOKENS = 8192
+NATIVE_LLM_MIN_MAX_TOKENS = 512
+NATIVE_LLM_MAX_MAX_TOKENS = 16384
+NATIVE_LLM_DEFAULT_TIMEOUT_SECONDS = 120
+NATIVE_LLM_MIN_TIMEOUT_SECONDS = 15
+NATIVE_LLM_MAX_TIMEOUT_SECONDS = 300
+
+
+class GenerateCandidatesRequest(Input):
+    producer: Literal["NATIVE_TEMPLATE", "NATIVE_LLM"] = "NATIVE_TEMPLATE"
+    playbook_id: str = Field(default="core-agent-eval", min_length=1, max_length=80)
+    playbook_version: str = Field(default="1.0.1", min_length=1, max_length=32)
+    probe_ids: list[str] | None = Field(default=None, max_length=10)
+    knowledge_snapshot_ids: list[UUID] = Field(default_factory=list, max_length=16)
+    runtime_knowledge_snapshot_id: UUID | None = None
     source_eval_run_id: UUID | None = None
-    valid_days: Annotated[StrictInt, Field(ge=1, le=3650)] | None = 90
-    preset_overrides: dict[str, JsonValue] | None = None
-    platform_qa_certificate: dict[str, JsonValue] | None = None
-    adjudications: list[CalibrationSampleInput] = Field(min_length=1, max_length=20000)
+    model_profile_id: str | None = Field(default=None, max_length=80)
+    thinking_mode: Literal["enabled", "disabled"] | None = None
+    max_candidates: StrictInt | None = Field(
+        default=None, ge=1, le=NATIVE_TEMPLATE_MAX_CANDIDATES_LIMIT
+    )
+    max_tokens: StrictInt | None = Field(
+        default=None, ge=NATIVE_LLM_MIN_MAX_TOKENS, le=NATIVE_LLM_MAX_MAX_TOKENS
+    )
+    timeout_seconds: StrictInt | None = Field(
+        default=None,
+        ge=NATIVE_LLM_MIN_TIMEOUT_SECONDS,
+        le=NATIVE_LLM_MAX_TIMEOUT_SECONDS,
+    )
+    focus_notes: str | None = Field(default=None, max_length=1000)
+
+    @model_validator(mode="after")
+    def validate_generation_parameters(self):
+        if self.producer == "NATIVE_LLM":
+            if self.max_candidates is None:
+                self.max_candidates = NATIVE_LLM_DEFAULT_MAX_CANDIDATES
+            elif self.max_candidates > NATIVE_LLM_MAX_CANDIDATES_LIMIT:
+                raise ValueError(
+                    f"max_candidates for NATIVE_LLM must be between 1 and {NATIVE_LLM_MAX_CANDIDATES_LIMIT}"
+                )
+            if self.max_tokens is None:
+                self.max_tokens = NATIVE_LLM_DEFAULT_MAX_TOKENS
+            if self.timeout_seconds is None:
+                self.timeout_seconds = NATIVE_LLM_DEFAULT_TIMEOUT_SECONDS
+        elif self.max_candidates is None:
+            self.max_candidates = NATIVE_TEMPLATE_DEFAULT_MAX_CANDIDATES
+        return self
 
 
-class InvalidateCalibrationInput(Input):
-    version_no: Annotated[StrictInt, Field(ge=1)]
-    reason: Annotated[str, Field(min_length=1, max_length=1000)]
+class RejectedDraftView(Input):
+    case_key: str
+    reason: str
 
 
-class JudgeCalibrationView(Resource):
+class TestGenerationRunView(Resource):
     workspace_id: str
     project_id: str
+    dataset_id: str
     version_no: int
-    risk_tier: Literal["DEV_EXPLORATORY", "STANDARD_PRODUCTION", "HIGH_RISK_PRODUCTION"]
-    preset_version: str
-    preset_snapshot_json: dict[str, JsonValue]
-    status: Literal[
-        "PENDING",
-        "QUALIFIED",
-        "FAILED",
-        "INSUFFICIENT_EVIDENCE",
-        "INVALIDATED",
-        "EXPIRED",
-    ]
-    judge_model: str
-    resolved_model_revision: str
-    scoring_prompt_sha256: str
-    rubric_sha256: str
-    sampling_decoding_params_sha256: str
-    calibration_dataset_version_id: str
-    evidence_dependency_sha256: str | None = None
-    fingerprint_sha256: str
-    independent_family_count: int
-    human_fail_count: int
-    false_pass_count: int
-    human_pass_count: int
-    false_block_count: int
-    critical_human_fail_count: int
-    critical_false_pass_count: int
-    unknown_count: int
-    raw_llm_agreement: Decimal | None = None
-    hybrid_agreement: Decimal | None = None
-    observed_fpr: Decimal | None = None
-    fpr_ci95_upper: Decimal | None = None
-    critical_observed_fpr: Decimal | None = None
-    critical_fpr_ci95_upper: Decimal | None = None
-    observed_fbr: Decimal | None = None
-    citation_existence_rate: Decimal | None = None
-    citation_integrity_rate: Decimal | None = None
-    citation_support_rate: Decimal | None = None
-    stats_method_version: str
-    details_json: dict[str, JsonValue]
-    source_eval_run_id: str | None = None
-    expires_at: datetime | None = None
-    invalidated_reason: str | None = None
-    calibrated_by: str | None = None
+    requested_by: str
+    producer: Literal["HUMAN", "NATIVE_TEMPLATE", "NATIVE_LLM"]
+    status: Literal["RUNNING", "SUCCEEDED", "FAILED"]
+    playbook_id: str | None = None
+    playbook_version: str | None = None
+    playbook_sha256: str | None = None
+    context_sha256: str
+    generation_config_json: dict[str, JsonValue]
+    source_manifest_json: dict[str, JsonValue]
+    probe_applicability_json: list[dict[str, JsonValue]]
+    egress_json: dict[str, JsonValue]
+    request_sha256: str
+    candidate_count: int
+    rejected_draft_count: int
+    cost_usd: Decimal | None = None
+    error_message: str | None = None
+    finished_at: datetime | None = None
+
+    @computed_field
+    def rejected_drafts(self) -> list[RejectedDraftView]:
+        raw = self.source_manifest_json.get("rejected_drafts")
+        if not isinstance(raw, list):
+            return []
+        out: list[RejectedDraftView] = []
+        for item in raw:
+            if isinstance(item, dict) and "case_key" in item and "reason" in item:
+                out.append(
+                    RejectedDraftView(
+                        case_key=str(item["case_key"]),
+                        reason=str(item["reason"]),
+                    )
+                )
+        return out
+
+
+class EvaluationCandidateView(Resource):
+    workspace_id: str
+    project_id: str
+    dataset_id: str
+    generation_run_id: str | None = None
+    version_no: int
+    case_key: str
+    case_json: dict[str, JsonValue]
+    provenance_json: dict[str, JsonValue]
+    content_sha256: str
+    approval_status: Literal["DRAFT", "APPROVED", "REJECTED", "SUPERSEDED"]
+    approved_content_sha256: str | None = None
+    approved_by: str | None = None
+    reviewed_at: datetime | None = None
+    review_reason: str | None = None
+    published_dataset_version_id: str | None = None
+
+
+class GenerateCandidatesResponse(Input):
+    generation_run: TestGenerationRunView
+    candidates: list[EvaluationCandidateView]
+    rejected: list[RejectedDraftView] = Field(default_factory=list)
+
+
+class StageCandidatesResponse(Input):
+    candidates: list[EvaluationCandidateView]
+    rejected: list[RejectedDraftView] = Field(default_factory=list)
+
+
+class CandidateEditRequest(Input):
+    version_no: int = Field(ge=1)
+    case: CaseInput
+    defect_hypothesis: str | None = Field(default=None, max_length=500)
+    human_adjudication_note: str | None = Field(default=None, max_length=1000)
+
+
+class CandidateReviewRequest(Input):
+    version_no: int = Field(ge=1)
+    expected_content_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    decision: Literal["APPROVED", "REJECTED"]
+    reason: str | None = Field(default=None, max_length=1000)
+    confirm_oracle_support: StrictBool = False
+    evaluation_mode: EvaluationMode | None = None
+    semantic_verifier: SemanticVerifier | None = None
+
+
+class StageFromDiagnosticRequest(Input):
+    diagnostic_report_id: UUID
+
+
+class StageFromFailureRequest(Input):
+    eval_run_id: UUID
+    case_result_ids: list[UUID] = Field(min_length=1, max_length=100)
+
+
+class PublishApprovedRequest(Input):
+    version_tag: Tag
+    candidate_ids: list[UUID] = Field(min_length=1, max_length=500)
+    base_version_tag: Tag | None = None

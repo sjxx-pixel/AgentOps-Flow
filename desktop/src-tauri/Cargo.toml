@@ -1,0 +1,42 @@
+[package]
+name = "agentopsflow-desktop"
+version = "1.9.0"
+description = "AgentOpsFlow Zero-Port Desktop Control Plane"
+authors = ["AgentOpsFlow Contributors"]
+edition = "2021"
+
+[lib]
+name = "agentopsflow_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "AgentOpsFlow"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-autostart = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+getrandom = "0.3"
+sha2 = "0.10"
+hex = "0.4"
+dirs = "6"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Globalization",
+  "Win32_System_JobObjects",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
+  "Win32_Security",
+  "Win32_UI_WindowsAndMessaging",
+] }

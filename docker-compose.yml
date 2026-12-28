@@ -32,6 +32,7 @@ services:
       ARTIFACTS_DIR: "${ARTIFACTS_DIR:-./data/artifacts}"
       REMEDIATION_REPOS_DIR: "${REMEDIATION_REPOS_DIR:-/mnt/remediation-repos}"
       SECRET_KEY_FILE: "${SECRET_KEY_FILE:-./data/master.key}"
+      LLM_FAKEIP_HOSTS: "${LLM_FAKEIP_HOSTS:-}"
       ALLOW_BENCHMARK_FAKEIP_GIT_HOSTS: "${ALLOW_BENCHMARK_FAKEIP_GIT_HOSTS:-true}"
       AGENTOPSFLOW_MASTER_KEY:
       JWT_SECRET_KEY:
@@ -69,6 +70,25 @@ services:
       retries: 12
     restart: unless-stopped
 
+  worker-fetch-proxy:
+    image: nginx:1.27-alpine
+    entrypoint: ["nginx", "-g", "daemon off;"]
+    user: "101:101"
+    read_only: true
+    mem_limit: 32m
+    cpus: "0.25"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:uid=101,gid=101,mode=0700,noexec,nosuid,size=8m
+    volumes:
+      - ./infrastructure/docker/worker-fetch-nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks: [default, untrusted, trusted]
+    restart: unless-stopped
+
   jenkins-agent-untrusted:
     <<: *agent
     build:
@@ -77,6 +97,7 @@ services:
     environment:
       AOF_AGENT_NAME: untrusted-eval-1
       AOF_AGENT_URL: http://jenkins-controller:8080
+      AOF_CONTROL_PLANE_URL: http://worker-fetch-proxy:8080
       AOF_AGENT_HEAP: 192m
       AOF_AGENT_SECRET_FILE: /var/jenkins_shared/untrusted-agent-secret
       PIP_CACHE_DIR: /home/jenkins/.cache/pip
@@ -109,6 +130,7 @@ services:
     environment:
       AOF_AGENT_NAME: trusted-cd-1
       AOF_AGENT_URL: http://jenkins-controller:8080
+      AOF_CONTROL_PLANE_URL: http://worker-fetch-proxy:8080
       AOF_AGENT_HEAP: 192m
       AOF_AGENT_SECRET_FILE: /var/jenkins_cd_shared/trusted-agent-secret
     networks: [trusted]

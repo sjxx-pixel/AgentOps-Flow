@@ -33,13 +33,15 @@ def test_migration(tmp_path):
         else:
             command.upgrade(cfg, "head")
             with engine.connect() as conn:
-                assert len(Base.metadata.tables) == 34
-                table_names = set(sa.inspect(conn).get_table_names())
+                assert len(Base.metadata.tables) == 43
+                insp = sa.inspect(conn)
+                table_names = set(insp.get_table_names())
+                assert "judge_calibrations" not in table_names
                 assert {
                     "eval_executions",
                     "remediation_proposals",
+                    "remediation_attempts",
                     "eval_call_records",
-                    "judge_calibrations",
                     "gate_human_reviews",
                     "development_hosts",
                     "authorized_roots",
@@ -48,7 +50,27 @@ def test_migration(tmp_path):
                     "development_runtimes",
                     "port_leases",
                     "development_host_commands",
+                    "knowledge_sources",
+                    "knowledge_snapshots",
+                    "knowledge_snapshot_items",
+                    "project_context_notes",
+                    "test_generation_runs",
+                    "evaluation_candidates",
+                    "agent_api_tokens",
+                    "source_snapshots",
+                    "source_snapshot_grants",
                 }.issubset(table_names)
+                ws_cols = {c["name"] for c in insp.get_columns("workspaces")}
+                assert {"observability_settings_json", "git_settings_json"}.issubset(
+                    ws_cols
+                )
+                pr_cols = {c["name"] for c in insp.get_columns("pipeline_runs")}
+                assert "source_snapshot_id" in pr_cols
+                run_cols = {c["name"] for c in insp.get_columns("eval_runs")}
+                assert {"engines_json", "engine_versions_json"}.issubset(run_cols)
+                assert "judge_calibration_id" not in run_cols
+                case_cols = {c["name"] for c in insp.get_columns("eval_case_results")}
+                assert {"external_trace_id", "external_trace_url"}.issubset(case_cols)
                 assert (
                     compare_metadata(MigrationContext.configure(conn), Base.metadata)
                     == []

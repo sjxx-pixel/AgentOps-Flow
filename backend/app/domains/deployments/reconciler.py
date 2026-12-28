@@ -15,7 +15,14 @@ from app.core.context import Principal
 from app.core.security_guards import controller_identity
 from app.domains.audit import append
 from app.domains.evaluations.runs import clean
-from app.domains.projects import require_git_binding
+from app.domains.projects import (
+    SNAPSHOT_BRANCH,
+    issue_grant,
+    read_snapshot_file,
+    require_git_binding,
+    resolve_snapshot_artifact_ref,
+    revoke_grants_for_target,
+)
 from app.domains.workspaces.governance import redactor_for
 from app.domains.workspaces.membership import resolve
 from app.models import DeploymentEnvironment, PipelineRun, Project, Release, User, Workspace
@@ -58,6 +65,9 @@ def fail(db, ctx, env, row, reason, *, unsubmitted: bool = False):
             transition(subject, "FAILED")
             subject.health_check_json = {"recovery": reason, "rollback_release_id": row.id}
     set_owner(env, row.id, None)
+    revoke_grants_for_target(
+        db, ctx, target_kind="RELEASE", target_id=row.id, reason="release_failed"
+    )
     append(
         db,
         ctx,
@@ -96,8 +106,14 @@ def settle(db, ctx, env, row, observation, *, redactor=None):
         if row.is_rollback:
             transition(release(db, ctx, row.rollback_of_release_id), "ROLLED_BACK")
         set_owner(env, row.id, None)
+        revoke_grants_for_target(
+            db, ctx, target_kind="RELEASE", target_id=row.id, reason="release_healthy"
+        )
         return
     transition(row, "DEGRADED")
+    revoke_grants_for_target(
+        db, ctx, target_kind="RELEASE", target_id=row.id, reason="release_degraded"
+    )
     if row.is_rollback:
         fail(db, ctx, env, row, "Rollback verification failed; inspect target")
         return
@@ -157,6 +173,158 @@ def _validate_pre_dispatch_state(db, ctx, row, env, run, project):
         )
 
 
+def _verify_compose_outside_tx(state, ctx, pre_check) -> tuple[str | None, str | None, bool]:
+    """Verify Compose content from Git or SourceSnapshot outside any DB tx.
+
+    Returns (external_error, expected_compose_sha, transient_retry).
+    """
+    kind = pre_check[0]
+    (
+        _,
+        source_obj,
+        snap_id,
+        commit_sha,
+        compose_file,
+        entry_service,
+        prefixes,
+        protection,
+        pinned_digest,
+        pinned_compose_sha,
+    ) = pre_check
+    compose_bytes = None
+    if kind == "SNAPSHOT_COMPOSE":
+        artifact_store = getattr(state, "artifacts", None)
+        try:
+            compose_bytes = (
+                read_snapshot_file(artifact_store, ctx, source_obj, compose_file)
+                if artifact_store is not None
+                else None
+            )
+        except ServiceError as exc:
+            if exc.status >= 500:
+                return None, None, True
+            return exc.code, None, False
+    else:
+        git = getattr(state, "git", None)
+        if git is not None:
+            try:
+                compose_bytes = git.read_file(ctx, source_obj, commit_sha, compose_file)
+            except ServiceError as exc:
+                if exc.status >= 500:
+                    return None, None, True
+                return exc.code, None, False
+    if compose_bytes is None:
+        if pinned_compose_sha is not None or protection == "PROTECTED":
+            return "AUTHORIZATION_DRIFT", None, False
+        return None, None, False
+    try:
+        validate_repo_compose(
+            compose_bytes.decode("utf-8"),
+            entry_service,
+            prefixes,
+            require_digest_locked=(protection == "PROTECTED"),
+        )
+    except (UnicodeDecodeError, ValueError):
+        return "AUTHORIZATION_DRIFT", None, False
+    actual_compose_sha = hashlib.sha256(compose_bytes).hexdigest()
+    expected_digest, expected_compose_sha = resolve_compose_digest(
+        commit_sha,
+        compose_file,
+        entry_service,
+        compose_bytes,
+        source_snapshot_id=snap_id,
+    )
+    if (
+        (pinned_compose_sha and actual_compose_sha != pinned_compose_sha)
+        or expected_digest != pinned_digest
+    ):
+        return "AUTHORIZATION_DRIFT", None, False
+    return None, expected_compose_sha, False
+
+
+def _build_release_spec(
+    db, ctx, row, env, run, project, *, first: bool, expected_compose_sha: str | None
+) -> ComposeReleaseSpec:
+    if run.source_snapshot_id is not None:
+        snap_token: str | None = None
+        if first:
+            snap_token = issue_grant(
+                db,
+                ctx,
+                project_id=row.project_id,
+                snapshot_id=run.source_snapshot_id,
+                target_kind="RELEASE",
+                target_id=row.id,
+            ).token
+        return ComposeReleaseSpec(
+            row.id,
+            env.id,
+            row.rollback_target_release_id,
+            row.image_digest,
+            row.image_tag,
+            env.compose_project_name,
+            row.commit_sha,
+            deploy_mode=env.deploy_mode,
+            target_type=env.target_type,
+            compose_file=env.compose_file,
+            entry_service=env.entry_service,
+            container_port=env.container_port,
+            probe_mode=env.probe_mode,
+            health_path=env.health_path,
+            ready_path=env.ready_path,
+            project_id=row.project_id,
+            repository_url="",
+            branch=SNAPSHOT_BRANCH,
+            env_credential_id=env.env_credential_id,
+            allowed_bind_prefixes=tuple(env.allowed_bind_prefixes_json or ()),
+            ssh_host=env.ssh_host,
+            ssh_port=env.ssh_port,
+            ssh_user=env.ssh_user,
+            ssh_credential_id=env.ssh_credential_id,
+            ssh_known_hosts=env.ssh_known_hosts,
+            remote_deploy_dir=env.remote_deploy_dir,
+            expected_compose_sha256=expected_compose_sha,
+            no_build=(env.protection_level == "PROTECTED"),
+            source_mode="SNAPSHOT",
+            source_snapshot_id=run.source_snapshot_id,
+            snapshot_fetch_token=snap_token,
+            provider=None,
+        )
+    git_provider, url, default_branch = require_git_binding(project)
+    return ComposeReleaseSpec(
+        row.id,
+        env.id,
+        row.rollback_target_release_id,
+        row.image_digest,
+        row.image_tag,
+        env.compose_project_name,
+        row.commit_sha,
+        deploy_mode=env.deploy_mode,
+        target_type=env.target_type,
+        compose_file=env.compose_file,
+        entry_service=env.entry_service,
+        container_port=env.container_port,
+        probe_mode=env.probe_mode,
+        health_path=env.health_path,
+        ready_path=env.ready_path,
+        project_id=row.project_id,
+        repository_url=url,
+        branch=run.branch or default_branch,
+        env_credential_id=env.env_credential_id,
+        allowed_bind_prefixes=tuple(env.allowed_bind_prefixes_json or ()),
+        ssh_host=env.ssh_host,
+        ssh_port=env.ssh_port,
+        ssh_user=env.ssh_user,
+        ssh_credential_id=env.ssh_credential_id,
+        ssh_known_hosts=env.ssh_known_hosts,
+        remote_deploy_dir=env.remote_deploy_dir,
+        expected_compose_sha256=expected_compose_sha,
+        no_build=(env.protection_level == "PROTECTED"),
+        source_mode="GIT",
+        provider=git_provider,
+    )
+
+
 def reconcile_release(state, ctx, identifier):
     # Phase 1: Inspect state & verify pre-dispatch authorization; extract external I/O inputs.
     pre_check = None
@@ -193,8 +361,16 @@ def reconcile_release(state, ctx, identifier):
         if first and row.status == "DEPLOYING" and "execution" not in metadata:
             initial_version = row.version_no
             try:
-                _, url, _ = require_git_binding(project)
                 _validate_pre_dispatch_state(db, ctx, row, env, run, project)
+                if run.source_snapshot_id is not None:
+                    _, snap_art_ref = resolve_snapshot_artifact_ref(
+                        db, ctx, row.project_id, run.source_snapshot_id
+                    )
+                    git_repo = None
+                else:
+                    git_provider, url, _ = require_git_binding(project)
+                    git_repo = RepoRef(url, project.credential_id, provider=git_provider)
+                    snap_art_ref = None
             except ServiceError as exc:
                 fail(db, ctx, env, row, exc.code, unsubmitted=True)
                 return
@@ -210,10 +386,24 @@ def reconcile_release(state, ctx, identifier):
                     row.image_tag,
                     row.image_digest,
                 )
+            elif run.source_snapshot_id is not None:
+                pre_check = (
+                    "SNAPSHOT_COMPOSE",
+                    snap_art_ref,
+                    run.source_snapshot_id,
+                    row.commit_sha,
+                    env.compose_file,
+                    env.entry_service,
+                    list(env.allowed_bind_prefixes_json or []),
+                    env.protection_level,
+                    row.image_digest,
+                    row.compose_content_sha256,
+                )
             else:
                 pre_check = (
                     "COMPOSE",
-                    RepoRef(url, project.credential_id),
+                    git_repo,
+                    None,
                     row.commit_sha,
                     env.compose_file,
                     env.entry_service,
@@ -236,49 +426,11 @@ def reconcile_release(state, ctx, identifier):
             else:
                 verified_art_ref = art_ref
         else:
-            (
-                _,
-                repo,
-                commit_sha,
-                compose_file,
-                entry_service,
-                prefixes,
-                protection,
-                pinned_digest,
-                pinned_compose_sha,
-            ) = pre_check
-            git = getattr(state, "git", None)
-            compose_bytes = None
-            if git is not None:
-                try:
-                    compose_bytes = git.read_file(ctx, repo, commit_sha, compose_file)
-                except ServiceError as exc:
-                    if exc.status >= 500:
-                        return  # Transient Git outage: retry cleanly on next sweep.
-                    external_error = exc.code
-            if external_error is None:
-                if compose_bytes is not None:
-                    try:
-                        validate_repo_compose(
-                            compose_bytes.decode("utf-8"),
-                            entry_service,
-                            prefixes,
-                            require_digest_locked=(protection == "PROTECTED"),
-                        )
-                    except (UnicodeDecodeError, ValueError):
-                        external_error = "AUTHORIZATION_DRIFT"
-                    else:
-                        actual_compose_sha = hashlib.sha256(compose_bytes).hexdigest()
-                        expected_digest, expected_compose_sha = resolve_compose_digest(
-                            commit_sha, compose_file, entry_service, compose_bytes
-                        )
-                        if (
-                            (pinned_compose_sha and actual_compose_sha != pinned_compose_sha)
-                            or expected_digest != pinned_digest
-                        ):
-                            external_error = "AUTHORIZATION_DRIFT"
-                elif pinned_compose_sha is not None or protection == "PROTECTED":
-                    external_error = "AUTHORIZATION_DRIFT"
+            external_error, expected_compose_sha, transient_retry = (
+                _verify_compose_outside_tx(state, ctx, pre_check)
+            )
+            if transient_retry:
+                return
         if external_error is not None:
             with state.sessions.begin() as db:
                 row = release(db, ctx, identifier)
@@ -360,37 +512,22 @@ def reconcile_release(state, ctx, identifier):
             row.health_check_json = {"dispatch_claimed": True}
         if env.locked_until <= utcnow() + timedelta(seconds=40):
             set_owner(env, row.id, row.id)
-        _, url, default_branch = require_git_binding(project)
-        spec = ComposeReleaseSpec(
-            row.id,
-            env.id,
-            row.rollback_target_release_id,
-            row.image_digest,
-            row.image_tag,
-            env.compose_project_name,
-            row.commit_sha,
-            deploy_mode=env.deploy_mode,
-            target_type=env.target_type,
-            compose_file=env.compose_file,
-            entry_service=env.entry_service,
-            container_port=env.container_port,
-            probe_mode=env.probe_mode,
-            health_path=env.health_path,
-            ready_path=env.ready_path,
-            project_id=row.project_id,
-            repository_url=url,
-            branch=run.branch or default_branch,
-            env_credential_id=env.env_credential_id,
-            allowed_bind_prefixes=tuple(env.allowed_bind_prefixes_json or ()),
-            ssh_host=env.ssh_host,
-            ssh_port=env.ssh_port,
-            ssh_user=env.ssh_user,
-            ssh_credential_id=env.ssh_credential_id,
-            ssh_known_hosts=env.ssh_known_hosts,
-            remote_deploy_dir=env.remote_deploy_dir,
-            expected_compose_sha256=expected_compose_sha,
-            no_build=(env.protection_level == "PROTECTED"),
-        )
+        try:
+            spec = _build_release_spec(
+                db,
+                ctx,
+                row,
+                env,
+                run,
+                project,
+                first=first,
+                expected_compose_sha=expected_compose_sha,
+            )
+        except ServiceError as exc:
+            if first:
+                fail(db, ctx, env, row, exc.code, unsubmitted=True)
+                return
+            raise
         token = row.client_run_token
         ctrl_id = row.controller_identity_sha256
         stored = metadata.get("execution")

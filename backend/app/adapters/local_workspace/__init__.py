@@ -21,7 +21,9 @@ from app.core.context import AccessContext
 from app.core.db import one, scoped
 from app.core.errors import ServiceError, missing
 from app.domains.local_workspace import LocalWorkspace, normalize_relative_path
+from app.domains.local_workspace.runtime_logs import read_runtime_logs
 from app.domains.local_workspace.state_machine import TERMINAL
+from app.domains.workspaces.governance import redactor_for
 from app.models import AuthorizedRoot, DevelopmentHostCommand, DevelopmentRuntime
 from app.models.base import new_id
 
@@ -185,9 +187,19 @@ class CompanionCommandRuntimeProvider(DevelopmentRuntimeProvider):
         self, ctx: AccessContext, handle: RuntimeHandle, cursor: int
     ) -> RuntimeLogChunk:
         with self.state.sessions() as db:
-            self._owned(db, ctx, handle)
-        raise ServiceError(
-            501,
-            "LOCAL_LOGS_DISABLED",
-            "Local workspace runtime log collection is disabled in P10-B",
+            row = self._owned(db, ctx, handle)
+            runtime_id, status = row.id, row.status
+        redactor = redactor_for(self.state, ctx)
+        view = read_runtime_logs(
+            self.state.artifacts.root,
+            ctx,
+            runtime_id,
+            status=status,
+            redactor=redactor,
+            cursor=max(0, int(cursor)),
+            limit=500,
         )
+        body = "".join(f"[{line.stream}] {line.text}\n" for line in view.lines).encode(
+            "utf-8"
+        )
+        return RuntimeLogChunk(content=body, next_cursor=view.next_cursor)

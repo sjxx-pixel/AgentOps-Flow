@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from dataclasses import dataclass, replace
+from decimal import Decimal
 from typing import Any
 
 from app.core.db import one, scoped
@@ -13,17 +13,16 @@ from app.domains.evaluations.baseline import (
     is_baseline_eligible,
     validate_baseline_eligibility,
 )
-from app.domains.evaluations.calibrations import (
-    resolve_calibration_preset,
-    verify_judge_calibration_for_gate,
-)
 from app.domains.evaluations.metric_registry import (
     BACKEND_DERIVED_ONLY_METRICS,
     RESOURCE_METRICS,
     policy_has_deterministic_hard_gate,
-    policy_requires_judge_calibration,
+    policy_uses_llm_metrics,
 )
-from app.domains.evaluations.runs import bind_judge_calibration
+from app.domains.evaluations.runs import (
+    compute_deterministic_short_circuit_bounds,
+    count_unknown_required_cases,
+)
 from app.domains.projects import load_project
 from app.models import (
     EvalDatasetVersion,
@@ -33,19 +32,15 @@ from app.models import (
     QualityGateDecision,
     QualityGatePolicy,
 )
-from .engine import Evidence, GateEngine
+from .engine import Evidence, GateEngine, Outcome
 
 _UNSET = object()
 
-
-def _parse_decimal(value: Any) -> Decimal | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        parsed = Decimal(str(value))
-    except (InvalidOperation, ValueError):
-        return None
-    return parsed if parsed.is_finite() else None
+_MAX_TRIAL_STDDEV_BY_TIER: dict[str, Decimal | None] = {
+    "HIGH_RISK_PRODUCTION": Decimal("0.100000"),
+    "STANDARD_PRODUCTION": Decimal("0.150000"),
+    "DEV_EXPLORATORY": None,
+}
 
 
 @dataclass(frozen=True)
@@ -58,16 +53,12 @@ class CompiledGatePolicy:
     allow_skipped_eval: bool
     risk_tier: str
     rules: tuple[Any, ...]
-    raw_calibration_preset: Mapping[str, Any] | None
-    effective_calibration_preset: Mapping[str, Any]
-    uses_judge: bool
+    uses_llm_metrics: bool
     uses_citations: bool
-    requires_judge_calibration: bool
     requires_deterministic_hard_gate: bool
     has_deterministic_hard_gate: bool
     requires_mandatory_human_review: bool
     allows_protected_release: bool
-    min_confidence: Decimal | None
     max_trial_stddev: Decimal | None
     human_review_timeout_minutes: int
     test_rule_ids: frozenset[Any]
@@ -89,17 +80,7 @@ def compile_gate_policy(policy: QualityGatePolicy) -> CompiledGatePolicy:
     risk_tier = getattr(policy, "risk_tier", None) or "STANDARD_PRODUCTION"
     raw_rules = policy.rules_json if isinstance(policy.rules_json, list) else []
     rules = tuple(raw_rules)
-    raw_preset = (
-        policy.calibration_preset_json
-        if isinstance(policy.calibration_preset_json, Mapping)
-        else None
-    )
-    effective_preset = (
-        raw_preset
-        if raw_preset is not None
-        else resolve_calibration_preset(risk_tier)
-    )
-    uses_judge = policy_requires_judge_calibration(rules)
+    uses_llm = policy_uses_llm_metrics(rules)
     uses_citations = any(
         isinstance(r, Mapping)
         and r.get("source") in ("EVAL", "BASELINE_DELTA")
@@ -107,31 +88,9 @@ def compile_gate_policy(policy: QualityGatePolicy) -> CompiledGatePolicy:
         for r in rules
     )
     enabled = bool(policy.enabled)
-    requires_judge_calibration = bool(
-        enabled and uses_judge and risk_tier != "DEV_EXPLORATORY"
-    )
-    requires_deterministic_hard_gate = bool(
-        requires_judge_calibration
-        and (
-            risk_tier == "HIGH_RISK_PRODUCTION"
-            or effective_preset.get("require_deterministic_hard_gate") is True
-        )
-    )
-    requires_mandatory_human_review = bool(
-        enabled
-        and uses_judge
-        and (
-            risk_tier == "HIGH_RISK_PRODUCTION"
-            or effective_preset.get("require_human_review") is True
-        )
-    )
+    is_high_risk_llm = bool(enabled and uses_llm and risk_tier == "HIGH_RISK_PRODUCTION")
     allows_protected_release = risk_tier != "DEV_EXPLORATORY"
-    min_confidence = (
-        _parse_decimal(effective_preset.get("min_confidence")) if uses_judge else None
-    )
-    max_trial_stddev = (
-        _parse_decimal(effective_preset.get("max_trial_stddev")) if uses_judge else None
-    )
+    max_trial_stddev = _MAX_TRIAL_STDDEV_BY_TIER.get(risk_tier) if uses_llm else None
     timeout_minutes = getattr(policy, "human_review_timeout_minutes", None) or 1440
     test_rule_ids = frozenset(
         r.get("id")
@@ -150,16 +109,12 @@ def compile_gate_policy(policy: QualityGatePolicy) -> CompiledGatePolicy:
         allow_skipped_eval=bool(getattr(policy, "allow_skipped_eval", False)),
         risk_tier=risk_tier,
         rules=rules,
-        raw_calibration_preset=raw_preset,
-        effective_calibration_preset=effective_preset,
-        uses_judge=uses_judge,
+        uses_llm_metrics=uses_llm,
         uses_citations=uses_citations,
-        requires_judge_calibration=requires_judge_calibration,
-        requires_deterministic_hard_gate=requires_deterministic_hard_gate,
+        requires_deterministic_hard_gate=is_high_risk_llm,
         has_deterministic_hard_gate=policy_has_deterministic_hard_gate(rules),
-        requires_mandatory_human_review=requires_mandatory_human_review,
+        requires_mandatory_human_review=is_high_risk_llm,
         allows_protected_release=allows_protected_release,
-        min_confidence=min_confidence,
         max_trial_stddev=max_trial_stddev,
         human_review_timeout_minutes=timeout_minutes,
         test_rule_ids=test_rule_ids,
@@ -179,6 +134,12 @@ def evidence(db, ctx, row: EvalRun | None) -> Evidence | None:
     sampling = (row.env_fingerprint_json or {}).get("aof_sampling") or {}
     aggregation = sampling.get("aggregation_policy") if isinstance(sampling, dict) else None
     aggregation = aggregation or (row.trial_stats_json or {}).get("aggregation_policy")
+    raw_versions = getattr(row, "engine_versions_json", None)
+    engine_versions = (
+        {str(k): str(v) for k, v in raw_versions.items()}
+        if isinstance(raw_versions, Mapping)
+        else None
+    )
     return Evidence(
         row.project_id,
         version.content_sha256,
@@ -189,7 +150,73 @@ def evidence(db, ctx, row: EvalRun | None) -> Evidence | None:
         row.failure_reason,
         row.total_trials,
         aggregation,
-        getattr(row, "judge_fingerprint_sha256", None),
+        engine_versions,
+        count_unknown_required_cases(db, ctx, row.id),
+    )
+
+
+def _evaluate_with_directional_bounds(
+    policy: QualityGatePolicy,
+    compiled: CompiledGatePolicy,
+    base_outcome: Outcome,
+    sc_bounds: Mapping[str, tuple[str, str]],
+    *,
+    tests: Any,
+    target_ev: Evidence,
+    base_ev: Evidence | None,
+    common_kw: Mapping[str, Any],
+) -> Outcome:
+    ge_metrics = {**target_ev.metrics, **{m: pair[0] for m, pair in sc_bounds.items()}}
+    le_metrics = {**target_ev.metrics, **{m: pair[1] for m, pair in sc_bounds.items()}}
+    out_ge = GateEngine.evaluate(
+        policy, tests, replace(target_ev, metrics=ge_metrics), base_ev, **common_kw
+    )
+    if out_ge.verdict == "ERROR" and not out_ge.results:
+        return out_ge
+    out_le = (
+        out_ge
+        if ge_metrics == le_metrics
+        else GateEngine.evaluate(
+            policy, tests, replace(target_ev, metrics=le_metrics), base_ev, **common_kw
+        )
+    )
+    if len(out_ge.results) != len(compiled.rules) or len(out_le.results) != len(compiled.rules):
+        return base_outcome
+    merged_results: list[dict[str, Any]] = []
+    for idx, rule in enumerate(compiled.rules):
+        if (
+            isinstance(rule, Mapping)
+            and rule.get("source") in ("EVAL", "BASELINE_DELTA")
+            and rule.get("metric") in sc_bounds
+        ):
+            cmp_op = rule.get("comparison")
+            if cmp_op in ("GE", "GTE", "GT"):
+                merged_results.append(out_ge.results[idx])
+            elif cmp_op in ("LE", "LTE", "LT"):
+                merged_results.append(out_le.results[idx])
+            else:
+                return base_outcome
+        else:
+            merged_results.append(out_ge.results[idx])
+    if any(item.get("outcome") == "ERROR" for item in merged_results):
+        return base_outcome
+    verdicts = {item["outcome"] for item in merged_results}
+    final = next((v for v in ("FAIL", "WARNING", "SKIPPED") if v in verdicts), "PASS")
+    if target_ev.unknown_required_case_count > 0 and not common_kw.get("unknown_required_approved"):
+        return Outcome(
+            "ERROR",
+            out_ge.comparability,
+            merged_results,
+            "UNKNOWN_REQUIRED_OUTCOME",
+            "GATE_BLOCKED",
+        )
+    blocked = final in ("ERROR", "FAIL") or (final == "WARNING" and policy.block_warning)
+    return Outcome(
+        final,
+        out_ge.comparability,
+        merged_results,
+        None,
+        "GATE_BLOCKED" if blocked else "SUCCEEDED",
     )
 
 
@@ -204,6 +231,9 @@ def evaluate_run_gate(
     *,
     eval_disabled: bool = False,
     baseline_eval_run_id_override=_UNSET,
+    unknown_required_approved: bool = False,
+    allow_short_circuit_bounds: bool = False,
+    allow_optimistic_review_bounds: bool = False,
 ) -> tuple[QualityGateDecision, str]:
     """Authoritative gate evaluation & QualityGateDecision creation (does NOT mutate PipelineRun)."""
     compiled = compile_gate_policy(policy)
@@ -229,41 +259,65 @@ def evaluate_run_gate(
                     )
                 )
 
-    calibration_error: str | None = None
-    require_det_gate = False
-    if (
+    require_det_gate = bool(
         not eval_disabled
-        and compiled.requires_judge_calibration
+        and compiled.requires_deterministic_hard_gate
         and target is not None
         and target.status == "COMPLETED"
-    ):
-        require_det_gate = compiled.requires_deterministic_hard_gate
-        cal, cal_err = verify_judge_calibration_for_gate(
-            db,
-            ctx,
-            project_id=run.project_id,
-            required_risk_tier=compiled.risk_tier,
-            judge_fingerprint_sha256=getattr(target, "judge_fingerprint_sha256", None),
-            policy_preset=compiled.raw_calibration_preset,
-            eval_run=target,
-        )
-        if cal_err:
-            calibration_error = cal_err
-        elif cal is not None:
-            bind_judge_calibration(db, ctx, target, cal.id)
-
+    )
+    target_ev = evidence(db, ctx, target)
+    base_ev = evidence(db, ctx, baseline)
+    gate_kw: dict[str, Any] = {
+        "evaluator_failed": evaluator_crashed,
+        "missing_report": missing_report,
+        "baseline_ineligible_reason": baseline_ineligible_reason,
+        "eval_disabled": eval_disabled,
+        "require_deterministic_hard_gate": require_det_gate,
+        "unknown_required_approved": unknown_required_approved,
+    }
     outcome = GateEngine.evaluate(
         policy,
         run.test_summary_json,
-        evidence(db, ctx, target),
-        evidence(db, ctx, baseline),
-        evaluator_failed=evaluator_crashed,
-        missing_report=missing_report,
-        baseline_ineligible_reason=baseline_ineligible_reason,
-        eval_disabled=eval_disabled,
-        calibration_error=calibration_error,
-        require_deterministic_hard_gate=require_det_gate,
+        target_ev,
+        base_ev,
+        **gate_kw,
     )
+    if (
+        allow_short_circuit_bounds
+        and target is not None
+        and target_ev is not None
+        and outcome.verdict == "ERROR"
+        and outcome.classification == "UNCOMPUTABLE_METRIC"
+    ):
+        eval_metrics = [
+            str(r["metric"])
+            for r in compiled.rules
+            if isinstance(r, Mapping)
+            and r.get("source") in ("EVAL", "BASELINE_DELTA")
+            and r.get("metric")
+        ]
+        sc_bounds = compute_deterministic_short_circuit_bounds(
+            db,
+            ctx,
+            target,
+            eval_metrics,
+            allow_optimistic_unknown=allow_optimistic_review_bounds,
+        )
+        if sc_bounds:
+            sc_outcome = _evaluate_with_directional_bounds(
+                policy,
+                compiled,
+                outcome,
+                sc_bounds,
+                tests=run.test_summary_json,
+                target_ev=target_ev,
+                base_ev=base_ev,
+                common_kw=gate_kw,
+            )
+            # Never downgrade a non-waivable UNCOMPUTABLE_METRIC into a waivable FAIL;
+            # adopt directional short-circuit bounds only when the policy genuinely succeeds.
+            if sc_outcome.delivery == "SUCCEEDED":
+                outcome = sc_outcome
     return (
         QualityGateDecision(
             workspace_id=ctx.workspace_id,
@@ -324,7 +378,7 @@ def _is_delivery_verdict_allowed(
     return allowed
 
 
-def _check_delivery_review_and_calibration(
+def _check_delivery_human_review(
     db,
     ctx,
     *,
@@ -332,9 +386,8 @@ def _check_delivery_review_and_calibration(
     compiled: CompiledGatePolicy,
     decision: QualityGateDecision,
     eval_run: EvalRun | None,
-    is_protected_env: bool,
 ) -> None:
-    """Enforce mandatory high-risk review (F04) and live calibration validity (F14)."""
+    """Enforce durable GateHumanReview requirements for UNKNOWN cases and HIGH_RISK_PRODUCTION."""
     if not compiled.enabled:
         return
     review = db.scalar(
@@ -346,8 +399,23 @@ def _check_delivery_review_and_calibration(
             "GATE_BLOCKED",
             f"Run has non-approved human review status: {review.status}",
         )
-    if not compiled.uses_judge:
-        return
+    if (
+        eval_run is not None
+        and decision.verdict in ("PASS", "WARNING", "FAIL")
+        and count_unknown_required_cases(db, ctx, eval_run.id) > 0
+    ):
+        approved_unknown = (
+            review is not None
+            and review.status == "APPROVED"
+            and review.policy_id == decision.policy_id
+            and review.eval_run_id == decision.eval_run_id
+        )
+        if not approved_unknown:
+            raise ServiceError(
+                409,
+                "GATE_BLOCKED",
+                "Delivery with UNKNOWN required verification cases requires an approved human review",
+            )
     if compiled.requires_mandatory_human_review:
         approved = (
             review is not None
@@ -359,27 +427,7 @@ def _check_delivery_review_and_calibration(
             raise ServiceError(
                 409,
                 "GATE_BLOCKED",
-                "High-risk Judge-gated delivery requires an approved human review bound to this decision",
-            )
-    if is_protected_env and compiled.requires_judge_calibration:
-        _, cal_err = verify_judge_calibration_for_gate(
-            db,
-            ctx,
-            project_id=run.project_id,
-            required_risk_tier=compiled.risk_tier,
-            judge_fingerprint_sha256=(
-                getattr(eval_run, "judge_fingerprint_sha256", None)
-                if eval_run is not None
-                else None
-            ),
-            policy_preset=compiled.raw_calibration_preset,
-            eval_run=eval_run,
-        )
-        if cal_err is not None:
-            raise ServiceError(
-                409,
-                "GATE_BLOCKED",
-                f"Judge calibration is no longer valid for protected delivery: {cal_err}",
+                "HIGH_RISK_PRODUCTION LLM-gated delivery requires an approved human review bound to this decision",
             )
 
 
@@ -405,7 +453,7 @@ def check_delivery_gate_eligibility(
         raise ServiceError(
             409, "GATE_BLOCKED", "Enabled Quality Gate Policy cannot have empty rules"
         )
-    # F05: DEV_EXPLORATORY can NEVER authorize protected environment delivery regardless of metrics.
+    # DEV_EXPLORATORY can NEVER authorize protected environment delivery regardless of metrics.
     if is_protected_env and not compiled.allows_protected_release:
         raise ServiceError(
             409,
@@ -432,13 +480,12 @@ def check_delivery_gate_eligibility(
                 "Pinned Baseline Eval Run is not eligible for protected delivery",
             )
     assert decision is not None
-    _check_delivery_review_and_calibration(
+    _check_delivery_human_review(
         db,
         ctx,
         run=run,
         compiled=compiled,
         decision=decision,
         eval_run=eval_run,
-        is_protected_env=is_protected_env,
     )
     return compiled

@@ -1,8 +1,8 @@
 # AgentOpsFlow 使用手册与 CI/CD 工作原理指南
 
-> **适用版本**：AgentOpsFlow Developer Edition `v1.0–v1.1`  
+> **适用版本**：AgentOpsFlow Developer Edition `v1.0–v1.7`（`v2.0` 前收口基线）  
 > **适用对象**：个人开发者、AI Agent / RAG / 全栈项目团队  
-> **阅读收获**：10 分钟理解 CI/CD 与 AI 质量门禁的核心原理，并掌握从零接入项目、自动化测试评估、远端 Linux 服务器发布与自动回滚的完整实操流程。
+> **阅读收获**：10 分钟理解 CI/CD 与 AI 质量门禁的核心原理，并掌握从零接入项目、本地开发工作区托管、外部只读知识与评估 Playbook、MCP 代理接入、自动化测试评估、远端 Linux 服务器发布、环境安全退役与自动回滚的完整实操流程。
 
 ---
 
@@ -86,21 +86,23 @@ flowchart LR
 
 ## 第二章：平台全部已实现功能全景清单
 
-以下均为 **Developer Edition v1.0–v1.1** 已落地并经过真实容器验证的功能：
+以下均为 **Developer Edition `v1.0–v1.7`** 已落地并经过真实运行或自动化测试验证的功能：
 
 | 导航页面 / 模块 | 核心功能 | 解决什么实际问题 |
 | --- | --- | --- |
-| **仪表盘 (`Dashboard`)** | 展示系统依赖健康状态（数据库 / 制品存储 / Jenkins）、项目数、近期流水线状态与分布环形图 | 一眼掌握本地平台和最近构建的健康全貌 |
-| **项目管理 (`Projects`)** | 支持 GitHub / Gitee（公有及私有库）/ 本地 Git；连接测试；分支与 Commit 查看；规则驱动技术栈与多容器端口/入口服务自动识别（支持人工覆盖）；Webhook 与自动部署绑定 | 摆脱手工维护多套仓库脚本，自动识别 `nginx:80`、`backend:8008` 等拓扑 |
+| **仪表盘 (`Dashboard`)** | 展示系统依赖健康状态（数据库 / 制品存储 / Jenkins）、项目数、近期流水线状态分布，以及配对的 **「新建项目」+「发现本地项目」** 快捷入口 | 一眼掌握本地平台和最近构建的健康全貌，0→1 快速起步 |
+| **项目管理与就绪检查 (`Projects` / `ProjectDetail`)** | 支持 GitHub / Gitee（公有及私有库）/ 本地 Git 与 **无 Git 本地开发项目（`LOCAL_ONLY` → 审计绑定 Git）**；连接测试；技术栈与多容器端口/入口自动识别；**CI/CD 接入就绪检查卡片（`ProjectReadinessPanel`）** 按「Agent 自动改造 / 需聊天确认 / 需控制台配置」分组并支持按需开启 Eval / Repair 级联检查；归档隔离与两步确认受控删除 | 摆脱手工摸索首次接入缺漏，杜绝聊天框贴明文密钥，安全管理项目全生命周期 |
+| **本地开发工作区 (`Local Dev Workspace` / `aof-hostd`)** | 支持 **Windows 与 Linux（含 WSL2 Ubuntu 实机验证）** 的可选外联宿主伴随进程 `aof-hostd`：一次人工审批配对、授权目录边界内静态发现、确认式无 Shell 启动、进程组/孙进程清理、端口冲突探测，以及 **有界脱敏本地运行日志（「查看日志」抽屉，单实例上限 500 行 / 256 KiB）** | 不用离开控制台即可安全启停本地多服务并查看脱敏运行日志，且不触碰无关宿主机进程 |
+| **知识库 (`Knowledge`)** | 支持 `LOCAL_FILE`、`HTTP_API`、`MYSQL_VIEW`、`MILVUS_REST` 4 类只读外部知识源与不可变 `KnowledgeSnapshot`（`T1–T5` 权威分级、覆盖度徽章与缓存键联动） | 把真实业务知识快照以只读、可追溯的方式引入评测与测试设计 |
 | **流水线设计 (`Pipeline Designer`)** | 按技术栈自动生成版本化蓝图（`#1, #2...`）；支持阶段开关、自定义命令、超时设置、绑定评估数据集版本、实时预览 Jenkinsfile；兼容导入并原样保留仓库已有 `Jenkinsfile` | 零手写 Jenkinsfile 起步，且每次流水线改动可版本化追溯 |
-| **流水线运行 (`Pipeline Runs` / 详情)** | 手动触发、参数化执行、取消、重试；阶段状态实时同步；基于 SSE 断点续传的可恢复日志流（自动脱敏所有密钥与轮转旧密钥）；JUnit 测试报告汇总 | 实时看日志不泄露任何密码，刷新断网自动续传 |
-| **数据集 (`Datasets`)** | 导入/导出 `JSON` / `JSONL` 评估数据集；SHA-256 内容哈希不可变版本管理（`v1, v2...`）；敏感级别（公开/内部/受限）与**外部 LLM 外发开关**（`allow_external_llm`）；关键用例标记（`is_critical`） | 防止敏感业务数据意外发往外部大模型，确保评估版本可复现 |
-| **评估 (`Evaluations`)** | 统一框架无关评估协议（兼容自定义 Python 脚本与 DeepEval）；两级持久化（`EvalRun` 汇总 + 逐条 `CaseResult` 证据/延迟/Token/失败原因）；人工审核标记与**失败用例一键沉淀为回归测试用例** | 把每次 AI 评测精确绑定到 `Commit + Run + DatasetVersion`，不断积累黄金题库 |
-| **质量门 (`Quality Gates`)** | 版本化策略配置；同时支持传统测试规则（`TEST`）、AI 评估指标（`EVAL`）与相对基线退化（`BASELINE_DELTA`）；五态判定（`PASS/FAIL/WARNING/SKIPPED/ERROR`）；管理员审计豁免 | 在发版前用客观程序规则拦住代码 Bug 与 AI 能力退化 |
-| **版本比较 (`Comparison`)** | 对比任意两次运行的代码版本、各项指标增减、延迟/成本变化、新增失败用例与已修复用例；自动校验数据集与评估器配置可比性（`DIRECT` / `LIMITED` / `INCOMPATIBLE`） | 防止拿不同考卷的分数误判“模型变好了” |
-| **部署 (`Deployments`)** | 支持单镜像（`MANAGED_IMAGE`）与多容器 Compose（`REPO_COMPOSE`）；支持本地隔离部署与**远端 Linux SSH 直发（`REMOTE_SSH_COMPOSE`）**；可配置 HTTP/TCP 探针（`/ready` 可选）；加密 `.env` 环境变量包；宿主机模型/数据卷白名单；环境互斥锁；生产人工审批；失败自动回滚与手工一键回滚；**双向版本血缘追溯** | 一键安全发往云服务器，保数据卷，坏版自动回滚，随时查清线上跑的是哪个 Commit、哪次评测 |
-| **诊断 (`Diagnostics`)** | 针对失败或被门禁阻止的运行生成结构化故障诊断（事实与推测分离、根因分类、修复建议、建议回归用例、人工反馈评分）；内置免费离线规则引擎，可选接入 DeepSeek / OpenAI / 本地 Ollama；严格防提示词注入且绝不自动改代码 | 快速定位构建/测试/Agent 失败根因，降低排错成本 |
-| **设置与安全 (`Settings`)** | Jenkins 执行引擎配置、可选诊断大模型端点配置、AES-GCM 加密凭据库（支持 `git/github/gitee/jenkins/ssh/webhook/model/llm` 及密钥轮转）、不可变操作审计日志；顶栏支持**中文 / English 实时切换**与浅色/深色主题 | 凭据全程加密与脱敏，所有关键操作留痕可审计 |
+| **流水线运行 (`Pipeline Runs` / 详情)** | 手动触发、按次跳过 AI 评估开关（`run_eval`）、取消、重试；阶段状态实时同步；基于 SSE 断点续传的可恢复日志流（自动脱敏密钥与轮转旧密钥）；JUnit 测试报告汇总 | 实时看日志不泄露任何密码，刷新断网自动续传 |
+| **数据集与测试智能体 (`Datasets`)** | 不可变 SHA-256 `JSON` / `JSONL` 版本管理；敏感级别与单一权威传递式外部 LLM 出境开关；内置不可变 **评估 Playbook（`core-agent-eval` `1.0.1`）** 与受治理测试智能体（支持 `NATIVE_LLM` 独立的 `max_candidates`/`max_tokens`/`timeout_seconds` 高级参数，严格人工审核批准后才冻结入库） | 防止敏感数据外泄与“自测自夸”，高效沉淀可复现黄金题库 |
+| **评估 (`Evaluations`)** | 框架无关评估协议；并发用例评估与多轮统计聚合（1–5 轮）；控制面评估缓存；三态引用核验与知识锚定 Judge（默认 `deepseek-flash`）；人工审核标记与失败用例一键沉淀 | 把每次 AI 评测精确绑定到 `Commit + Run + DatasetVersion + KnowledgeSnapshot` |
+| **质量门 (`Quality Gates`)** | 版本化策略配置；同时支持传统测试规则（`TEST`）、AI 评估指标（`EVAL`）与绝对/相对基线退化（`BASELINE_DELTA`）；五态判定（`PASS/FAIL/WARNING/SKIPPED/ERROR`）；`UNKNOWN` 必阻断保护与管理员审计豁免 | 在发版前用客观程序规则拦住代码 Bug 与 AI 能力退化 |
+| **版本比较 (`Comparison`)** | 对比任意两次运行的代码版本、各项指标增减、延迟/成本变化、新增失败用例与已修复用例；自动校验数据集、轮次与评估器配置可比性（`DIRECT` / `LIMITED` / `INCOMPATIBLE`） | 防止拿不同考卷或不同配置误判“模型变好了” |
+| **部署与环境退役 (`Deployments`)** | 支持 `MANAGED_IMAGE` 与多容器 `REPO_COMPOSE`；本地隔离部署与 **远端 Linux SSH 直发（`REMOTE_SSH_COMPOSE`）**；可配置 HTTP/TCP 探针；加密 `.env` 包与挂载前缀白名单；环境互斥锁；生产人工审批；失败自动回滚与手工一键回滚；**管理员受控「下线退役环境」**（安全清除活跃健康指针以解锁项目删除，完整保留历史发布记录）；双向血缘追溯 | 一键安全发往云服务器、保数据卷自动回滚，并可安全退役下线环境 |
+| **诊断与受控修复 (`Diagnostics` / `Remediations`)** | 离线规则诊断 + `FAST`/`DEEP` 分级在线诊断（默认 `deepseek-flash`）；受控自动修复支持项目级允许修改根目录（`RT-02`）、统一 `32 KiB / <=8 文件 / <=400 行` 严格 Git diff 契约与脱敏分类拒收诊断（`RT-05`）、持久化单次修复账本（`Alembic 0018`），以及默认关闭的沙盒外部编码代理适配器 | 快速定位失败根因并在严格边界内生成可审阅、可验证的候选补丁 |
+| **设置、安全与 Agent MCP (`Settings`)** | Jenkins 配置、多厂商大模型配置（11 种预设 / 3 种原生协议）、AES-GCM 加密凭据库与精细化脱敏（`RT-03`）、**`Settings -> Local Hosts`** 本地宿主管理、**`Settings -> Agent MCP`**（签发/吊销 `aof_tok_` 令牌并一键复制 Streamable HTTP `/mcp` 或 `python -m app.mcp` stdio 接入配置，暴露 15 项受限工具与 3 项只读资源）、不可变操作审计日志；中英文实时切换与深浅色主题 | 凭据全程加密脱敏，支持外部 AI 编程助手在最小权限边界内安全联动 AgentOpsFlow |
 
 ---
 
@@ -108,9 +110,18 @@ flowchart LR
 
 ### 3.1 启动与登录
 
-1. **启动平台**（在 `d:\CICD` 根目录执行）：
-   - 仅 CI 与评估（4 容器）：`docker compose up -d`
-   - 含部署与回滚完整模式（5 容器，推荐）：`docker compose --profile cd up -d`
+1. **启动平台**（在项目根目录执行）：
+   - **Windows 一键启动（推荐）**：双击或执行 `.\launch_platform.bat`（底层调用 `scripts/launch_platform.py`），默认拉起含部署节点的 5 容器并在健康就绪后自动打开浏览器。
+     - 若本机已完成 Windows 或 Linux（含 WSL2 Ubuntu）本地伴随进程 `aof-hostd` 配对，启动器会在后端健康就绪后自动拉起 `aof-hostd run`；未配对时仅输出提示（引导至 **设置 → 本地宿主** `http://127.0.0.1:15173/settings`）并正常启动其余服务。*（暂不支持 macOS 伴随进程。）*
+     - **关闭行为区分**：
+       - **关闭浏览器**不会停止平台；
+       - 在启动器窗口按 **`Ctrl+C`** 关闭平台，会优雅停止 AgentOpsFlow 平台容器（不删除数据卷，不触碰无关进程或容器）；
+       - 若 `aof-hostd` 由本启动器自动拉起，按 `Ctrl+C` 会一并停止它，**其托管的本地开发服务也会随之停止**；
+       - 若 `aof-hostd` 已由外部终端独立启动，启动器会跳过重复拉起，且**不会在退出时终止该外部 `aof-hostd`**。
+     - **常用参数**：`--no-hostd`（不自动拉起已配对 `aof-hostd`）、`--build`（重建镜像）、`--no-cd`（不启动 `jenkins-agent-trusted`）、`--no-browser`（不自动打开浏览器）、`--local`（开发模式原生 FastAPI + Vite）。
+   - **手动 Docker Compose 命令**：
+     - 仅 CI 与评估（4 容器）：`docker compose up -d`
+     - 含部署与回滚完整模式（5 容器）：`docker compose --profile cd up -d`
 2. **本地访问地址**（仅绑定 `127.0.0.1` 回环地址，不暴露公网）：
 
 | 服务 | 地址 | 说明 |
@@ -134,7 +145,7 @@ flowchart LR
    - 在 **凭据库** 新建类型为 `SSH 私钥` 的凭据，粘贴无口令（no passphrase）的 SSH 私钥全文。
 4. **（可选）AI 故障诊断大模型端点**：
    - 留空即可免费使用离线规则诊断。
-   - 如需 DeepSeek 等大模型深度分析，先在 **凭据库** 新建类型为 `大语言模型` 的凭据存 API Key，再到上方 **「可选模型端点」** 填入端点 URL（如 `https://api.deepseek.com`）、官方模型名（如 `deepseek-v4-pro` 或 `deepseek-chat`）并选择该凭据保存。
+   - 如需 DeepSeek 等大模型深度分析，先在 **凭据库** 新建类型为 `大语言模型` 的凭据存 API Key，再到上方 **「可选模型端点」** 填入端点 URL（如 `https://api.deepseek.com`）、官方模型名（如 `deepseek-flash` 或 `deepseek-chat`）并选择该凭据保存。
 
 ### 3.3 接入新项目并生成流水线蓝图
 
@@ -194,6 +205,19 @@ flowchart LR
 
 > **进阶全自动（可选）**：在项目详情页底部的 **「Webhook 与自动部署」** 面板绑定 `Webhook 签名密钥`、监听分支（如 `main`）、蓝图与目标环境后，配合公网隧道/反向代理把回调地址填进 Gitee / GitHub Webhook，合入 `main` 即可全自动触发 CI → 质量门 → 远端部署。
 
+### 3.7 使用 Agent MCP 与 CI/CD 接入就绪检查（`v1.7` 新能力）
+
+1. **签发最小权限 Agent 令牌**：管理员登录控制台，前往 **设置 → Agent MCP**，创建 `viewer`（只读）或 `operator`（可触发运行/控制本地服务/提议草稿候选）角色的 `AgentApiToken`（`aof_tok_...`，仅创建时展示一次）。
+2. **连接你的外部编程助手**：复制页面提供的 Streamable HTTP（`http://127.0.0.1:18000/mcp`）或 stdio 桥接（`python -m app.mcp --url http://127.0.0.1:18000/mcp`）配置；`aof_tok_` 令牌在普通 REST API 上严格返回 `401`，且无法直接发布生产环境、审批豁免或读取封存金标准答案。
+3. **首次接入项目自检**：调用 `get_project_readiness` 工具（或在项目详情页查看 **CI/CD 接入就绪检查** 卡片），系统会只读扫描仓库并区分：可由 Agent 自动补全的合规文件（`Dockerfile`、`.dockerignore`、健康接口等）、需在对话确认的参数，以及必须由你在控制台加密表单配置的敏感密钥（严禁粘贴到聊天框）。
+
+### 3.8 下线退役部署环境（安全解锁项目删除）
+
+当某个项目曾有健康发布（`current_healthy_release_id` 非空）时，平台默认以 `LIVE_DEPLOYMENT_PRESENT` 拦截永久删除，防止线上残留无人管理的容器。待你确认已手动停止或交接外部容器后：
+1. 由人类管理员进入 **部署** 页面，在目标环境操作栏点击 **「下线退役环境」**；
+2. 填写审计原因并勾选「外部容器/服务已停止或安全交接」确认后提交；
+3. 平台仅清除活跃健康指针并记录审计日志（历史 `Release` 记录完整保留，绝不自动停外部容器），随后即可正常执行项目删除预览与受控删除。
+
 ---
 
 ## 第四章：核心运维、安全边界与常见问题（FAQ）
@@ -225,4 +249,4 @@ flowchart LR
 
 ---
 
-*更多架构与演进设计详见：[system-design.md](../architecture/system-design.md) · [security-boundaries.md](../architecture/security-boundaries.md) · [enterprise-evolution.md](../architecture/enterprise-evolution.md) · [progress.md](../development/progress.md)*
+*更多架构与演进设计详见：[system-design.md](../architecture/system-design.md) · [security-boundaries.md](../architecture/security-boundaries.md) · [enterprise-evolution.md](../architecture/enterprise-evolution.md) · [CHANGELOG.md](../../CHANGELOG.md)*

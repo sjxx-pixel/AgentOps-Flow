@@ -50,17 +50,18 @@ it('renders every gate verdict and submits an idempotent waiver for FAIL', async
   expect(wrapper.emitted('waived')).toHaveLength(1)
 })
 
-it('promotes selected Case Result IDs with the chosen dataset, base and new tags', async () => {
+it('stages selected failed Case Result IDs as regression candidates in the chosen dataset', async () => {
   const page = (items: unknown[]) => Response.json({ items, total: items.length, page: 1, page_size: 20 })
   const requests: { url: string; options: RequestInit }[] = []
   vi.stubGlobal('fetch', vi.fn(async (url: string, options: RequestInit) => {
     requests.push({ url, options })
-    if (url.endsWith('/promote-failures')) return Response.json({ version_tag: 'regression-v2' }, { status: 201 })
+    if (url.endsWith('/datasets/ds-1/candidates/stage-from-failure')) {
+      return Response.json({ candidates: [{ id: 'cand-1', case_key: 'failed-case' }], rejected: [] }, { status: 201 })
+    }
     if (url.includes('/cases?')) return page([
       { case_key: 'failed-case', result: { id: 'result-1', case_id: 'case-1', status: 'FAIL', review_status: 'UNREVIEWED' } },
       { case_key: 'passed-case', result: { id: 'result-2', case_id: 'case-2', status: 'PASS', review_status: 'UNREVIEWED' } },
     ])
-    if (url.includes('/versions?')) return page([{ id: 'ver-1', version_tag: 'regression-v1' }])
     if (url.includes('/datasets?')) return page([{ id: 'ds-1', name: 'Regression' }])
     return Response.json({ project_id: 'project-1', pipeline_run_id: 'pipeline-1', status: 'COMPLETED', metrics_json: null })
   }))
@@ -70,20 +71,19 @@ it('promotes selected Case Result IDs with the chosen dataset, base and new tags
   mounted.push(wrapper)
   await flushPromises()
   expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(1)
+  expect(wrapper.text()).not.toContain('Promote Selected Failures')
   await wrapper.get('input[type="checkbox"]').setValue(true)
-  await wrapper.findAll('button').find(button => button.text().startsWith('Promote Selected'))!.trigger('click')
+  await wrapper.get('[data-testid="stage-failures-btn"]').trigger('click')
   await flushPromises()
-  const selects = wrapper.findAllComponents({ name: 'ElSelect' }).slice(-2)
-  selects[0].vm.$emit('update:modelValue', 'ds-1')
+  const selects = wrapper.findAllComponents({ name: 'ElSelect' })
+  selects.at(-1)!.vm.$emit('update:modelValue', 'ds-1')
   await flushPromises()
-  selects[1].vm.$emit('update:modelValue', 'regression-v1')
-  await wrapper.get('form input[maxlength="80"]').setValue(' regression-v2 ')
   await wrapper.get('form').trigger('submit')
   await flushPromises()
-  const request = requests.find(item => item.url.endsWith('/eval-runs/eval-1/promote-failures'))!
+  const request = requests.find(item => item.url.endsWith('/datasets/ds-1/candidates/stage-from-failure'))!
   expect(request.options.method).toBe('POST')
   expect(JSON.parse(String(request.options.body))).toEqual({
-    case_result_ids: ['result-1'], dataset_id: 'ds-1', base_version_tag: 'regression-v1', version_tag: 'regression-v2',
+    eval_run_id: 'eval-1',
+    case_result_ids: ['result-1'],
   })
-  expect(new Headers(request.options.headers).get('Idempotency-Key')).toBeTruthy()
 })

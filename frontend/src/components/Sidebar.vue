@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { FolderPlus, LogOut } from 'lucide-vue-next'
+import { BookOpen, FolderPlus, LogOut } from 'lucide-vue-next'
 import { useApi } from '../api'
 import { t } from '../i18n'
 import {
@@ -12,6 +12,7 @@ import {
   projectSectionsFor,
 } from '../navigation'
 import { useProjectContext } from '../projectContext'
+import { openUserGuide } from '../userGuide'
 
 const emit = defineEmits<{ navigate: []; signOut: [] }>()
 const api = useApi()
@@ -39,6 +40,11 @@ function switchProject(nextId: string) {
   const targetSection = activeStep.value ?? 'overview'
   emit('navigate')
   void router.push(projectSectionPath(nextId, targetSection))
+}
+
+function openGuide() {
+  emit('navigate')
+  openUserGuide()
 }
 </script>
 
@@ -91,8 +97,40 @@ function switchProject(nextId: string) {
         </RouterLink>
       </div>
     </nav>
+    <button
+      class="sidebar-guide"
+      type="button"
+      data-testid="sidebar-user-guide-btn"
+      :title="t('User Guide')"
+      :aria-label="t('User Guide')"
+      @click="openGuide"
+    >
+      <BookOpen :size="18" /><span>{{ t('User Guide') }}</span>
+    </button>
     <button class="signout" type="button" :title="t('Sign Out')" :aria-label="t('Sign Out')" @click="$emit('signOut')">
       <LogOut :size="18" /><span>{{ t('Sign Out') }}</span>
     </button>
   </div>
 </template>
+
+<style scoped>
+.sidebar-guide {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 0 12px;
+  min-height: 36px;
+  border: 0;
+  border-radius: 9px;
+  color: var(--text);
+  background: transparent;
+  font-size: 13.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: color .16s, background-color .16s;
+}
+
+.sidebar-guide svg { color: var(--accent); }
+.sidebar-guide:hover { background: var(--subtle); color: var(--accent); }
+:global(.compact) .sidebar-guide { justify-content: center; }
+</style>

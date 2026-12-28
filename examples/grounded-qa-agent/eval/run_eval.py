@@ -46,6 +46,7 @@ class EvalCase(BaseModel):
     category: NonemptyText = Field(max_length=80)
     tags_json: list[str]
     is_critical: bool
+    requires_authoritative_verification: bool = False
     input_json: AskInput
     expected_output_json: ExpectedOutput
     expected_tools_json: list[object] | None = Field(max_length=0)

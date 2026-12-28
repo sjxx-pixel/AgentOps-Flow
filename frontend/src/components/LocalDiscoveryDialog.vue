@@ -3,7 +3,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   ArchiveRestore, ArrowLeft, Ban, ChevronDown, ChevronUp, ExternalLink, Folder,
-  FolderOpen, FolderSearch, GitMerge, Laptop, Layers, Pin, PlusCircle, RotateCcw, Split,
+  FolderOpen, FolderPlus, FolderSearch, GitMerge, Laptop, Layers, Pin, PlusCircle, RotateCcw, Split,
 } from 'lucide-vue-next'
 import { ApiError, useApi } from '../api'
 import { useAction } from '../async'
@@ -27,6 +27,8 @@ import {
   type ProjectClassification,
   type RootDiscoveryCuration,
 } from '../contracts'
+import { desktopGetStatus, isDesktopRuntime, type DesktopStatus } from '../desktop'
+import { pickAndAuthorizeDesktopFolder } from '../desktopAuthorizedRoot'
 import { t } from '../i18n'
 import { useProjectContext } from '../projectContext'
 import Failure from './Failure.vue'
@@ -78,7 +80,10 @@ const emit = defineEmits<{ (event: 'update:modelValue', value: boolean): void; (
 const api = useApi()
 const router = useRouter()
 const projectContext = useProjectContext()
-const initLoad = useAction(), scanning = useAction(), registering = useAction(), curating = useAction(), restoring = useAction()
+const initLoad = useAction(), scanning = useAction(), registering = useAction(), curating = useAction(), restoring = useAction(), addingRoot = useAction()
+const inDesktop = isDesktopRuntime()
+const desktopStatus = ref<DesktopStatus | null>(null)
+const rootsLoading = ref(false)
 
 const hosts = ref<DevelopmentHost[]>([])
 const roots = ref<AuthorizedRoot[]>([])
@@ -110,6 +115,16 @@ const expandedAdvanced = reactive<Record<string, boolean>>({})
 const onlineHosts = computed(() => hosts.value.filter(h => h.status === 'ONLINE'))
 const activeRoots = computed(() => roots.value.filter(r => !r.revoked_at))
 const currentRoot = computed(() => roots.value.find(r => r.id === selectedRootId.value))
+const selectedHost = computed(() => hosts.value.find(h => h.id === selectedHostId.value))
+const isBuiltInDesktopSelected = computed(() =>
+  Boolean(
+    inDesktop
+    && selectedHost.value
+    && selectedHost.value.status === 'ONLINE'
+    && desktopStatus.value?.host_id
+    && selectedHost.value.id === desktopStatus.value.host_id,
+  ),
+)
 const activeExistingProjects = computed(() => props.existingProjects.filter(p => p.status === 'ACTIVE'))
 const excludedPaths = computed(() => currentRoot.value?.discovery_curation_json?.excluded_paths ?? [])
 const pinnedRoots = computed(() => currentRoot.value?.discovery_curation_json?.pinned_roots ?? [])
@@ -294,31 +309,56 @@ async function refreshConflicts(paths: string[], commandId?: string) {
 
 async function loadHosts() {
   return initLoad.run(async () => {
+    if (inDesktop) {
+      desktopStatus.value = await desktopGetStatus()
+    }
     hosts.value = await api.json<DevelopmentHost[]>('/local-workspace/hosts')
     const first = hosts.value.find(h => h.status === 'ONLINE') ?? hosts.value[0]
-    selectedHostId.value = first?.id ?? ''
+    const nextId = first?.id ?? ''
+    selectedHostId.value = nextId
+    await reloadRoots(nextId)
   })
 }
 
-async function reloadRoots(hostId: string) {
+async function reloadRoots(hostId: string, preferredRootId?: string) {
   if (!hostId) {
     roots.value = []
     selectedRootId.value = ''
     return
   }
+  rootsLoading.value = true
   try {
     roots.value = await api.json<AuthorizedRoot[]>(`/local-workspace/hosts/${encodeURIComponent(hostId)}/roots`)
-    if (!roots.value.some(r => r.id === selectedRootId.value && !r.revoked_at)) {
+    const prevSelected = selectedRootId.value
+    if (preferredRootId && roots.value.some(r => r.id === preferredRootId && !r.revoked_at)) {
+      selectedRootId.value = preferredRootId
+    } else if (!roots.value.some(r => r.id === selectedRootId.value && !r.revoked_at)) {
       const firstRoot = roots.value.find(r => !r.revoked_at)
       selectedRootId.value = firstRoot?.id ?? ''
     }
-    if (props.modelValue && dialogTab.value === 'browse' && selectedRootId.value && !browseState.value) {
+    if (props.modelValue && dialogTab.value === 'browse' && selectedRootId.value && selectedRootId.value === prevSelected && !browseState.value) {
       void browseFolder('.')
     }
   } catch {
     roots.value = []
     selectedRootId.value = ''
+  } finally {
+    rootsLoading.value = false
   }
+}
+
+function addDesktopFolder() {
+  if (!selectedHostId.value || !isBuiltInDesktopSelected.value) return
+  return addingRoot.run(async () => {
+    const added = await pickAndAuthorizeDesktopFolder({
+      api,
+      hostId: selectedHostId.value,
+      existingRoots: roots.value,
+      isBuiltInDesktop: true,
+    })
+    if (!added) return
+    await reloadRoots(selectedHostId.value, added.root.id)
+  })
 }
 
 watch(() => props.modelValue, open => {
@@ -342,12 +382,17 @@ watch(() => props.modelValue, open => {
     registering.error.value = undefined
     curating.error.value = undefined
     restoring.error.value = undefined
+    addingRoot.error.value = undefined
     for (const k of Object.keys(expandedAdvanced)) delete expandedAdvanced[k]
     void loadHosts()
   }
 }, { immediate: true })
 
-watch(selectedHostId, hostId => { void reloadRoots(hostId) })
+watch(selectedHostId, hostId => {
+  if (!initLoad.busy.value) {
+    void reloadRoots(hostId)
+  }
+})
 watch(selectedRootId, rootId => {
   browseState.value = undefined
   browseCard.value = null
@@ -490,6 +535,9 @@ function clearBrowseScan() {
 }
 
 function selectBrowseScanCard(card: EditableProjectCard) {
+  if (!isCardBlocked(card) && card.services.length > 0) {
+    card.selected = true
+  }
   browseCard.value = card
 }
 
@@ -520,8 +568,14 @@ function inspectAndSelectFolder(path: string) {
     hostEnvs.value = raw.host_environments
     await refreshConflicts([raw.project.relative_path], commandId)
     const taken = new Set(props.existingProjects.map(p => p.slug))
-    // Preserve hostd's authoritative classification without frontend overrides.
-    browseCard.value = makeCard(raw.project, taken, { commandId })
+    // Preserve hostd's authoritative classification while auto-selecting an explicitly picked non-blocked project.
+    browseCard.value = makeCard(raw.project, taken, {
+      commandId,
+      forceSelected:
+        !isContainerEntry(raw.project)
+        && !isConflictedPath(raw.project.relative_path)
+        && (raw.project.services?.length ?? 0) > 0,
+    })
   })
 }
 
@@ -806,7 +860,7 @@ function registerProjects() {
 
 function goSettings() {
   emit('update:modelValue', false)
-  void router.push('/settings')
+  void router.push({ path: '/settings', query: { section: 'local-hosts' } })
 }
 
 function switchTab(next: 'browse' | 'batch') {
@@ -837,7 +891,7 @@ function entryCanInspect(entry: BrowseDirectoryEntry): boolean {
     :close-on-click-modal="false"
     @close="emit('update:modelValue', false)"
   >
-    <Failure :error="initLoad.error.value || scanning.error.value || registering.error.value || curating.error.value || restoring.error.value" />
+    <Failure :error="initLoad.error.value || addingRoot.error.value || scanning.error.value || registering.error.value || curating.error.value || restoring.error.value" />
 
     <div v-if="!onlineHosts.length && !initLoad.busy.value" class="empty-host">
       <Laptop :size="24" />
@@ -848,17 +902,57 @@ function entryCanInspect(entry: BrowseDirectoryEntry): boolean {
     <div v-else class="form-stack">
       <div class="host-root-bar">
         <label>{{ t('Select Host') }}
-          <el-select v-model="selectedHostId" :disabled="scanning.busy.value">
+          <el-select v-model="selectedHostId" :disabled="scanning.busy.value || addingRoot.busy.value">
             <el-option v-for="h in hosts" :key="h.id" :value="h.id" :label="`${h.name} (${t(h.status)})`" :disabled="h.status !== 'ONLINE'" />
           </el-select>
         </label>
         <label>{{ t('Select Authorized Directory') }}
-          <el-select v-model="selectedRootId" :disabled="!activeRoots.length || scanning.busy.value">
-            <el-option v-for="r in activeRoots" :key="r.id" :value="r.id" :label="r.display_label" />
-          </el-select>
+          <div class="root-select-row">
+            <el-select v-model="selectedRootId" :disabled="!activeRoots.length || scanning.busy.value || addingRoot.busy.value">
+              <el-option v-for="r in activeRoots" :key="r.id" :value="r.id" :label="r.display_label" />
+            </el-select>
+            <el-button
+              v-if="isBuiltInDesktopSelected"
+              type="primary"
+              plain
+              data-testid="discovery-add-folder-btn"
+              :loading="addingRoot.busy.value"
+              :disabled="scanning.busy.value"
+              @click="addDesktopFolder"
+            >
+              <FolderPlus v-if="!addingRoot.busy.value" :size="15" />{{ t('Add Folder') }}
+            </el-button>
+          </div>
         </label>
       </div>
 
+      <div v-if="!activeRoots.length && !initLoad.busy.value && !rootsLoading" class="empty-roots" data-testid="empty-roots-guidance">
+        <FolderPlus :size="26" class="empty-roots-ico" />
+        <template v-if="isBuiltInDesktopSelected">
+          <strong>{{ t('No authorized directories yet') }}</strong>
+          <p class="meta">{{ t('Choose a trusted local folder to let the built-in Desktop host browse or scan your projects.') }}</p>
+          <div class="toolbar">
+            <el-button
+              type="primary"
+              data-testid="empty-add-folder-btn"
+              :loading="addingRoot.busy.value"
+              @click="addDesktopFolder"
+            >
+              <FolderOpen v-if="!addingRoot.busy.value" :size="15" />{{ t('Choose Authorized Folder...') }}
+            </el-button>
+            <el-button plain @click="goSettings">{{ t('Go to Local Hosts Settings') }}</el-button>
+          </div>
+        </template>
+        <template v-else>
+          <strong>{{ t('No authorized directories yet') }}</strong>
+          <p class="meta">{{ t('Add an authorized directory for this host in Settings -> Local Hosts before browsing or scanning projects.') }}</p>
+          <el-button type="primary" plain data-testid="empty-go-settings-btn" @click="goSettings">
+            {{ t('Go to Local Hosts Settings') }}
+          </el-button>
+        </template>
+      </div>
+
+      <template v-else-if="activeRoots.length">
       <!-- Segmented mode tabs -->
       <div class="segmented-tabs" role="tablist" :aria-label="t('Discover Local Projects')">
         <button
@@ -1605,6 +1699,7 @@ function entryCanInspect(entry: BrowseDirectoryEntry): boolean {
           </div>
         </template>
       </template>
+      </template>
     </div>
 
     <template #footer>
@@ -1636,7 +1731,21 @@ function entryCanInspect(entry: BrowseDirectoryEntry): boolean {
 
 <style scoped>
 .empty-host { display: grid; place-items: center; gap: 10px; padding: 24px 12px; color: var(--muted); text-align: center; }
-.host-root-bar { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: end; }
+.host-root-bar { display: grid; grid-template-columns: 1fr 1.2fr; gap: 12px; align-items: end; }
+.root-select-row { display: flex; align-items: center; gap: 8px; }
+.root-select-row :deep(.el-select) { flex: 1; min-width: 0; }
+.empty-roots {
+  display: grid;
+  place-items: center;
+  gap: 10px;
+  padding: 28px 18px;
+  border-radius: 10px;
+  border: 1px dashed var(--border);
+  background: var(--subtle);
+  text-align: center;
+}
+.empty-roots-ico { color: var(--accent); }
+.empty-roots p { margin: 0; max-width: 480px; }
 .segmented-tabs {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -1740,9 +1849,10 @@ function entryCanInspect(entry: BrowseDirectoryEntry): boolean {
 .browse-meta-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-left: 22px; }
 .browse-actions {
   display: grid;
-  grid-template-columns: 60px 108px 30px;
+  grid-template-columns: minmax(64px, auto) minmax(128px, auto) 30px;
   gap: 6px;
   align-items: center;
+  flex-shrink: 0;
 }
 .browse-actions :deep(.el-button + .el-button) { margin-left: 0; }
 .act-open, .act-primary { width: 100%; justify-content: center; }
@@ -1750,6 +1860,10 @@ function entryCanInspect(entry: BrowseDirectoryEntry): boolean {
 .act-spacer { display: block; width: 100%; height: 1px; }
 .dialog-footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; width: 100%; }
 .selection-summary { font-size: 13px; }
+@media (width <= 680px) {
+  .browse-row { grid-template-columns: minmax(0, 1fr); }
+  .browse-actions { justify-self: start; }
+}
 @media (width <= 640px) {
   .host-root-bar, .two-col, .segmented-tabs { grid-template-columns: minmax(0, 1fr); }
 }

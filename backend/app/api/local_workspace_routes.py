@@ -1,12 +1,13 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Request, Response
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from sqlalchemy.orm import Session
 
 from app.api.deps import Context, Database
 from app.api.projects_routes import _projects
 from app.core.db import immediate_write_transaction
+from app.core.errors import ServiceError
 from app.domains.local_workspace import LocalWorkspace
 from app.domains.local_workspace.companion import Companion
 from app.domains.local_workspace.companion_auth import (
@@ -14,6 +15,7 @@ from app.domains.local_workspace.companion_auth import (
     issue_token,
     pair,
 )
+from app.domains.workspaces.governance import redactor_for
 from app.models import (
     DevelopmentHost,
     DevelopmentHostCommand,
@@ -26,8 +28,8 @@ router = APIRouter(prefix="/api/v1/local-workspace")
 Key = Annotated[str, Header(alias="Idempotency-Key")]
 
 
-def _workspace(db: Database) -> LocalWorkspace:
-    return LocalWorkspace(db)
+def _workspace(request: Request, db: Database) -> LocalWorkspace:
+    return LocalWorkspace(db, artifacts_root=request.app.state.artifacts.root)
 
 
 Service = Annotated[LocalWorkspace, Depends(_workspace)]
@@ -285,6 +287,30 @@ def runtime(id: UUID, ctx: Context, service: Service) -> s.DevelopmentRuntimeVie
     return service.runtime_view(ctx, str(id))
 
 
+@router.get("/runtimes/{id}/logs")
+def runtime_logs(
+    id: UUID,
+    ctx: Context,
+    service: Service,
+    request: Request,
+    response: Response,
+    cursor: Annotated[int | None, Query(ge=0)] = None,
+    tail: Annotated[int | None, Query(ge=1, le=s.MAX_RUNTIME_LOG_LINES)] = None,
+    limit: Annotated[int, Query(ge=1, le=s.MAX_RUNTIME_LOG_LINES)] = 200,
+) -> s.RuntimeLogsView:
+    response.headers["Cache-Control"] = "no-store"
+    redactor = redactor_for(request.app.state, ctx)
+    return service.runtime_logs(
+        ctx,
+        str(id),
+        request.app.state.artifacts.root,
+        redactor=redactor,
+        cursor=cursor,
+        tail=tail,
+        limit=limit,
+    )
+
+
 @router.post("/companion/pair")
 def pairing(
     data: s.CompanionPairRequest, request: Request, response: Response, db: Database
@@ -316,3 +342,63 @@ def active(agent: Agent) -> list[s.CompanionActiveRuntimeView]:
 @router.post("/companion/runtimes/{id}/observe", status_code=204)
 def observe(id: UUID, data: s.CompanionRuntimeObservationInput, agent: Agent) -> None:
     agent.observe(str(id), data)
+
+
+@router.post("/companion/runtimes/{id}/logs")
+def ingest_logs(
+    id: UUID,
+    data: s.CompanionRuntimeLogsInput,
+    request: Request,
+    response: Response,
+    agent: Agent,
+) -> s.CompanionRuntimeLogsAckView:
+    response.headers["Cache-Control"] = "no-store"
+    return agent.ingest_logs(str(id), data, request.app.state)
+
+
+@router.post("/companion/snapshots/{command_id}/chunks/{idx}")
+async def upload_snapshot_chunk(
+    command_id: UUID,
+    idx: int,
+    request: Request,
+    response: Response,
+    agent: Agent,
+    x_aof_chunk_sha256: Annotated[str | None, Header(alias="X-AOF-Chunk-SHA256")] = None,
+) -> s.CompanionSnapshotChunkAckView:
+    response.headers["Cache-Control"] = "no-store"
+    limits = request.app.state.settings.snapshot_limits()
+    raw = bytearray()
+    async for piece in request.stream():
+        if len(raw) + len(piece) > limits.chunk_size_bytes:
+            raise ServiceError(
+                413,
+                "TOO_LARGE",
+                f"Snapshot chunk exceeds {limits.chunk_size_bytes} byte limit",
+            )
+        raw.extend(piece)
+    return agent.upload_snapshot_chunk(
+        str(command_id),
+        idx,
+        bytes(raw),
+        chunk_sha256=x_aof_chunk_sha256,
+        artifacts_root=request.app.state.artifacts.root,
+        limits=limits,
+    )
+
+
+@router.post("/companion/snapshots/{command_id}/complete")
+def complete_snapshot_upload(
+    command_id: UUID,
+    data: s.CompanionSnapshotCompleteRequest,
+    request: Request,
+    response: Response,
+    agent: Agent,
+) -> s.CompanionSnapshotCompleteResponse:
+    response.headers["Cache-Control"] = "no-store"
+    limits = request.app.state.settings.snapshot_limits()
+    return agent.complete_snapshot_upload(
+        str(command_id),
+        data,
+        artifact_store=request.app.state.artifacts,
+        limits=limits,
+    )

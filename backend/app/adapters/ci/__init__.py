@@ -1,3 +1,4 @@
+import base64
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -13,15 +14,33 @@ from sqlalchemy import select
 from app.adapters.generator import DeclarativeJenkinsfileGenerator, JenkinsBlueprintSpec
 from app.adapters.git.remote import PinnedGitTransport
 from app.adapters.protocols import (
-    ExecutionRef, ExecutionSnapshot, ExecutionSpec, LogPage, LookupResult, SealedSecret,
+    ExecutionRef,
+    ExecutionSnapshot,
+    ExecutionSpec,
+    GitCheckoutBinding,
+    LogPage,
+    LookupResult,
+    SealedSecret,
 )
+from app.core.config import Settings
 from app.core.context import AccessContext
 from app.core.errors import ServiceError
 from app.core.eval_policy import encoded_config, eval_stage, resolve_profiles
-from app.models import EvalDataset, EvalDatasetVersion
-from app.schemas.governance import ModelSettings
-from app.core.security_guards import controller_identity, resolve_endpoint
+from app.core.security_guards import (
+    GitEndpointError,
+    controller_identity,
+    normalize_git_url,
+    resolve_endpoint,
+    resolve_git_endpoint,
+)
+from app.domains.evaluations.egress import resolve_eval_version_egress
+from app.domains.workspaces.governance import (
+    GIT_HTTP_CREDENTIAL_KINDS,
+    GIT_SSH_CREDENTIAL_KINDS,
+    load_git_network_policy,
+)
 from app.models import Credential, PipelineBlueprint, PipelineRun, Project, Workspace
+from app.schemas.governance import ModelSettings
 
 
 class CIUnavailable(Exception):
@@ -72,7 +91,32 @@ def confined_script(script: str) -> str:
     return script[:match.start("agent")] + "{ label 'untrusted-eval' }" + script[match.end("agent"):]
 
 
-_SECRET_PARAM_NAMES = frozenset({"AOF_EXECUTION_FETCH_TOKEN"})
+_SECRET_PARAM_NAMES = frozenset(
+    {"AOF_EXECUTION_FETCH_TOKEN", "AOF_SNAPSHOT_FETCH_TOKEN"}
+)
+_LOCAL_MOUNT_PREFIXES = (
+    "/mnt/demo-repos/",
+    "file:///mnt/demo-repos/",
+    "/mnt/remediation-repos/",
+    "file:///mnt/remediation-repos/",
+)
+_LOCAL_MOUNT_RE = re.compile(
+    r"(?:file://)?/mnt/(?:demo-repos|remediation-repos)/(?:[\w.-]+/)*[\w.-]+"
+)
+
+
+def _is_local_mount_url(url: str) -> bool:
+    return url.startswith(_LOCAL_MOUNT_PREFIXES)
+
+
+def string_credential_xml(cred_id: str, secret: str, description: str = "") -> bytes:
+    root = ET.Element("org.jenkinsci.plugins.plaincredentials.impl.StringCredentialsImpl")
+    ET.SubElement(root, "scope").text = "GLOBAL"
+    ET.SubElement(root, "id").text = cred_id
+    if description:
+        ET.SubElement(root, "description").text = description
+    ET.SubElement(root, "secret").text = secret
+    return ET.tostring(root, encoding="utf-8")
 
 
 def job_xml(script, parameters):
@@ -149,24 +193,39 @@ def inject_eval_credentials(script: str, bindings: dict[str, str]) -> str:
 
 
 def isolated_checkout(script: str, url: str) -> str:
-    # Only the worker's read-only Git mount or a canonical public Git host.
-    # No userinfo, Groovy escapes, query strings, or parent path segments.
-    if not re.fullmatch(
-        r"(?:(?:file://)?/mnt/(?:demo-repos|remediation-repos)/(?:[\w.-]+/)*[\w.-]+"
-        r"|https://(?:github|gitee)\.com/[\w.-]+/[\w.-]+)", url
-    ) or any(part in {".", ".."} for part in url.split("/")):
+    """Bind a validated local verification mount or canonical remote Git URL."""
+    if not url or any(ch in url for ch in ("'", "\\", "\r", "\n", "\x00")):
         raise DispatchRejected("Invalid verification repository")
+    if _is_local_mount_url(url) or url.startswith(("/", "file://")):
+        if not _LOCAL_MOUNT_RE.fullmatch(url) or any(
+            part in {".", ".."} for part in url.split("/")
+        ):
+            raise DispatchRejected("Invalid verification repository")
+    else:
+        try:
+            canonical = normalize_git_url(url)
+        except ValueError:
+            raise DispatchRejected("Invalid verification repository") from None
+        if canonical != url or not canonical.startswith(("https://", "http://", "ssh://")):
+            raise DispatchRejected("Invalid verification repository")
     script, count = re.subn(
         r"^        AOF_REPOSITORY_URL = '[^\n]*'$",
         f"        AOF_REPOSITORY_URL = '{url}'",
-        script, flags=re.MULTILINE,
+        script,
+        flags=re.MULTILINE,
     )
     if count != 1:
         raise DispatchRejected("Cannot bind verification checkout")
     return script
 
 
-def inject_checkout_credentials(script: str, cred_id: str) -> str:
+def inject_checkout_binding(script: str, binding: GitCheckoutBinding) -> str:
+    if (
+        not binding.jcred_id
+        and not binding.ssh_known_hosts
+        and not binding.ca_bundle_pem
+    ):
+        return script
     marker = "stage('checkout')"
     idx = script.find(marker)
     if idx < 0:
@@ -179,13 +238,47 @@ def inject_checkout_credentials(script: str, cred_id: str) -> str:
     if sh_end < 0:
         return script
     sh_block = script[sh_start : sh_end + 3]
-    wrapped = (
-        f"withCredentials([usernamePassword(credentialsId: '{cred_id}', "
-        "usernameVariable: 'AOF_GIT_USER', passwordVariable: 'AOF_GIT_PASS')]) {\n"
-        f"                    {sh_block}\n"
-        "                }"
+
+    prefix_lines: list[str] = []
+    if binding.ssh_known_hosts:
+        kh_b64 = base64.b64encode(binding.ssh_known_hosts.encode("utf-8")).decode("ascii")
+        prefix_lines.append(
+            f"writeFile file: '.aof-git-known-hosts', text: '{kh_b64}', encoding: 'Base64'"
+        )
+    if binding.ca_bundle_pem:
+        ca_b64 = base64.b64encode(binding.ca_bundle_pem.encode("utf-8")).decode("ascii")
+        prefix_lines.append(
+            f"writeFile file: '.aof-git-ca.pem', text: '{ca_b64}', encoding: 'Base64'"
+        )
+
+    if binding.auth_mode == "SSH_KEY" and binding.jcred_id:
+        step_body = (
+            f"withCredentials([string(credentialsId: '{binding.jcred_id}', "
+            "variable: 'AOF_GIT_SSH_KEY_B64')]) {\n"
+            f"                    {sh_block}\n"
+            "                }"
+        )
+    elif binding.auth_mode == "HTTP_ASKPASS" and binding.jcred_id:
+        step_body = (
+            f"withCredentials([usernamePassword(credentialsId: '{binding.jcred_id}', "
+            "usernameVariable: 'AOF_GIT_USER', passwordVariable: 'AOF_GIT_PASS')]) {\n"
+            f"                    {sh_block}\n"
+            "                }"
+        )
+    else:
+        step_body = sh_block
+
+    if prefix_lines:
+        replacement = "\n                ".join([*prefix_lines, step_body])
+    else:
+        replacement = step_body
+    return script[:sh_start] + replacement + script[sh_end + 3 :]
+
+
+def inject_checkout_credentials(script: str, cred_id: str) -> str:
+    return inject_checkout_binding(
+        script, GitCheckoutBinding(jcred_id=cred_id, auth_mode="HTTP_ASKPASS")
     )
-    return script[:sh_start] + wrapped + script[sh_end + 3 :]
 
 
 def bounded(response, limit, error=CIUnavailable):
@@ -251,10 +344,17 @@ def _parse_stages(items: list[dict]) -> tuple[dict, ...]:
 
 
 class JenkinsAdapter:
-    def __init__(self, sessions, secrets, transport: httpx.BaseTransport | None = None):
+    def __init__(
+        self,
+        sessions,
+        secrets,
+        transport: httpx.BaseTransport | None = None,
+        settings: Settings | None = None,
+    ):
         self.sessions = sessions
         self.secrets = secrets
         self.transport = transport
+        self.settings = settings or Settings()
 
     def current_controller_identity(self, ctx) -> str:
         with self.sessions() as db:
@@ -357,7 +457,15 @@ class JenkinsAdapter:
                         or run.commit_sha != spec.commit_sha
                         or revision != spec.blueprint_revision
                         or expected_url != spec.repository_url
-                        or (not candidate and not spec.repository_url.startswith("https://"))
+                        or (
+                            not candidate
+                            and (
+                                _is_local_mount_url(spec.repository_url)
+                                or not spec.repository_url.startswith(
+                                    ("https://", "http://", "ssh://")
+                                )
+                            )
+                        )
                     ):
                         raise DispatchRejected("Invalid verification checkout binding")
                 job += f"-verify-{UUID(run.id).hex}"
@@ -367,38 +475,130 @@ class JenkinsAdapter:
                 job += "-cached"
             return job, run.branch
 
-    def sync_git_credential(self, ctx: AccessContext, client: httpx.Client, project_id: str) -> str | None:
+    @staticmethod
+    def _default_git_http_user(provider: str | None) -> str:
+        if provider in {"gitlab", "gitee"}:
+            return "oauth2"
+        if provider in {"github", "gitea"}:
+            return "x-access-token"
+        return "git"
+
+    def _load_checkout_materials(
+        self, ctx: AccessContext, project_id: str
+    ) -> tuple[str | None, str | None, str | None, bytes | None, object]:
         with self.sessions() as db:
             proj = db.execute(
-                select(Project.provider, Project.credential_id).where(
+                select(
+                    Project.provider, Project.repository_url, Project.credential_id
+                ).where(
                     Project.workspace_id == ctx.workspace_id, Project.id == project_id
                 )
             ).one_or_none()
-            if not proj or not proj[1] or proj[0] == "local":
-                return None
-            provider, cred_uuid = proj
-            row = db.execute(
-                select(Credential.ciphertext, Credential.key_version).where(
-                    Credential.workspace_id == ctx.workspace_id,
-                    Credential.id == cred_uuid,
-                    Credential.kind.in_(("git", "github", "gitee")),
-                )
-            ).one_or_none()
-            if not row:
-                raise DispatchRejected("Project Git credential unavailable")
-            raw = (
-                self.secrets.open(ctx, cred_uuid, SealedSecret(*row))
-                .get_secret_value()
-                .decode("utf-8")
+            if not proj:
+                return None, None, None, None, None
+            provider, repo_url, cred_uuid = proj
+            if (
+                not provider
+                or provider == "local"
+                or not repo_url
+                or _is_local_mount_url(repo_url)
+            ):
+                return provider, None, None, None, None
+            policy = load_git_network_policy(db, ctx, settings=self.settings)
+            is_ssh = repo_url.startswith("ssh://")
+            secret_bytes: bytes | None = None
+            if is_ssh:
+                if not cred_uuid:
+                    raise DispatchRejected("SSH checkout requires a git_ssh credential")
+                allowed_kinds = GIT_SSH_CREDENTIAL_KINDS
+            else:
+                allowed_kinds = GIT_HTTP_CREDENTIAL_KINDS
+            if cred_uuid:
+                row = db.execute(
+                    select(Credential.ciphertext, Credential.key_version).where(
+                        Credential.workspace_id == ctx.workspace_id,
+                        Credential.id == cred_uuid,
+                        Credential.kind.in_(allowed_kinds),
+                    )
+                ).one_or_none()
+                if not row:
+                    raise DispatchRejected("Project Git credential unavailable")
+                secret_bytes = self.secrets.open(
+                    ctx, cred_uuid, SealedSecret(*row)
+                ).get_secret_value()
+            return provider, repo_url, cred_uuid, secret_bytes, policy
+
+    def sync_git_checkout_binding(
+        self, ctx: AccessContext, client: httpx.Client, project_id: str
+    ) -> GitCheckoutBinding:
+        provider, repo_url, cred_uuid, secret_bytes, policy = (
+            self._load_checkout_materials(ctx, project_id)
+        )
+        if not repo_url or policy is None:
+            return GitCheckoutBinding()
+        try:
+            canonical_url = normalize_git_url(repo_url)
+            resolve_git_endpoint(
+                canonical_url,
+                policy,  # type: ignore[arg-type]
+                allow_benchmark_fakeip=self.settings.allow_benchmark_fakeip_git_hosts,
             )
+        except (GitEndpointError, ValueError) as exc:
+            code = getattr(exc, "code", "INVALID_ENDPOINT")
+            raise DispatchRejected(f"Repository endpoint rejected ({code})") from None
+
+        if canonical_url.startswith("ssh://"):
+            ssh_known_hosts = getattr(policy, "ssh_known_hosts", None)
+            if not ssh_known_hosts or not ssh_known_hosts.strip():
+                raise DispatchRejected(
+                    "SSH checkout requires workspace ssh_known_hosts configuration"
+                )
+            if not cred_uuid or secret_bytes is None:
+                raise DispatchRejected("Project Git SSH credential unavailable")
+            key_b64 = base64.b64encode(secret_bytes).decode("ascii")
+            jcred_id = (
+                f"aof-gitssh-{UUID(ctx.workspace_id).hex[:8]}-{UUID(cred_uuid).hex[:12]}"
+            )
+            xml = string_credential_xml(
+                jcred_id, key_b64, f"AgentOpsFlow Git SSH key for {project_id}"
+            )
+            self._sync_credential(client, jcred_id, xml)
+            return GitCheckoutBinding(
+                jcred_id=jcred_id,
+                auth_mode="SSH_KEY",
+                ssh_known_hosts=ssh_known_hosts,
+                ca_bundle_pem=None,
+            )
+
+        ca_bundle_pem = getattr(policy, "ca_bundle_pem", None)
+        if not cred_uuid or secret_bytes is None:
+            return GitCheckoutBinding(
+                jcred_id=None,
+                auth_mode="NONE",
+                ssh_known_hosts=None,
+                ca_bundle_pem=ca_bundle_pem,
+            )
+        raw = secret_bytes.decode("utf-8")
         user, sep, secret = raw.partition(":")
         if not sep:
-            user = "oauth2" if provider == "gitee" else "x-access-token"
+            user = self._default_git_http_user(provider)
             secret = raw
         jcred_id = f"aof-git-{UUID(ctx.workspace_id).hex[:8]}-{UUID(cred_uuid).hex[:12]}"
-        xml = credential_xml(jcred_id, user, secret, f"AgentOpsFlow Git credential for {project_id}")
+        xml = credential_xml(
+            jcred_id, user, secret, f"AgentOpsFlow Git credential for {project_id}"
+        )
         self._sync_credential(client, jcred_id, xml)
-        return jcred_id
+        return GitCheckoutBinding(
+            jcred_id=jcred_id,
+            auth_mode="HTTP_ASKPASS",
+            ssh_known_hosts=None,
+            ca_bundle_pem=ca_bundle_pem,
+        )
+
+    def sync_git_credential(
+        self, ctx: AccessContext, client: httpx.Client, project_id: str
+    ) -> str | None:
+        return self.sync_git_checkout_binding(ctx, client, project_id).jcred_id
 
     @staticmethod
     def _sync_credential(client, jcred_id, xml):
@@ -416,6 +616,27 @@ class JenkinsAdapter:
                 cfg_path, content=xml, headers={"Content-Type": "application/xml"}
             ).raise_for_status()
 
+    def _effective_eval_egress(
+        self, db, ctx: AccessContext, blueprint: PipelineBlueprint, stage: dict, parameters
+    ) -> bool:
+        extra_snaps = [
+            str(snap_id)
+            for snap_key in ("reference_knowledge_snapshot_id", "runtime_knowledge_snapshot_id")
+            if (snap_id := stage.get(snap_key) or (parameters or {}).get(snap_key))
+        ]
+        verdict = resolve_eval_version_egress(
+            db,
+            ctx,
+            project_id=blueprint.project_id,
+            dataset_version_id=stage["dataset_version_id"],
+            extra_snapshot_ids=extra_snaps,
+        )
+        if verdict.reason == "UNKNOWN_DATASET":
+            raise DispatchRejected("Unknown evaluation dataset")
+        if verdict.reason == "UNKNOWN_KNOWLEDGE_SNAPSHOT":
+            raise DispatchRejected("Unknown evaluation knowledge snapshot")
+        return verdict.allowed
+
     def sync_eval_credentials(self, ctx: AccessContext, client: httpx.Client, blueprint: PipelineBlueprint,
                               parameters=None) -> dict[str, str]:
         if (parameters or {}).get("AOF_EVAL_CACHE_HIT") == "true":
@@ -427,13 +648,7 @@ class JenkinsAdapter:
         bindings = {}
         credentials: dict[str, bytes] = {}
         with self.sessions() as db:
-            allowed = db.scalar(select(EvalDataset.allow_external_llm)
-                .join(EvalDatasetVersion, EvalDatasetVersion.dataset_id == EvalDataset.id)
-                .where(EvalDataset.workspace_id == ctx.workspace_id, EvalDataset.project_id == blueprint.project_id,
-                       EvalDatasetVersion.workspace_id == ctx.workspace_id,
-                       EvalDatasetVersion.id == stage["dataset_version_id"]))
-            if allowed is None:
-                raise DispatchRejected("Unknown evaluation dataset")
+            allowed = self._effective_eval_egress(db, ctx, blueprint, stage, parameters)
             raw = db.scalar(select(Workspace.model_settings_json).where(Workspace.id == ctx.workspace_id))
             try:
                 selected = resolve_profiles(config, ModelSettings.model_validate(raw or {}).by_id, allowed)
@@ -502,12 +717,21 @@ class JenkinsAdapter:
                     stages=spec.stages, jenkinsfile_mode=mode,
                     template_revision=blueprint.template_version, repository_url="",
                     stack=spec.stack, commit_sha=spec.commit_sha,
-                    existing_jenkinsfile=None, local_verification=not spec.repository_url.startswith("https://"),
+                    existing_jenkinsfile=None,
+                    local_verification=_is_local_mount_url(spec.repository_url),
                 ))
             except ServiceError as exc:
                 raise DispatchRejected("Invalid verification blueprint") from exc
             script = isolated_checkout(rendered.text, spec.repository_url)
-        params = {**spec.parameters, "CLIENT_RUN_TOKEN": client_run_token, "GIT_COMMIT_SHA": spec.commit_sha, "GIT_BRANCH": branch}
+        params = {
+            **spec.parameters,
+            "CLIENT_RUN_TOKEN": client_run_token,
+            "GIT_COMMIT_SHA": spec.commit_sha,
+            "GIT_BRANCH": branch,
+        }
+        source_mode = params.get("AOF_SOURCE_MODE", "GIT")
+        if source_mode == "SNAPSHOT":
+            params.setdefault("AOF_WORKSPACE_ID", ctx.workspace_id)
         expected_ctrl = self._expected_controller(ctx, client_run_token)
         with self._client(
             ctx,
@@ -515,10 +739,16 @@ class JenkinsAdapter:
             expected_controller=expected_ctrl,
             require_controller=True,
         ) as client:
-            if mode == "GENERATED" and (not isinstance(spec, RemediationExecutionSpec) or spec.repository_url.startswith("https://")):
-                jcred_id = self.sync_git_credential(ctx, client, spec.project_id)
-                if jcred_id:
-                    script = inject_checkout_credentials(script, jcred_id)
+            if (
+                mode == "GENERATED"
+                and source_mode != "SNAPSHOT"
+                and (
+                    not isinstance(spec, RemediationExecutionSpec)
+                    or not _is_local_mount_url(spec.repository_url)
+                )
+            ):
+                binding = self.sync_git_checkout_binding(ctx, client, spec.project_id)
+                script = inject_checkout_binding(script, binding)
             if mode == "GENERATED" and params.get("AOF_EVAL_SKIP") == "true":
                 script = disable_eval_stage(script)
             elif mode == "GENERATED" and params.get("AOF_EVAL_CACHE_HIT") != "true":

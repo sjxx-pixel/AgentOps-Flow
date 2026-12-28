@@ -1,15 +1,25 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch, watchEffect } from 'vue'
-import { Boxes, Menu, Moon, PanelLeft, Search, Sun } from 'lucide-vue-next'
+import { BookOpen, Boxes, Container, Menu, Moon, PanelLeft, Search, ShieldCheck, Sun } from 'lucide-vue-next'
 import en from 'element-plus/es/locale/lang/en'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import { useRouter, useRoute } from 'vue-router'
+import {
+  desktopGetStatus,
+  desktopListenCiStackChanged,
+  isDesktopRuntime,
+  setDesktopPasswordlessSession,
+  type DesktopStatus,
+} from './desktop'
 import { dark, locale, t } from './i18n'
 import { pageTitleForPath, projectIdFromPath } from './navigation'
 import { useProjectContext } from './projectContext'
 import { useSession } from './session'
+import CiEngineDialog from './components/CiEngineDialog.vue'
 import Sidebar from './components/Sidebar.vue'
 import QuickJump from './components/QuickJump.vue'
+import UserGuideDrawer from './components/UserGuideDrawer.vue'
+import { openUserGuide, userGuideChapter, userGuideOpen } from './userGuide'
 import './shell.css'
 
 const router = useRouter()
@@ -20,11 +30,15 @@ const isLogin = computed(() => route.path === '/login')
 const collapsed = ref(localStorage.getItem('aof.sidebar') === 'compact')
 const menuOpen = ref(false)
 const jumpOpen = ref(false)
+const inDesktop = isDesktopRuntime()
+const desktopStatus = ref<DesktopStatus | null>(null)
+const ciDialogOpen = ref(false)
 const shortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K'
 watch(collapsed, compact => localStorage.setItem('aof.sidebar', compact ? 'compact' : 'full'))
 watch(() => route.fullPath, () => {
   menuOpen.value = false
   jumpOpen.value = false
+  userGuideOpen.value = false
 })
 watch(() => route.path, path => {
   const id = projectIdFromPath(path)
@@ -34,9 +48,18 @@ watchEffect(() => {
   document.title = t(pageTitleForPath(route.path)) + ' · AgentOpsFlow'
 })
 function signOut() {
+  if (inDesktop) {
+    sessionStorage.setItem('aof.desktop.manual_signout', '1')
+    setDesktopPasswordlessSession(false)
+  }
   projectContext.reset()
   session.end()
   void router.replace('/login')
+}
+function onCiStatusChange(running: boolean) {
+  if (desktopStatus.value) {
+    desktopStatus.value = { ...desktopStatus.value, ci_stack_running: running }
+  }
 }
 function onShortcut(event: KeyboardEvent) {
   if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k' || isLogin.value || event.isComposing) return
@@ -44,8 +67,44 @@ function onShortcut(event: KeyboardEvent) {
   event.preventDefault()
   jumpOpen.value = !jumpOpen.value
 }
-onMounted(() => window.addEventListener('keydown', onShortcut))
-onBeforeUnmount(() => window.removeEventListener('keydown', onShortcut))
+function onOpenCiEngine() {
+  if (inDesktop) ciDialogOpen.value = true
+}
+function refreshDesktopStatus() {
+  if (!inDesktop || unmounted) return
+  void desktopGetStatus().then(s => { if (!unmounted) desktopStatus.value = s })
+}
+let unlistenCiEvent: (() => void) | null = null
+let unmounted = false
+onMounted(() => {
+  window.addEventListener('keydown', onShortcut)
+  window.addEventListener('aof:open-ci-engine', onOpenCiEngine)
+  window.addEventListener('aof:ci-status-changed', refreshDesktopStatus)
+  window.addEventListener('focus', refreshDesktopStatus)
+  if (inDesktop) {
+    refreshDesktopStatus()
+    void desktopListenCiStackChanged((running) => {
+      if (desktopStatus.value) {
+        desktopStatus.value = { ...desktopStatus.value, ci_stack_running: running }
+      } else {
+        refreshDesktopStatus()
+      }
+      window.dispatchEvent(new CustomEvent('aof:ci-status-changed'))
+    }).then(fn => {
+      if (unmounted) fn?.()
+      else unlistenCiEvent = fn
+    })
+  }
+})
+onBeforeUnmount(() => {
+  unmounted = true
+  unlistenCiEvent?.()
+  unlistenCiEvent = null
+  window.removeEventListener('keydown', onShortcut)
+  window.removeEventListener('aof:open-ci-engine', onOpenCiEngine)
+  window.removeEventListener('aof:ci-status-changed', refreshDesktopStatus)
+  window.removeEventListener('focus', refreshDesktopStatus)
+})
 </script>
 
 <template>
@@ -59,6 +118,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onShortcut))
           <Sidebar @navigate="menuOpen = false" @sign-out="signOut" />
         </el-drawer>
         <QuickJump v-if="jumpOpen" @close="jumpOpen = false" />
+        <CiEngineDialog v-if="inDesktop" v-model:open="ciDialogOpen" @status-change="onCiStatusChange" />
+        <UserGuideDrawer
+          v-model:open="userGuideOpen"
+          v-model:chapter="userGuideChapter"
+          :in-desktop="inDesktop"
+          :ci-running="Boolean(desktopStatus?.ci_stack_running)"
+          @open-ci-engine="ciDialogOpen = true"
+        />
       </template>
       <div class="shell-body">
         <header class="topbar">
@@ -72,9 +139,39 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onShortcut))
             </span>
           </template>
           <div class="preferences">
+            <template v-if="inDesktop && !isLogin">
+              <span
+                class="desktop-pill"
+                data-testid="desktop-zero-port-badge"
+                :title="t('0-Port Desktop') + (desktopStatus?.pipe_path ? ' · ' + desktopStatus.pipe_path : '')"
+              >
+                <ShieldCheck :size="14" /><span>{{ t('0-Port Desktop') }}</span>
+              </span>
+              <button
+                type="button"
+                class="desktop-ci-toggle"
+                data-testid="desktop-ci-toggle"
+                @click="ciDialogOpen = true"
+              >
+                <Container :size="15" />
+                <span>{{ t(desktopStatus?.ci_stack_running ? 'CI Engine: Running' : 'Start CI Engine') }}</span>
+              </button>
+            </template>
             <button v-if="!isLogin" class="quick-trigger" type="button" :aria-label="t('Find pages or projects')"
               aria-keyshortcuts="Control+k Meta+k" @click="jumpOpen = true">
               <Search :size="16" /><span>{{ t('Find pages or projects') }}</span><kbd>{{ shortcut }}</kbd>
+            </button>
+            <button
+              v-if="!isLogin"
+              type="button"
+              class="guide-trigger"
+              data-testid="topbar-user-guide-btn"
+              :title="t('User Guide')"
+              :aria-label="t('User Guide')"
+              @click="openUserGuide()"
+            >
+              <BookOpen :size="15" />
+              <span>{{ t('User Guide') }}</span>
             </button>
             <div class="languages" role="group" :aria-label="t('Language')">
               <button type="button" lang="zh-CN" :aria-pressed="locale === 'zh-CN'" @click="locale = 'zh-CN'">中文</button>
@@ -90,3 +187,45 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onShortcut))
     </div>
   </el-config-provider>
 </template>
+
+<style scoped>
+.guide-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 33px;
+  padding: 0 11px;
+  color: var(--text);
+  background: var(--canvas);
+  font-size: 12.5px;
+  font-weight: 550;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color .15s, color .15s, background-color .15s;
+}
+
+.guide-trigger svg { color: var(--accent); }
+.guide-trigger:hover {
+  border-color: var(--focus);
+  color: var(--accent);
+  background: var(--active);
+}
+
+@media (width <= 1200px) {
+  .guide-trigger {
+    padding: 0 9px;
+  }
+  .guide-trigger span { display: none; }
+}
+
+@media (width <= 640px) {
+  .guide-trigger {
+    padding: 0 8px;
+    border-color: transparent;
+    background: transparent;
+  }
+  .guide-trigger span { display: none; }
+}
+</style>

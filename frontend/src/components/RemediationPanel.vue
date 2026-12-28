@@ -28,7 +28,7 @@ const admin = computed(() => membership.data.value?.role === 'admin')
 const canRequest = computed(() => admin.value || membership.data.value?.role === 'operator')
 const projectId = computed(() => canRequest.value ? proposals.data.value?.find(item => item.status === 'PROPOSED')?.project_id : undefined)
 const project = useLatest(projectId, (id, signal) => id ? api.json<Project>(projectPath(id), { signal }) : Promise.resolve(undefined))
-const remote = computed(() => project.data.value?.provider === 'github' || project.data.value?.provider === 'gitee')
+const remote = computed(() => Boolean(project.data.value?.provider && project.data.value.provider !== 'local'))
 
 const paths = computed(() => [...new Set(sourcePaths.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean))])
 const canGenerate = computed(() => canRequest.value && props.reports.some(report => report.id === reportId.value) &&
@@ -146,7 +146,7 @@ function downloadPatch(proposal: RemediationProposal) {
     link.href = url
     link.download = 'remediation-' + encodeURIComponent(proposal.id) + '.patch'
     link.click()
-    setTimeout(() => URL.revokeObjectURL(url), 0)
+    setTimeout(() => URL.revokeObjectURL(url), 10_000)
   })
 }
 </script>

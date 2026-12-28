@@ -31,13 +31,14 @@ ALLOWED_DOMAIN_DEPS: dict[str, frozenset[str]] = {
     "workspaces": frozenset({"audit"}),
     "projects": frozenset({"audit", "workspaces"}),
     "local_workspace": frozenset({"audit", "workspaces", "projects"}),
-    "evaluations": frozenset({"audit", "projects", "workspaces"}),
+    "knowledge": frozenset({"audit", "workspaces", "projects"}),
+    "evaluations": frozenset({"audit", "projects", "workspaces", "knowledge"}),
     "quality_gates": frozenset({"audit", "projects", "evaluations"}),
     "deployments": frozenset({"audit", "workspaces", "projects", "evaluations", "quality_gates"}),
     "pipelines": frozenset(
         {"audit", "workspaces", "projects", "evaluations", "quality_gates", "deployments"}
     ),
-    "diagnostics": frozenset({"audit", "projects", "pipelines"}),
+    "diagnostics": frozenset({"audit", "projects", "evaluations", "pipelines"}),
     "remediations": frozenset(
         {"audit", "projects", "evaluations", "quality_gates", "pipelines", "diagnostics"}
     ),
@@ -49,16 +50,13 @@ LEGACY_DISALLOWED_IMPORTS: frozenset[tuple[str, str, str]] = frozenset()
 # Historical cross-domain reconciler coupling (eliminated in Stage 4 via app/reconciliation.py).
 LEGACY_RECONCILER_COUPLING: frozenset[tuple[str, str]] = frozenset()
 
-# Explicit historical baseline for cross-domain private symbol imports (untouched outside Stage 3).
-LEGACY_PRIVATE_IMPORTS: frozenset[tuple[str, str, str]] = frozenset(
-    {
-        ("remediations/proposals.py", "app.domains.diagnostics", "_model_settings"),
-    }
-)
+# Explicit historical baseline for cross-domain private symbol imports (zero legacy debt in v1.7 P12-A).
+LEGACY_PRIVATE_IMPORTS: frozenset[tuple[str, str, str]] = frozenset()
 
 # Single write-ownership table for core ORM aggregates.
 AGGREGATE_OWNERS: dict[str, str] = {
     "AuditEntry": "audit",
+    "AgentApiToken": "workspaces",
     "DevelopmentHost": "local_workspace",
     "AuthorizedRoot": "local_workspace",
     "LocalProjectBinding": "local_workspace",
@@ -66,6 +64,12 @@ AGGREGATE_OWNERS: dict[str, str] = {
     "DevelopmentRuntime": "local_workspace",
     "PortLease": "local_workspace",
     "DevelopmentHostCommand": "local_workspace",
+    "KnowledgeSource": "knowledge",
+    "KnowledgeSnapshot": "knowledge",
+    "KnowledgeSnapshotItem": "knowledge",
+    "ProjectContextNote": "projects",
+    "SourceSnapshot": "projects",
+    "SourceSnapshotGrant": "projects",
     "EvalDataset": "evaluations",
     "EvalDatasetVersion": "evaluations",
     "EvalCase": "evaluations",
@@ -73,7 +77,8 @@ AGGREGATE_OWNERS: dict[str, str] = {
     "EvalRun": "evaluations",
     "EvalCaseResult": "evaluations",
     "EvalCallRecord": "evaluations",
-    "JudgeCalibration": "evaluations",
+    "TestGenerationRun": "evaluations",
+    "EvaluationCandidate": "evaluations",
     "QualityGatePolicy": "quality_gates",
     "QualityGateDecision": "quality_gates",
     "GateWaiver": "quality_gates",
@@ -83,6 +88,8 @@ AGGREGATE_OWNERS: dict[str, str] = {
     "StageExecution": "pipelines",
     "DeploymentEnvironment": "deployments",
     "Release": "deployments",
+    "RemediationProposal": "remediations",
+    "RemediationAttempt": "remediations",
 }
 
 
@@ -187,7 +194,6 @@ def _extract_file_cross_domain_facts(src: str, rel_posix: str, tree: ast.AST):
         _collect_import_facts(src, rel_posix, tree)
     )
     constructions: list[tuple[str, str, str]] = []
-    calibration_bindings: list[str] = []
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
@@ -198,12 +204,8 @@ def _extract_file_cross_domain_facts(src: str, rel_posix: str, tree: ast.AST):
             cls_name = _called_aggregate_class(node.func, model_classes, model_modules)
             if cls_name and AGGREGATE_OWNERS[cls_name] != src:
                 constructions.append((rel_posix, cls_name, AGGREGATE_OWNERS[cls_name]))
-        elif isinstance(node, ast.Assign) and src != "evaluations":
-            for target in node.targets:
-                if isinstance(target, ast.Attribute) and target.attr == "judge_calibration_id":
-                    calibration_bindings.append(rel_posix)
 
-    return edges, private_hits, constructions, pipeline_transitions, calibration_bindings
+    return edges, private_hits, constructions, pipeline_transitions
 
 
 def _called_aggregate_class(
@@ -227,7 +229,7 @@ def test_domain_dependency_allowlist_and_no_new_cycles():
     graph: dict[str, set[str]] = {d: set() for d in ALLOWED_DOMAIN_DEPS}
 
     for src, rel_posix, tree in _iter_domain_files():
-        edges, _, _, _, _ = _extract_file_cross_domain_facts(src, rel_posix, tree)
+        edges, _, _, _ = _extract_file_cross_domain_facts(src, rel_posix, tree)
         for _src, path, dst, module_name, _ in edges:
             assert src in ALLOWED_DOMAIN_DEPS, f"Unregistered domain '{src}' in {path}"
             if module_name.endswith(".reconciler"):
@@ -263,7 +265,7 @@ def test_domain_dependency_allowlist_and_no_new_cycles():
 def test_no_new_private_cross_domain_imports():
     private_imports: set[tuple[str, str, str]] = set()
     for src, rel_posix, tree in _iter_domain_files():
-        _, hits, _, _, _ = _extract_file_cross_domain_facts(src, rel_posix, tree)
+        _, hits, _, _ = _extract_file_cross_domain_facts(src, rel_posix, tree)
         private_imports.update(hits)
     new_private = private_imports - LEGACY_PRIVATE_IMPORTS
     assert not new_private, f"New private cross-domain imports: {sorted(new_private)}"
@@ -272,22 +274,17 @@ def test_no_new_private_cross_domain_imports():
 def test_core_aggregate_write_ownership_guards():
     cross_constructions: list[tuple[str, str, str]] = []
     cross_pipeline_transitions: list[str] = []
-    cross_calibration_bindings: list[str] = []
 
     for src, rel_posix, tree in _iter_domain_files():
-        _, _, constructions, transitions, bindings = _extract_file_cross_domain_facts(
+        _, _, constructions, transitions = _extract_file_cross_domain_facts(
             src, rel_posix, tree
         )
         cross_constructions.extend(constructions)
         cross_pipeline_transitions.extend(transitions)
-        cross_calibration_bindings.extend(bindings)
 
     assert not cross_constructions, f"Cross-domain aggregate constructions: {cross_constructions}"
     assert not cross_pipeline_transitions, (
         f"Non-pipelines domain importing PipelineRun transition: {cross_pipeline_transitions}"
-    )
-    assert not cross_calibration_bindings, (
-        f"Non-evaluations domain mutating judge_calibration_id directly: {cross_calibration_bindings}"
     )
 
 
@@ -304,7 +301,7 @@ def test_ast_boundary_scanner_catches_relative_package_and_aliased_evasions():
             "models.AuditEntry()",
         ]
     )
-    edges, privs, constructions, _, _ = _extract_file_cross_domain_facts(
+    edges, privs, constructions, _ = _extract_file_cross_domain_facts(
         "evaluations", "evaluations/sample.py", ast.parse(sample)
     )
     dst_modules = {(dst, mod) for _, _, dst, mod, _ in edges}
@@ -387,21 +384,20 @@ def test_compiled_gate_policy_single_authoritative_rules():
         ],
     )
     compiled_det = compile_gate_policy(det_policy)
-    assert compiled_det.uses_judge is False
-    assert compiled_det.requires_judge_calibration is False
+    assert compiled_det.uses_llm_metrics is False
     assert compiled_det.requires_mandatory_human_review is False
     assert compiled_det.requires_deterministic_hard_gate is False
     assert compiled_det.has_deterministic_hard_gate is True
+    assert compiled_det.max_trial_stddev is None
     assert compiled_det.test_rule_ids == frozenset({"r1"})
     assert compiled_det.human_review_timeout_minutes == 720
 
-    hr_judge = SimpleNamespace(
+    hr_llm = SimpleNamespace(
         id="p-hr",
         enabled=True,
         block_warning=True,
         allow_skipped_eval=False,
         risk_tier="HIGH_RISK_PRODUCTION",
-        calibration_preset_json=None,
         human_review_timeout_minutes=None,
         rules_json=[
             {"id": "j1", "source": "EVAL", "metric": "Faithfulness", "comparison": "GE", "threshold": "0.9", "severity": "BLOCK"},
@@ -409,35 +405,50 @@ def test_compiled_gate_policy_single_authoritative_rules():
             {"id": "d1", "source": "BASELINE_DELTA", "metric": "ExactMatch", "comparison": "GE", "threshold": "-0.02", "severity": "BLOCK"},
         ],
     )
-    compiled_hr = compile_gate_policy(hr_judge)
-    assert compiled_hr.uses_judge is True
+    compiled_hr = compile_gate_policy(hr_llm)
+    assert compiled_hr.uses_llm_metrics is True
     assert compiled_hr.uses_citations is True
-    assert compiled_hr.requires_judge_calibration is True
     assert compiled_hr.requires_deterministic_hard_gate is True
     assert compiled_hr.requires_mandatory_human_review is True
     assert compiled_hr.allows_protected_release is True
-    assert compiled_hr.min_confidence == Decimal("0.850000")
     assert compiled_hr.max_trial_stddev == Decimal("0.100000")
     assert compiled_hr.human_review_timeout_minutes == 1440
     assert compiled_hr.baseline_delta_rule_ids == frozenset({"d1"})
 
-    dev_judge = SimpleNamespace(
+    std_llm = SimpleNamespace(
+        id="p-std",
+        enabled=True,
+        block_warning=False,
+        allow_skipped_eval=False,
+        risk_tier="STANDARD_PRODUCTION",
+        human_review_timeout_minutes=1440,
+        rules_json=[
+            {"id": "j1", "source": "EVAL", "metric": "Faithfulness", "comparison": "GE", "threshold": "0.85", "severity": "BLOCK"},
+        ],
+    )
+    compiled_std = compile_gate_policy(std_llm)
+    assert compiled_std.uses_llm_metrics is True
+    assert compiled_std.requires_deterministic_hard_gate is False
+    assert compiled_std.requires_mandatory_human_review is False
+    assert compiled_std.allows_protected_release is True
+    assert compiled_std.max_trial_stddev == Decimal("0.150000")
+
+    dev_llm = SimpleNamespace(
         id="p-dev",
         enabled=True,
         block_warning=False,
         allow_skipped_eval=False,
         risk_tier="DEV_EXPLORATORY",
-        calibration_preset_json=None,
         human_review_timeout_minutes=60,
         rules_json=[
             {"id": "j1", "source": "EVAL", "metric": "Faithfulness", "comparison": "GE", "threshold": "0.8", "severity": "BLOCK"},
         ],
     )
-    compiled_dev = compile_gate_policy(dev_judge)
-    assert compiled_dev.uses_judge is True
-    assert compiled_dev.requires_judge_calibration is False
+    compiled_dev = compile_gate_policy(dev_llm)
+    assert compiled_dev.uses_llm_metrics is True
     assert compiled_dev.allows_protected_release is False
     assert compiled_dev.requires_mandatory_human_review is False
+    assert compiled_dev.max_trial_stddev is None
 
 
 def test_citation_report_outcome_authoritative_three_state():

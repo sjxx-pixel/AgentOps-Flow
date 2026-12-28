@@ -96,7 +96,7 @@ def test_local_workspace_read_views_and_summaries(authenticated):
 
     # Before confirmation: NEEDS_CONFIRMATION
     view = ws.get(f"/projects/{pid}/workspace")
-    assert view["local_runtime_logs_enabled"] is False
+    assert view["local_runtime_logs_enabled"] is True
     assert view["summary"]["overall_status"] == "NEEDS_CONFIRMATION"
     assert view["summary"]["total_services"] == 2
     assert view["summary"]["confirmed_services"] == 0
@@ -181,6 +181,10 @@ def test_project_context_reader_redaction_isolation_and_fail_closed_egress(
     from app.domains.workspaces import governance as gov
 
     monkeypatch.setattr(gov, "validate_outbound_url", lambda url, **kw: url)
+    monkeypatch.setattr(
+        "app.core.security_guards.socket.getaddrinfo",
+        lambda host, port, *a, **k: [(0, 0, 0, "", ("93.184.216.34", port))],
+    )
     ws, binding, pid, be, fe, secret_val = _workspace_with_two_services(authenticated)
     ws.post(f"/services/{be['id']}/confirm", {"version_no": be["version_no"]})
 
@@ -201,7 +205,7 @@ def test_project_context_reader_redaction_isolation_and_fail_closed_egress(
     assert ctx1["schema_version"] == 1
     assert ctx1["consumer_role"] == "local_dev_workspace"
     assert ctx1["provenance"]["digest_sha256"] == ctx2["provenance"]["digest_sha256"]
-    assert ctx1["projection"]["capabilities"]["local_runtime_logs"] == "DISABLED"
+    assert ctx1["projection"]["capabilities"]["local_runtime_logs"] == "BOUNDED_REDACTED"
     assert ctx1["projection"]["identity"]["source_kind"] == "LOCAL_ONLY"
 
     decoded_values = "\n".join(_iter_strings(ctx1))

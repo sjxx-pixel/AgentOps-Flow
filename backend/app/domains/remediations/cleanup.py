@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.core.context import AccessContext
 from app.core.db import exec_rowcount, scoped
-from app.models import RemediationProposal
+from app.models import RemediationAttempt, RemediationProposal
 
 ACTIVE_PROPOSAL_STATUSES = ("DRAFT", "VERIFYING")
 
@@ -31,6 +31,13 @@ def project_deletion_info(
         )
     )
     proposal_ids = [r.id for r in rows]
+    attempt_ids = list(
+        db.scalars(
+            scoped(ctx, RemediationAttempt)
+            .with_only_columns(RemediationAttempt.id)
+            .where(RemediationAttempt.project_id == project_id)
+        )
+    )
     active = [r for r in rows if r.status in ACTIVE_PROPOSAL_STATUSES]
     blockers: list[dict[str, Any]] = []
     if active:
@@ -71,16 +78,53 @@ def project_deletion_info(
                     "message": "Another project's remediation proposal references this project's resources",
                 }
             )
+    attempt_foreign_conds = []
+    if run_ids:
+        attempt_foreign_conds.append(RemediationAttempt.source_pipeline_run_id.in_(run_ids))
+    if proposal_ids:
+        attempt_foreign_conds.append(RemediationAttempt.proposal_id.in_(proposal_ids))
+    if attempt_foreign_conds:
+        ext_attempts = len(
+            list(
+                db.scalars(
+                    scoped(ctx, RemediationAttempt)
+                    .with_only_columns(RemediationAttempt.id)
+                    .where(
+                        RemediationAttempt.project_id != project_id,
+                        or_(*attempt_foreign_conds),
+                    )
+                )
+            )
+        )
+        if ext_attempts:
+            foreign_refs.append(
+                {
+                    "code": "FOREIGN_REMEDIATION_ATTEMPT_REFERENCE",
+                    "count": ext_attempts,
+                    "message": "Another project's remediation attempt ledger references this project's resources",
+                }
+            )
     return {
         "proposal_ids": proposal_ids,
-        "counts": {"remediation_proposals": len(proposal_ids)},
+        "attempt_ids": attempt_ids,
+        "counts": {
+            "remediation_proposals": len(proposal_ids),
+            "remediation_attempts": len(attempt_ids),
+        },
         "blockers": blockers,
         "foreign_refs": foreign_refs,
     }
 
 
 def purge_project(db: Session, ctx: AccessContext, project_id: str) -> dict[str, int]:
-    deleted = exec_rowcount(
+    deleted_attempts = exec_rowcount(
+        db,
+        delete(RemediationAttempt).where(
+            RemediationAttempt.workspace_id == ctx.workspace_id,
+            RemediationAttempt.project_id == project_id,
+        ),
+    )
+    deleted_proposals = exec_rowcount(
         db,
         delete(RemediationProposal).where(
             RemediationProposal.workspace_id == ctx.workspace_id,
@@ -88,4 +132,7 @@ def purge_project(db: Session, ctx: AccessContext, project_id: str) -> dict[str,
         ),
     )
     db.flush()
-    return {"remediation_proposals": deleted}
+    return {
+        "remediation_attempts": deleted_attempts,
+        "remediation_proposals": deleted_proposals,
+    }

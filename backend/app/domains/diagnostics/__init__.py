@@ -2,7 +2,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.adapters.llm import ModelConfig, ModelSuggestions, egress_denied, unavailable
@@ -19,13 +19,12 @@ from app.core.context import AccessContext
 from app.core.errors import forbidden, missing
 from app.core.redaction import Redactor
 from app.domains.audit import append
+from app.domains.evaluations.egress import eval_runs_allow_external_llm
 from app.domains.pipelines.runs import load_run, scoped
 from app.domains.projects import load_project, require_git_binding, require_operator
 from app.models import (
     Credential,
     DiagnosticReport,
-    EvalDataset,
-    EvalDatasetVersion,
     EvalRun,
     PipelineBlueprint,
     Workspace,
@@ -73,25 +72,12 @@ def assert_run_egress_allowed(
     if isinstance(stages, dict):
         stages = [dict(config, key=key) for key, config in stages.items()]
 
-    permissions = (
-        select(EvalDataset.allow_external_llm)
-        .select_from(EvalDatasetVersion)
-        .join(
-            EvalDataset,
-            and_(
-                EvalDataset.workspace_id == EvalDatasetVersion.workspace_id,
-                EvalDataset.id == EvalDatasetVersion.dataset_id,
-            ),
-        )
-        .where(EvalDatasetVersion.workspace_id == ctx.workspace_id)
-    )
+    stage_ver_ids: list[str] = []
     for stage in stages:
         if stage["key"] == "eval" and stage.get("enabled", True):
             version_id = stage.get("parameters", stage).get("dataset_version_id")
-            if version_id and not db.scalar(
-                permissions.where(EvalDatasetVersion.id == version_id)
-            ):
-                raise egress_denied()
+            if version_id:
+                stage_ver_ids.append(str(version_id))
 
     # UNION follows cache provenance across runs and terminates on cyclic references.
     # Share exact evaluation selection with evidence collection (F21) while preserving AC16.
@@ -117,21 +103,20 @@ def assert_run_egress_allowed(
     contributing = contributing.union(
         evals.join(contributing, EvalRun.id == contributing.c.cache_source_eval_run_id)
     )
-    if (
-        db.scalar(
-            permissions.with_only_columns(EvalDatasetVersion.id)
-            .join(
-                contributing, contributing.c.dataset_version_id == EvalDatasetVersion.id
-            )
-            .where(EvalDataset.allow_external_llm.is_(False))
-            .limit(1)
-        )
-        is not None
+    contributing_ids = list(db.scalars(select(contributing.c.id)))
+    if not eval_runs_allow_external_llm(
+        db,
+        ctx,
+        project_id=run.project_id,
+        eval_run_ids=contributing_ids,
+        stage_version_ids=stage_ver_ids,
+        check_approved_notes=True,
     ):
         raise egress_denied()
 
 
-def _model_settings(db: Session, ctx: AccessContext) -> ModelSettings:
+def load_model_settings(db: Session, ctx: AccessContext) -> ModelSettings:
+    """Load and validate Workspace LLM model and diagnostic routing settings."""
     workspace = db.get(Workspace, ctx.workspace_id)
     try:
         return (
@@ -143,6 +128,16 @@ def _model_settings(db: Session, ctx: AccessContext) -> ModelSettings:
         raise unavailable() from None
 
 
+def resolve_tier_profile_id(
+    db: Session, ctx: AccessContext, tier: str
+) -> str | None:
+    """Resolve the configured Workspace profile ID for a FAST/DEEP routing tier."""
+    routing = load_model_settings(db, ctx).diagnostic_routing
+    if routing is None:
+        return None
+    return routing.deep_profile_id if tier == "DEEP" else routing.fast_profile_id
+
+
 def resolve_profile_model_config(
     db: Session,
     ctx: AccessContext,
@@ -151,7 +146,7 @@ def resolve_profile_model_config(
     secrets: SecretProvider | None = None,
 ) -> tuple[str, ModelConfig]:
     """Resolve a Workspace profile using the injected SecretProvider for credentials."""
-    settings = _model_settings(db, ctx)
+    settings = load_model_settings(db, ctx)
     selected = settings.default_profile_id if profile_id is None else profile_id
     profile = settings.by_id.get(selected) if selected is not None else None
     if profile is None or not profile.model.strip():
@@ -187,7 +182,22 @@ def resolve_profile_model_config(
         token,
         profile.protocol,
         profile.supports_json_mode,
+        bool(profile.is_local),
+        profile.vendor,
+        profile.thinking_mode,
     )
+
+
+def resolve_tier_model_config(
+    db: Session,
+    ctx: AccessContext,
+    tier: str,
+    *,
+    secrets: SecretProvider | None = None,
+) -> tuple[str, ModelConfig]:
+    """Resolve the Workspace ModelConfig routed for a FAST/DEEP tier."""
+    selected = resolve_tier_profile_id(db, ctx, tier)
+    return resolve_profile_model_config(db, ctx, selected, secrets=secrets)
 
 
 class Diagnostics:
@@ -244,7 +254,7 @@ class Diagnostics:
             if workspace is None or not workspace.model_settings_json:
                 raise unavailable()
             assert_run_egress_allowed(self.db, ctx, run_id, eval_id)
-            settings = _model_settings(self.db, ctx)
+            settings = load_model_settings(self.db, ctx)
 
         try:
             redactor = self.redactor(ctx)
@@ -271,10 +281,10 @@ class Diagnostics:
             selected_profile_id, config = resolve_profile_model_config(
                 self.db, ctx, profile_id, secrets=self.secrets
             )
-            if sha:
+            if sha and not run.source_snapshot_id:
                 project = load_project(self.db, ctx, run.project_id)
-                _, url, _ = require_git_binding(project)
-                repo = RepoRef(url, project.credential_id)
+                provider, url, _ = require_git_binding(project)
+                repo = RepoRef(url, project.credential_id, provider=provider)
         self.db.commit()
 
         tail = console_tail(self.root, ctx, run_id, redactor)

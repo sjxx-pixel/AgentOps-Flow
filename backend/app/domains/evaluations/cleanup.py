@@ -17,7 +17,8 @@ from app.models import (
     EvalDatasetVersion,
     EvalExecution,
     EvalRun,
-    JudgeCalibration,
+    EvaluationCandidate,
+    TestGenerationRun,
 )
 from app.models.base import utcnow
 
@@ -92,19 +93,27 @@ def project_deletion_info(
         if eval_run_ids
         else []
     )
-    calibrations = list(
+    generation_runs = list(
         db.scalars(
-            scoped(ctx, JudgeCalibration).where(
-                JudgeCalibration.project_id == project_id
+            scoped(ctx, TestGenerationRun).where(
+                TestGenerationRun.project_id == project_id
             )
         )
     )
-    calibration_ids = [c.id for c in calibrations]
+    generation_run_ids = [g.id for g in generation_runs]
+    candidate_ids = list(
+        db.scalars(
+            scoped(ctx, EvaluationCandidate)
+            .with_only_columns(EvaluationCandidate.id)
+            .where(EvaluationCandidate.project_id == project_id)
+        )
+    )
 
     active_eval_runs = [r for r in eval_runs if r.status in ("PENDING", "RUNNING")]
     active_executions = [
         e for e in executions if e.status == "ISSUED" and e.expires_at > now
     ]
+    active_generations = [g for g in generation_runs if g.status == "RUNNING"]
     blockers: list[dict[str, Any]] = []
     if active_eval_runs:
         blockers.append(
@@ -122,6 +131,14 @@ def project_deletion_info(
                 "message": "Wait for active attested evaluation executions to complete or expire",
             }
         )
+    if active_generations:
+        blockers.append(
+            {
+                "code": "ACTIVE_TEST_GENERATION",
+                "count": len(active_generations),
+                "message": "Wait for running test candidate generation runs to finish first",
+            }
+        )
 
     foreign_refs = _collect_foreign_eval_refs(
         db,
@@ -132,7 +149,6 @@ def project_deletion_info(
         eval_run_ids=eval_run_ids,
         case_result_ids=case_result_ids,
         execution_ids=execution_ids,
-        calibration_ids=calibration_ids,
         run_ids=run_ids,
         artifact_ids=artifact_ids,
     )
@@ -144,7 +160,8 @@ def project_deletion_info(
         "case_result_ids": case_result_ids,
         "call_record_ids": call_record_ids,
         "execution_ids": execution_ids,
-        "calibration_ids": calibration_ids,
+        "generation_run_ids": generation_run_ids,
+        "candidate_ids": candidate_ids,
         "counts": {
             "eval_datasets": len(dataset_ids),
             "eval_dataset_versions": len(dataset_version_ids),
@@ -153,7 +170,8 @@ def project_deletion_info(
             "eval_runs": len(eval_run_ids),
             "eval_case_results": len(case_result_ids),
             "eval_call_records": len(call_record_ids),
-            "judge_calibrations": len(calibration_ids),
+            "test_generation_runs": len(generation_run_ids),
+            "evaluation_candidates": len(candidate_ids),
         },
         "blockers": blockers,
         "foreign_refs": foreign_refs,
@@ -184,7 +202,6 @@ def _collect_foreign_eval_refs(
     eval_run_ids: list[str],
     case_result_ids: list[str],
     execution_ids: list[str],
-    calibration_ids: list[str],
     run_ids: list[str],
     artifact_ids: list[str],
 ) -> list[dict[str, Any]]:
@@ -200,7 +217,6 @@ def _collect_foreign_eval_refs(
             (dataset_version_ids, EvalRun.dataset_version_id.in_(dataset_version_ids)),
             (eval_run_ids, EvalRun.cache_source_eval_run_id.in_(eval_run_ids)),
             (execution_ids, EvalRun.execution_id.in_(execution_ids)),
-            (calibration_ids, EvalRun.judge_calibration_id.in_(calibration_ids)),
             (run_ids, EvalRun.pipeline_run_id.in_(run_ids)),
         )
         if vals
@@ -208,7 +224,7 @@ def _collect_foreign_eval_refs(
     _add(
         "FOREIGN_EVAL_RUN_REFERENCE",
         _count_foreign_rows(db, ctx, EvalRun, project_id, er_conds),
-        "Another project's evaluation run references this project's dataset, run, or calibration",
+        "Another project's evaluation run references this project's dataset or pipeline run",
     )
 
     ex_conds = [
@@ -224,20 +240,6 @@ def _collect_foreign_eval_refs(
         "FOREIGN_EVAL_EXECUTION_REFERENCE",
         _count_foreign_rows(db, ctx, EvalExecution, project_id, ex_conds),
         "Another project's evaluation execution references this project's resources",
-    )
-
-    cal_conds = [
-        cond
-        for vals, cond in (
-            (dataset_version_ids, JudgeCalibration.calibration_dataset_version_id.in_(dataset_version_ids)),
-            (eval_run_ids, JudgeCalibration.source_eval_run_id.in_(eval_run_ids)),
-        )
-        if vals
-    ]
-    _add(
-        "FOREIGN_CALIBRATION_REFERENCE",
-        _count_foreign_rows(db, ctx, JudgeCalibration, project_id, cal_conds),
-        "Another project's judge calibration references this project's dataset or eval run",
     )
 
     cr_conds = [
@@ -301,15 +303,7 @@ def clear_back_references(db: Session, ctx: AccessContext, project_id: str) -> N
             EvalRun.workspace_id == ctx.workspace_id,
             EvalRun.project_id == project_id,
         )
-        .values(cache_source_eval_run_id=None, judge_calibration_id=None)
-    )
-    db.execute(
-        update(JudgeCalibration)
-        .where(
-            JudgeCalibration.workspace_id == ctx.workspace_id,
-            JudgeCalibration.project_id == project_id,
-        )
-        .values(source_eval_run_id=None)
+        .values(cache_source_eval_run_id=None)
     )
     db.flush()
 
@@ -363,13 +357,6 @@ def purge_project(db: Session, ctx: AccessContext, project_id: str) -> dict[str,
         if eval_run_ids
         else 0
     )
-    counts["judge_calibrations"] = exec_rowcount(
-        db,
-        delete(JudgeCalibration).where(
-            JudgeCalibration.workspace_id == ctx.workspace_id,
-            JudgeCalibration.project_id == project_id,
-        ),
-    )
     counts["eval_runs"] = exec_rowcount(
         db,
         delete(EvalRun).where(
@@ -382,6 +369,20 @@ def purge_project(db: Session, ctx: AccessContext, project_id: str) -> dict[str,
         delete(EvalExecution).where(
             EvalExecution.workspace_id == ctx.workspace_id,
             EvalExecution.project_id == project_id,
+        ),
+    )
+    counts["evaluation_candidates"] = exec_rowcount(
+        db,
+        delete(EvaluationCandidate).where(
+            EvaluationCandidate.workspace_id == ctx.workspace_id,
+            EvaluationCandidate.project_id == project_id,
+        ),
+    )
+    counts["test_generation_runs"] = exec_rowcount(
+        db,
+        delete(TestGenerationRun).where(
+            TestGenerationRun.workspace_id == ctx.workspace_id,
+            TestGenerationRun.project_id == project_id,
         ),
     )
     counts["eval_cases"] = (
@@ -415,3 +416,60 @@ def purge_project(db: Session, ctx: AccessContext, project_id: str) -> dict[str,
     )
     db.flush()
     return counts
+
+
+def foreign_knowledge_snapshot_references(
+    db: Session,
+    ctx: AccessContext,
+    project_id: str,
+    snapshot_ids: list[str],
+) -> list[dict[str, Any]]:
+    if not snapshot_ids:
+        return []
+    count = len(
+        list(
+            db.scalars(
+                scoped(ctx, EvalRun)
+                .with_only_columns(EvalRun.id)
+                .where(
+                    EvalRun.project_id != project_id,
+                    or_(
+                        EvalRun.reference_knowledge_snapshot_id.in_(snapshot_ids),
+                        EvalRun.runtime_knowledge_snapshot_id.in_(snapshot_ids),
+                    ),
+                )
+            )
+        )
+    )
+    snap_set = set(snapshot_ids)
+    foreign_candidates = list(
+        db.scalars(
+            scoped(ctx, EvaluationCandidate).where(
+                EvaluationCandidate.project_id != project_id
+            )
+        )
+    )
+    cand_hits = 0
+    for cand in foreign_candidates:
+        prov = cand.provenance_json if isinstance(cand.provenance_json, dict) else {}
+        raw_kn = prov.get("knowledge")
+        kn = raw_kn if isinstance(raw_kn, dict) else {}
+        raw_snaps = kn.get("snapshots")
+        snaps = raw_snaps if isinstance(raw_snaps, list) else []
+        refs = [
+            r.get("snapshot_id")
+            for r in snaps
+            if isinstance(r, dict)
+        ]
+        if any(rid in snap_set for rid in refs):
+            cand_hits += 1
+    total = count + cand_hits
+    if not total:
+        return []
+    return [
+        {
+            "code": "FOREIGN_KNOWLEDGE_EVAL_REFERENCE",
+            "count": total,
+            "message": "Another project's evaluation run or candidate references this project's knowledge snapshot",
+        }
+    ]

@@ -8,6 +8,7 @@ from cryptography.exceptions import InvalidTag
 from pydantic import SecretBytes
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 
 from app.adapters.deploy.compose_guard import (
     normalize_bind_prefixes,
@@ -20,14 +21,21 @@ from app.adapters.deploy.compose_guard import (
 )
 from app.adapters.protocols import SealedSecret, SecretProvider
 from app.core.context import AccessContext
-from app.core.db import one, page_rows, scoped
+from app.core.db import immediate_write_transaction, one, page_rows, scoped
 from app.core.errors import ServiceError, forbidden, missing
+from app.core.redaction import Redactor
 from app.domains.audit import append
 from app.domains.projects import load_project
 from app.domains.workspaces.governance import retire_credential
-from app.models import Credential, DeploymentEnvironment
+from app.models import Credential, DeploymentEnvironment, Release
 from app.models.base import new_id, utcnow
-from app.schemas.deployments import EnvironmentCreate, EnvironmentPatch, EnvironmentView
+from app.schemas.deployments import (
+    EnvironmentCreate,
+    EnvironmentDecommission,
+    EnvironmentPatch,
+    EnvironmentView,
+)
+from .cleanup import ACTIVE_RELEASE_STATUSES
 
 
 def environment(db, ctx, identifier):
@@ -438,6 +446,84 @@ def patch_environment(
     db.flush()
     db.commit()
     return environment_view(db, ctx, row, secrets)
+
+
+def decommission_environment(
+    db: Session,
+    ctx: AccessContext,
+    identifier: str,
+    data: EnvironmentDecommission,
+    secrets: SecretProvider | None = None,
+) -> EnvironmentView:
+    """Explicit human-admin decommission clearing the active healthy release pointer."""
+    if ctx.role != "admin" or ctx.principal.machine:
+        raise forbidden()
+    cleaned_reason = data.reason.strip()
+    if not data.confirm_external_stopped or len(cleaned_reason) < 3:
+        raise ServiceError(
+            422,
+            "VALIDATION_ERROR",
+            "Environment decommissioning requires confirm_external_stopped=True and an explicit audit reason",
+        )
+    safe_reason = Redactor().redact(cleaned_reason[:256])
+    try:
+        with immediate_write_transaction(db):
+            row = one(
+                db,
+                scoped(ctx, DeploymentEnvironment)
+                .where(DeploymentEnvironment.id == identifier)
+                .with_for_update(),
+            )
+            if row.version_no != data.version_no:
+                raise ServiceError(
+                    409, "STALE_VERSION", "Environment version has changed"
+                )
+            check_owner(row, None)
+            active_release = db.scalar(
+                scoped(ctx, Release)
+                .where(
+                    Release.environment_id == row.id,
+                    Release.status.in_(ACTIVE_RELEASE_STATUSES),
+                )
+                .limit(1)
+            )
+            if active_release is not None:
+                raise ServiceError(
+                    409,
+                    "ACTIVE_RELEASE",
+                    "Cannot decommission environment while an in-progress or pending-approval release exists",
+                )
+            if row.current_healthy_release_id is None:
+                raise ServiceError(
+                    409,
+                    "ALREADY_DECOMMISSIONED",
+                    "Environment has no active healthy release to decommission",
+                )
+            previous_release_id = row.current_healthy_release_id
+            row.current_healthy_release_id = None
+            append(
+                db,
+                ctx,
+                "POST /environments/{id}/decommission",
+                "deployment_environment",
+                row.id,
+                details={
+                    "project_id": row.project_id,
+                    "environment_name": row.name,
+                    "previous_healthy_release_id": previous_release_id,
+                    "reason": safe_reason,
+                    "confirm_external_stopped": True,
+                },
+            )
+            db.flush()
+            view = environment_view(db, ctx, row, secrets)
+            db.commit()
+            return view
+    except StaleDataError as exc:
+        db.rollback()
+        raise ServiceError(
+            409, "STALE_VERSION", "Environment version has changed"
+        ) from exc
 
 
 def locked():

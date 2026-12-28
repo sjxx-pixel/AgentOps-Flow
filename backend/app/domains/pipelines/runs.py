@@ -1,4 +1,6 @@
+from typing import Any
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from pydantic import TypeAdapter
 from sqlalchemy import func, select
@@ -12,7 +14,15 @@ from app.core.errors import ServiceError, invalid_header, missing
 from app.core.idempotency import Acceptance, IdempotencyService
 from app.domains.audit import append
 from app.domains.evaluations.executions import revoke_active_executions_for_run
-from app.domains.projects import check_version, load_project, require_git_binding, require_operator
+from app.domains.projects import (
+    SNAPSHOT_BRANCH,
+    check_version,
+    load_project,
+    require_git_binding,
+    require_operator,
+    resolve_snapshot_artifact_ref,
+    revoke_grants_for_target,
+)
 from app.domains.quality_gates import reviews as gate_reviews, service as gate_service
 from app.models import Artifact, GateWaiver, IdempotencyRecord, PipelineBlueprint, PipelineRun, QualityGateDecision, QualityGatePolicy, StageExecution
 from app.models.base import new_id, utcnow
@@ -63,6 +73,9 @@ def advance(db, ctx, run: PipelineRun, status: str, cause: str) -> None:
         run.finished_at = utcnow()
     if status in FINISHED:
         revoke_active_executions_for_run(db, ctx, run.id)
+        revoke_grants_for_target(
+            db, ctx, target_kind="PIPELINE_RUN", target_id=run.id, reason="pipeline_run_finished"
+        )
     db.flush()
 
 
@@ -113,9 +126,25 @@ def create_run_intent(
     db, ctx, project, blueprint, *, operation, trigger_type, branch, commit_sha,
     parameters, retry_of=None, eval_plan=None, policy=None,
     automation_policy_sha256: str | None = None,
+    source_snapshot_id: str | None = None,
 ) -> PipelineRun:
     """Pin policy, Baseline and enabled stages in the caller's transaction."""
-    require_git_binding(project)
+    if source_snapshot_id is not None:
+        if trigger_type == "REMEDIATION":
+            raise ServiceError(
+                409,
+                "GIT_REPOSITORY_REQUIRED",
+                "Remediation verification runs require a Git repository",
+            )
+        snap, _ = resolve_snapshot_artifact_ref(db, ctx, project.id, source_snapshot_id)
+        if commit_sha != snap.content_sha256 or branch != SNAPSHOT_BRANCH:
+            raise ServiceError(
+                422,
+                "VALIDATION_ERROR",
+                "Snapshot run revision does not match selected source snapshot",
+            )
+    else:
+        require_git_binding(project)
     if trigger_type != "REMEDIATION":
         _require_ordinary_branch(branch)
     if blueprint.existing_jenkinsfile_mode == "EXISTING":
@@ -125,8 +154,10 @@ def create_run_intent(
                 "UNTRUSTED_EXECUTION_AUTHORITY",
                 "Verification runs cannot use Repository Jenkinsfile blueprints",
             )
-        pinned_sha = (blueprint.stage_config_json or {}).get("commit_sha")
-        if commit_sha != pinned_sha:
+        bp_cfg = blueprint.stage_config_json or {}
+        pinned_sha = bp_cfg.get("commit_sha")
+        pinned_snap = bp_cfg.get("source_snapshot_id")
+        if commit_sha != pinned_sha or pinned_snap != source_snapshot_id:
             raise ServiceError(
                 422,
                 "VALIDATION_ERROR",
@@ -143,6 +174,7 @@ def create_run_intent(
         id=new_id(), workspace_id=ctx.workspace_id, project_id=project.id,
         blueprint_id=blueprint.id, policy_id=policy.id,
         baseline_eval_run_id=project.baseline_eval_run_id, retry_of_run_id=retry_of,
+        source_snapshot_id=source_snapshot_id,
         client_run_token=new_id(), commit_sha=commit_sha, branch=branch,
         parameters_json=parameters, status="CREATED", trigger_type=trigger_type,
         eval_plan_json=eval_plan, automation_policy_sha256=automation_policy_sha256,
@@ -187,7 +219,12 @@ def create_remediation_run(
         TypeAdapter(tuple[BranchName, CommitSha]).validate_python((branch, commit_sha))
         if repo_url:
             url = urlsplit(repo_url)
-            if url.username is not None or url.query or url.fragment:
+            if (
+                url.password is not None
+                or (url.scheme != "ssh" and url.username is not None)
+                or url.query
+                or url.fragment
+            ):
                 raise ValueError("Repository URL cannot contain credentials or parameters")
     except ValueError:
         raise ServiceError(422, "VALIDATION_ERROR", "Invalid verification revision") from None
@@ -202,9 +239,12 @@ def create_remediation_run(
 
 
 class Runs:
-    def __init__(self, db: Session, git: ProjectGitProvider):
+    def __init__(
+        self, db: Session, git: ProjectGitProvider, *, artifacts: Any = None
+    ):
         self.db = db
         self.git = git
+        self.artifacts = artifacts
 
     def list(self, ctx, project_id, status, branch, page, page_size):
         load_project(self.db, ctx, project_id)
@@ -265,13 +305,21 @@ class Runs:
         if original.status not in FINISHED or not original.commit_sha:
             raise ServiceError(409,"CONFLICT","Retry requires a completed run with a pinned commit")
         run_eval = False if (original.eval_plan_json or {}).get("eval_enabled") is False else None
-        data = TriggerRun(
-            blueprint_id=original.blueprint_id,
-            branch=original.branch,
-            commit_sha=original.commit_sha,
-            parameters=original.parameters_json,
-            run_eval=run_eval,
-        )
+        if original.source_snapshot_id:
+            data = TriggerRun(
+                blueprint_id=UUID(original.blueprint_id),
+                source_snapshot_id=UUID(original.source_snapshot_id),
+                parameters=original.parameters_json,
+                run_eval=run_eval,
+            )
+        else:
+            data = TriggerRun(
+                blueprint_id=original.blueprint_id,
+                branch=original.branch,
+                commit_sha=original.commit_sha,
+                parameters=original.parameters_json,
+                run_eval=run_eval,
+            )
         return self.trigger(ctx,original.project_id,data,key,retry=identifier)
 
     def _resolve_commit_sha(self, ctx, repo, branch, data, authority_input, retry):
@@ -306,14 +354,34 @@ class Runs:
                 ) from None
             raise
 
+    def _prepare_trigger_source(self, ctx, project, data, retry):
+        use_snapshot = project.provider is None or (
+            retry is not None and data.source_snapshot_id is not None
+        )
+        if not use_snapshot:
+            if data.source_snapshot_id is not None:
+                raise ServiceError(
+                    422,
+                    "VALIDATION_ERROR",
+                    "Git-bound projects trigger runs from Git branches, not source snapshots",
+                )
+            provider, url, default_branch = require_git_binding(project)
+            branch = data.branch or default_branch
+            _require_ordinary_branch(branch)
+            return False, branch, RepoRef(url, project.credential_id, provider=provider), None, None, None
+        snap_id = str(data.source_snapshot_id) if data.source_snapshot_id else None
+        snap, art_ref = resolve_snapshot_artifact_ref(self.db, ctx, project.id, snap_id)
+        if data.commit_sha and data.commit_sha != snap.content_sha256:
+            raise ServiceError(
+                422, "VALIDATION_ERROR", "commit_sha does not match selected source snapshot"
+            )
+        return True, SNAPSHOT_BRANCH, None, snap.id, snap.content_sha256, art_ref
+
     def trigger(self, ctx, project_id, data, key, retry=None):
         require_operator(ctx)
         if not key or len(key)>128 or any(not 33 <= ord(c) <= 126 for c in key):
             raise invalid_header()
         project = load_project(self.db,ctx,project_id)
-        _, url, default_branch = require_git_binding(project)
-        branch = data.branch or default_branch
-        _require_ordinary_branch(branch)
         operation = "POST /runs/{run_id}/retry" if retry else "POST /projects/{id}/runs"
         path = f"/runs/{retry}/retry" if retry else f"/projects/{project_id}/runs"
         body = {} if retry else data.model_dump(mode="json")
@@ -325,6 +393,9 @@ class Runs:
             return RunView.model_validate(result.body).model_dump(mode="json")
         if project.status == "ARCHIVED":
             raise ServiceError(409,"CONFLICT","Project is archived")
+        is_snapshot, branch, repo, snap_id, snap_sha, art_ref = self._prepare_trigger_source(
+            ctx, project, data, retry
+        )
         blueprint = self.db.scalar(scoped(ctx,PipelineBlueprint).where(PipelineBlueprint.project_id==project_id,PipelineBlueprint.id==str(data.blueprint_id)))
         if not blueprint:
             raise missing()
@@ -334,7 +405,6 @@ class Runs:
                 "VALIDATION_ERROR",
                 "Cannot disable AI evaluation on an Existing Jenkinsfile blueprint",
             )
-        repo = RepoRef(url, project.credential_id)
         version = project.version_no
         blueprint_id = blueprint.id
         authority_input = authority_input_for(blueprint)
@@ -343,7 +413,22 @@ class Runs:
             from app.domains.evaluations.dispatch import parameters
             parameters(self.db, ctx, project_id, config, preflight=True)
         self.db.commit()
-        sha = self._resolve_commit_sha(ctx, repo, branch, data, authority_input, retry)
+        if is_snapshot:
+            assert snap_sha is not None
+            validate_execution_authority(
+                None,
+                ctx,
+                None,
+                authority_input,
+                snap_sha,
+                allow_existing=True,
+                source_snapshot_id=snap_id,
+                snapshot_artifact_ref=art_ref,
+                artifact_store=self.artifacts,
+            )
+            sha = snap_sha
+        else:
+            sha = self._resolve_commit_sha(ctx, repo, branch, data, authority_input, retry)
 
         def accept():
             current = load_project(self.db,ctx,project_id,lock=True)
@@ -361,6 +446,7 @@ class Runs:
                 trigger_type="RETRY" if retry else "MANUAL", retry_of=retry,
                 commit_sha=sha, branch=branch, parameters=data.parameters,
                 eval_plan={"eval_enabled": False} if data.run_eval is False else None,
+                source_snapshot_id=snap_id,
             )
             return Acceptance(run.id,202,RunView.model_validate(run).model_dump(mode="json"))
         result = service.execute(ctx,operation,key,path,body,{},accept)

@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from dataclasses import asdict
 from datetime import timezone
+from typing import Any, Literal
 
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.orm import Session
@@ -11,6 +12,10 @@ from app.core.context import AccessContext
 from app.core.db import exec_rowcount, immediate_write_transaction
 from app.core.errors import ServiceError, forbidden, missing
 from app.domains.audit import append
+from app.domains.workspaces.governance import (
+    GIT_HTTP_CREDENTIAL_KINDS,
+    GIT_SSH_CREDENTIAL_KINDS,
+)
 from app.models import (
     Credential,
     DeploymentEnvironment,
@@ -67,6 +72,13 @@ def require_git_binding(project: Project) -> tuple[str, str, str]:
             "Project is LOCAL_ONLY and requires an attached Git repository",
         )
     return project.provider, project.repository_url, project.default_branch
+
+
+def require_source_binding(project: Project) -> Literal["GIT", "SNAPSHOT"]:
+    if project.provider is not None:
+        require_git_binding(project)
+        return "GIT"
+    return "SNAPSHOT"
 
 
 def check_version(project: Project, version: int) -> None:
@@ -173,16 +185,33 @@ class Projects:
         git: ProjectGitProvider,
         detector: ProjectDetector,
         *,
+        artifacts: Any = None,
         on_project_created: Callable[[Session, AccessContext, Project], object] | None = None,
         validate_baseline: Callable[[Session, AccessContext, Project, str], None] | None = None,
         before_archive: Callable[[Session, AccessContext, str], None] | None = None,
+        validate_remediation_roots: Callable[[list[str] | None], list[str] | None] | None = None,
     ):
         self.db = db
         self.git = git
         self.detector = detector
+        self.artifacts = artifacts
         self.on_project_created = on_project_created
         self.validate_baseline = validate_baseline
         self.before_archive = before_archive
+        self.validate_remediation_roots = validate_remediation_roots
+
+    def _validate_remediation_roots(
+        self, ctx: AccessContext, roots: list[str] | None
+    ) -> list[str] | None:
+        if ctx.role != "admin":
+            raise forbidden()
+        if roots is None:
+            return None
+        if self.validate_remediation_roots is None:
+            raise ServiceError(
+                500, "MISCONFIGURED", "Remediation roots validator not configured"
+            )
+        return self.validate_remediation_roots(roots)
 
     def list(self, ctx: AccessContext, page: PageRequest) -> Page[ProjectView]:
         scope = Project.workspace_id == ctx.workspace_id
@@ -204,7 +233,11 @@ class Projects:
         )
 
     def _check_credential(
-        self, ctx: AccessContext, provider: str, credential_id: str | None
+        self,
+        ctx: AccessContext,
+        provider: str,
+        credential_id: str | None,
+        repository_url: str | None = None,
     ) -> None:
         if credential_id is None:
             return
@@ -220,8 +253,17 @@ class Projects:
         )
         if credential is None:
             raise missing()
-        if credential not in {'git', 'github', 'gitee'}:
-            raise ServiceError(422, 'VALIDATION_ERROR', 'Incompatible Git credential kind')
+        is_ssh = bool(repository_url and repository_url.startswith("ssh://"))
+        if is_ssh:
+            if credential not in GIT_SSH_CREDENTIAL_KINDS:
+                raise ServiceError(
+                    422,
+                    "VALIDATION_ERROR",
+                    "SSH Git repositories require a dedicated 'git_ssh' credential",
+                )
+            return
+        if credential not in GIT_HTTP_CREDENTIAL_KINDS:
+            raise ServiceError(422, "VALIDATION_ERROR", "Incompatible Git credential kind")
 
     def create(self, ctx: AccessContext, data: ProjectCreate) -> ProjectView:
         require_operator(ctx)
@@ -230,11 +272,27 @@ class Projects:
                 500, "MISCONFIGURED", "Default gate policy initializer not configured"
             )
         values = data.model_dump(mode="json")
+        if values.get("remediation_allowed_roots_json") is not None:
+            values["remediation_allowed_roots_json"] = self._validate_remediation_roots(
+                ctx, values["remediation_allowed_roots_json"]
+            )
         project = Project(id=new_id(), workspace_id=ctx.workspace_id, **values)
         if project.provider is not None:
             provider, url, _ = require_git_binding(project)
-            self.git.validate_repository(provider, RepoRef(url, project.credential_id))
-            self._check_credential(ctx, provider, project.credential_id)
+            # Release any read transaction BEFORE DNS/network validation (AGENTS.md §5).
+            self.db.rollback()
+            self.git.validate_repository(
+                ctx, provider, RepoRef(url, project.credential_id, provider=provider)
+            )
+            with immediate_write_transaction(self.db):
+                self._check_credential(ctx, provider, project.credential_id, url)
+                self.db.add(project)
+                self.db.flush()
+                self.on_project_created(self.db, ctx, project)
+                append(self.db, ctx, "POST /projects", "project", project.id)
+                response = ProjectView.model_validate(project)
+                self.db.commit()
+            return response
         self.db.add(project)
         self.db.flush()
         self.on_project_created(self.db, ctx, project)
@@ -264,11 +322,17 @@ class Projects:
         # URL validation may resolve DNS. Recheck the version under lock afterwards.
         self.db.rollback()
         credential_id = str(data.credential_id) if data.credential_id else None
-        self.git.validate_repository(data.provider, RepoRef(data.repository_url, credential_id))
+        self.git.validate_repository(
+            ctx,
+            data.provider,
+            RepoRef(data.repository_url, credential_id, provider=data.provider),
+        )
         with immediate_write_transaction(self.db):
             project = load_project(self.db, ctx, identifier, lock=True)
             check_version(project, data.version_no)
-            self._check_credential(ctx, data.provider, credential_id)
+            self._check_credential(
+                ctx, data.provider, credential_id, data.repository_url
+            )
             project.provider = data.provider
             project.repository_url = data.repository_url
             project.default_branch = data.default_branch
@@ -302,9 +366,9 @@ class Projects:
                 "default_branch",
             }
             if fenced_fields & changes.keys():
-                provider, _, _ = require_git_binding(project)
+                provider, url, _ = require_git_binding(project)
                 if "credential_id" in changes:
-                    self._check_credential(ctx, provider, changes["credential_id"])
+                    self._check_credential(ctx, provider, changes["credential_id"], url)
             if (fenced_fields & changes.keys()) or changes.get("status") == "ARCHIVED":
                 if (
                     self.db.scalar(
@@ -395,6 +459,12 @@ class Projects:
                             500, "MISCONFIGURED", "Baseline eligibility validator not configured"
                         )
                     self.validate_baseline(self.db, ctx, project, baseline)
+            if "remediation_allowed_roots_json" in changes:
+                changes["remediation_allowed_roots_json"] = (
+                    self._validate_remediation_roots(
+                        ctx, changes["remediation_allowed_roots_json"]
+                    )
+                )
             for field, value in changes.items():
                 setattr(project, field, value)
             project.version_no += 1
@@ -407,8 +477,8 @@ class Projects:
     def _reference(
         self, ctx: AccessContext, project: Project, operation: str
     ) -> RepoRef:
-        _, url, _ = require_git_binding(project)
-        repo = RepoRef(url, project.credential_id)
+        provider, url, _ = require_git_binding(project)
+        repo = RepoRef(url, project.credential_id, provider=provider)
         if repo.credential_id:
             with immediate_write_transaction(self.db):
                 append(self.db, ctx, operation, "credential", repo.credential_id)
@@ -470,18 +540,38 @@ class Projects:
         require_operator(ctx)
         project = load_project(self.db, ctx, identifier)
         check_version(project, data.version_no)
-        _, _, default_branch = require_git_binding(project)
-        branch = data.branch or default_branch
-        repo = self._reference(ctx, project, "POST /projects/{id}/detect-stack")
-        sha = self.git.branch_head(ctx, repo, branch)
-        scan = self.git.scan_manifests(ctx, repo, sha)
+        resolved_snap_id: str | None = None
+        if require_source_binding(project) == "SNAPSHOT":
+            snap_id = str(data.source_snapshot_id) if data.source_snapshot_id else None
+            snap, art_ref = resolve_snapshot_artifact_ref(
+                self.db, ctx, identifier, snap_id
+            )
+            resolved_snap_id = snap.id
+            sha = snap.content_sha256
+            self.db.rollback()
+            scan = read_snapshot_manifest_scan(self.artifacts, ctx, art_ref)
+        else:
+            if data.source_snapshot_id is not None:
+                raise ServiceError(
+                    422,
+                    "VALIDATION_ERROR",
+                    "Git-bound projects detect stack from a Git branch, not a source snapshot",
+                )
+            _, _, default_branch = require_git_binding(project)
+            branch = data.branch or default_branch
+            repo = self._reference(ctx, project, "POST /projects/{id}/detect-stack")
+            sha = self.git.branch_head(ctx, repo, branch)
+            scan = self.git.scan_manifests(ctx, repo, sha)
         detected = self.detector.detect(ctx, scan.files)
         project = load_project(self.db, ctx, identifier)
         check_version(project, data.version_no)
-        project.stack_profile_json = {
+        profile_payload: dict[str, Any] = {
             "commit_sha": sha,
             "detected": asdict(detected) | {"truncated": scan.truncated},
         }
+        if resolved_snap_id is not None:
+            profile_payload["source_snapshot_id"] = resolved_snap_id
+        project.stack_profile_json = profile_payload
         project.version_no += 1
         append(self.db, ctx, "POST /projects/{id}/detect-stack", "project", identifier)
         return self._save_stack(project)
@@ -505,3 +595,35 @@ class Projects:
         response = stack_profile(project)
         self.db.commit()
         return response
+
+
+from .notes import (  # noqa: E402, F401
+    compute_note_content_sha256,
+    create_note,
+    delete_note,
+    list_notes,
+    note_ids_for_project,
+    purge_notes_for_project,
+    review_note,
+    update_note,
+)
+from .snapshots import (  # noqa: E402, F401
+    SNAPSHOT_BRANCH,
+    clear_snapshot_artifact_refs,
+    create_snapshot_from_staged_file,
+    get_snapshot,
+    issue_grant,
+    latest_snapshot,
+    list_snapshots,
+    load_snapshot,
+    purge_snapshots_for_project,
+    read_snapshot_file,
+    read_snapshot_jenkinsfile,
+    read_snapshot_manifest_scan,
+    read_snapshot_readiness_bundle,
+    resolve_snapshot_artifact_ref,
+    revoke_grants_for_target,
+    snapshot_deletion_info,
+    upload_snapshot,
+    verify_and_open_grant,
+)

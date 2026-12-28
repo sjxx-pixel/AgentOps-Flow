@@ -3,9 +3,7 @@ import os
 import subprocess
 import sys
 from dataclasses import replace
-from decimal import Decimal
 from pathlib import Path
-from threading import Barrier
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -13,7 +11,7 @@ import pytest
 from sqlalchemy import select
 
 import test_phase2_eval_and_gates as phase2
-from test_v12_multillm_and_gates import context, worker, PROFILE
+from test_v12_multillm_and_gates import context, PROFILE
 from app.adapters.protocols import EvalBinding
 from app.core.errors import ServiceError
 from app.core.eval_policy import evaluation_options, compute_cache_key
@@ -28,92 +26,6 @@ from app.schemas.evaluations import TrialStats
 pytest_plugins = ["test_pipeline_runs_and_jenkins"]
 api = phase2.api
 ROOT = Path(__file__).resolve().parents[2]
-
-
-def test_worker_parallel_trials():
-    cases = [dict(case_key=k) for k in "dcba"]
-    barrier = Barrier(4, timeout=10)
-
-    def evaluate(case, index, usage):
-        assert not usage
-        for role, latency in (("target", index), ("judge", 1000)):
-            usage.append(
-                dict(
-                    case=case["case_key"],
-                    role=role,
-                    latency_ms=latency,
-                    prompt_tokens=index,
-                    completion_tokens=1,
-                    input_cost_per_1m_usd="1.25",
-                    output_cost_per_1m_usd="2",
-                )
-            )
-        return dict(
-            status="FAIL" if index == 2 else "PASS",
-            failure_reason="miss" if index == 2 else None,
-            metric_scores_json={"quality": str(Decimal(index) / 4)},
-        )
-
-    def parallel(case, index, usage):
-        if index == 1:
-            barrier.wait()
-        return evaluate(case, index, usage)
-
-    serial = worker.evaluate_cases(cases, evaluate, total_trials=3)
-    batch = worker.evaluate_cases(cases, parallel, concurrency=4, total_trials=3)
-    assert batch == serial
-    assert [r["case_key"] for r in batch] == list("abcd")
-    assert all(
-        r["status"] == "FAIL" and r["metric_scores_json"]["quality"] == "0.500000"
-        for r in batch
-    )
-    assert batch.env_fingerprint_json == {
-        "aof_sampling": dict(
-            version=1,
-            total_trials=3,
-            eval_concurrency=4,
-            aggregation_policy="strict-v1",
-        )
-    }
-
-    def interrupted(case, index, usage):
-        row = evaluate(case, index, usage)
-        if index == 3:
-            row.update(status="ERROR", failure_reason="unavailable")
-        return row
-
-    failed = worker.evaluate_cases(cases, interrupted, total_trials=3)
-    assert all(
-        row["status"] == "ERROR" and row["failure_reason"] == "unavailable"
-        for row in failed
-    )
-    assert batch.usage_records == serial.usage_records
-    assert len(batch.usage_records) == 24
-    assert worker.p50_latency_ms(batch.usage_records) == 2
-    assert worker.p95_latency_ms(batch.usage_records) == 3
-    assert worker.compute_estimated_cost_usd(batch.usage_records) == "0.000108"
-    for key in (
-        "prompt_tokens",
-        "completion_tokens",
-        "input_cost_per_1m_usd",
-        "output_cost_per_1m_usd",
-    ):
-        assert (
-            worker.compute_estimated_cost_usd(
-                [*batch.usage_records, {**batch.usage_records[0], key: None}]
-            )
-            is None
-        )
-    assert worker.metric_stats(["0.000001", "0.000002", None])["stddev"] == "0.000000"
-    invalid_options: list[dict] = [
-        dict(concurrency=True),
-        dict(concurrency=17),
-        dict(total_trials=0),
-        dict(total_trials=6),
-    ]
-    for bad in invalid_options:
-        with pytest.raises(ValueError):
-            worker.evaluate_cases(cases, evaluate, **bad)
 
 
 @pytest.mark.parametrize("demo", ["grounded-qa-agent", "order-support-agent"])
@@ -221,6 +133,10 @@ def test_options_and_key():
     assert key == compute_cache_key(**dict(args, model_config_public={"a": 1, "b": 2}))
     for field in args:
         assert key != compute_cache_key(**{**args, field: None})
+    assert key != compute_cache_key(**args, engines_plan_sha256="a" * 64)
+    assert compute_cache_key(**args, engines_plan_sha256="a" * 64) != compute_cache_key(
+        **args, engines_plan_sha256="b" * 64
+    )
 
 
 def config(stage):
@@ -308,6 +224,7 @@ def test_statistics_and_gates(api, sample):
         for base in [
             replace(target, total_trials=1),
             replace(target, aggregation_policy=None),
+            replace(target, engine_versions={"deterministic": "1.0.0", "deepeval": "2.9.9"}),
         ]:
             assert comparability(target, base) == "LIMITED"
             gate = GateEngine.evaluate(policy, target=target, base=base)
@@ -400,6 +317,17 @@ def test_cache_and_projection(api, sample):
             dict(total_trials=2),
             dict(model_config_json={}),
             dict(eval_config_hash="c" * 64),
+            dict(
+                engines=[
+                    {
+                        "provider": "promptfoo",
+                        "enabled": True,
+                        "version": "0.109.1",
+                        "metrics": ["PromptInjectionPassRate"],
+                        "config": {},
+                    }
+                ]
+            ),
         ]
         for changed in changes:
             assert plan(**changed)["cache_decision"] == "MISS"
@@ -422,7 +350,13 @@ def test_cache_and_projection(api, sample):
         owner.allow_external_llm = False
         workspace = db.get(Workspace, ctx.workspace_id)
         original = workspace.model_settings_json
-        for change in (dict(model="replacement"), dict(input_cost_per_1m_usd="3")):
+        for change in (
+            dict(model="replacement"),
+            dict(input_cost_per_1m_usd="3"),
+            dict(thinking_mode="disabled"),
+            dict(billing_currency="CNY", input_cost_per_1m="2.00"),
+            dict(tiered_pricing_enabled=True, off_peak_input_cost_per_1m="0.15"),
+        ):
             workspace.model_settings_json = {
                 "profiles": [dict(PROFILE, is_local=True, **change)]
             }
@@ -483,7 +417,6 @@ def test_invalidate_after_planning(api, sample):
         assert hit["cache_decision"] == "HIT"
         for change in (
             "hash",
-            "egress",
             "evidence",
             "verification",
             "chain",
@@ -492,8 +425,6 @@ def test_invalidate_after_planning(api, sample):
             with db.begin_nested() as txn:
                 if change == "hash":
                     source.verified_evidence_sha256 = "0" * 64
-                if change == "egress":
-                    db.get(EvalDataset, version["dataset_id"]).allow_external_llm = True
                 if change == "evidence":
                     source.metrics_json = {"CriticalCasePassRate": "0"}
                 if change == "verification":
@@ -512,6 +443,89 @@ def test_invalidate_after_planning(api, sample):
                     "CACHE_SOURCE_INVALID",
                 )
                 txn.rollback()
+
+    # Live egress tightening after planning invalidates a cache HIT on a version
+    # originally published with allow_external_llm=True.
+    exported = request(
+        "GET", f"/datasets/{version['dataset_id']}/versions/{version['version_tag']}/export"
+    ).json()
+    open_ds = request(
+        "POST",
+        "/datasets",
+        201,
+        json={
+            "project_id": run["project_id"],
+            "name": "open-egress-cache-ds",
+            "sensitivity_level": "INTERNAL",
+            "allow_external_llm": True,
+        },
+    ).json()
+    open_ver = request(
+        "POST",
+        f"/datasets/{open_ds['id']}/versions/import",
+        201,
+        json={"version_tag": "v1-open", "cases": exported["cases"]},
+    ).json()
+    open_source_run = another(request, run)
+    open_target_run = another(request, run)
+    open_stage = dict(stage, dataset_version_id=open_ver["id"])
+    open_report = json.loads(json.dumps(report))
+    open_report["run"]["pipeline_run_id"] = open_source_run["id"]
+    open_report["run"]["dataset_version_id"] = open_ver["id"]
+    with app.state.sessions.begin() as db:
+        scheduled(db, ctx, open_report, open_stage)
+        open_hit = plan_evaluation(
+            db, ctx, run["project_id"], run["commit_sha"], config(open_stage), []
+        )
+        assert open_hit["cache_decision"] == "HIT"
+        db.get(EvalDataset, open_ds["id"]).allow_external_llm = False
+        db.flush()
+        invalid_egress = materialize_cached_run(db, ctx, open_target_run["id"], open_hit)
+        assert (invalid_egress.status, invalid_egress.failure_reason) == (
+            "ERROR",
+            "CACHE_SOURCE_INVALID",
+        )
+
+
+def test_dataset_version_egress_ceiling_freeze_tighten_relax_and_republish(api, sample):
+    """Dataset version publication freezes an egress ceiling while live tightening takes immediate effect."""
+    from app.domains.evaluations.dispatch import effective_external_llm
+    from app.models import EvalDatasetVersion
+
+    app, request, run, version, *_ = api
+    ctx, stage, _report = sample
+    exported = request(
+        "GET", f"/datasets/{version['dataset_id']}/versions/{version['version_tag']}/export"
+    ).json()
+
+    # 1. Historical restricted version remains blocked even after dataset relaxation.
+    with app.state.sessions.begin() as db:
+        ds = db.get(EvalDataset, version["dataset_id"])
+        ver_v1 = db.get(EvalDatasetVersion, version["id"])
+        assert effective_external_llm(ds, version=ver_v1) is False
+        ds.sensitivity_level = "INTERNAL"
+        ds.allow_external_llm = True
+        db.flush()
+        assert effective_external_llm(ds, version=ver_v1) is False
+
+    # 2. Publishing a new version after relaxation records the new egress ceiling.
+    ver_v2_data = request(
+        "POST",
+        f"/datasets/{version['dataset_id']}/versions/import",
+        201,
+        json={"version_tag": "v2-relaxed", "cases": exported["cases"]},
+    ).json()
+    with app.state.sessions.begin() as db:
+        ds = db.get(EvalDataset, version["dataset_id"])
+        ver_v1 = db.get(EvalDatasetVersion, version["id"])
+        ver_v2 = db.get(EvalDatasetVersion, ver_v2_data["id"])
+        assert effective_external_llm(ds, version=ver_v1) is False
+        assert effective_external_llm(ds, version=ver_v2) is True
+
+        # 3. Tightening dataset egress later immediately blocks the previously allowed v2.
+        ds.allow_external_llm = False
+        db.flush()
+        assert effective_external_llm(ds, version=ver_v2) is False
 
 
 def test_verification_only(api, sample):
@@ -535,19 +549,144 @@ def test_verification_only(api, sample):
             )
         )
         fid = failed.id
-    for route, data in [
-        (f"/runs/{run['id']}/gate-waiver", dict(reason="manual review")),
-        (
-            f"/eval-runs/{rid}/promote-failures",
-            dict(
-                case_result_ids=[fid],
-                dataset_id=version["dataset_id"],
-                base_version_tag="v1",
-                version_tag="new",
-            ),
+    response = request(
+        "POST",
+        f"/runs/{run['id']}/gate-waiver",
+        409,
+        headers={"Idempotency-Key": str(uuid4())},
+        json=dict(reason="manual review"),
+    )
+    assert response.json()["error"]["code"] == "VERIFICATION_ONLY"
+    request(
+        "POST",
+        f"/eval-runs/{rid}/promote-failures",
+        404,
+        headers={"Idempotency-Key": str(uuid4())},
+        json=dict(
+            case_result_ids=[fid],
+            dataset_id=version["dataset_id"],
+            base_version_tag="v1",
+            version_tag="new",
         ),
-    ]:
-        response = request(
-            "POST", route, 409, headers={"Idempotency-Key": str(uuid4())}, json=data
+    )
+
+
+def test_eval_plan_json_roundtrip_and_local_llm_worker_plan_and_trace_url_guard(authenticated):
+    """Regressions for Review Round 1 P0/P1/P2/P3 fixes:
+    1. eval_plan_json['engines_plan'] serializes metrics as JSON-native list (exact DB roundtrip match).
+    2. Local-LLM restricted runs emit compiled EngineExecutionPlan with config_sha256 & is_local_llm=True.
+    3. _safe_trace_url rejects userinfo/password URLs.
+    """
+    import base64
+    from sqlalchemy.orm import Session
+    from app.core.context import AccessContext, Principal
+    from app.domains.evaluations.dispatch import parameters as dispatch_parameters, plan_evaluation
+    from app.domains.evaluations.run_ingestion import _safe_trace_url
+    from app.models import Workspace
+
+    app, client, headers = authenticated
+    wid = app.state.bootstrap_workspace_id
+    uid = client.get("/api/v1/auth/me", headers=headers).json()["principal"]["id"]
+    ctx = AccessContext(Principal(uid, wid), wid, "admin", str(uuid4()))
+
+    # 1. Password-bearing trace URL rejected
+    class _ObsStub:
+        def __init__(self, url: str):
+            self._url = url
+
+        def trace_url_for(self, _ctx, _tid: str) -> str:
+            return self._url
+
+    assert _safe_trace_url(ctx, "t1", _ObsStub("https://:secret@langfuse.example/t/1")) is None
+    assert _safe_trace_url(ctx, "t1", _ObsStub("https://user:pass@langfuse.example/t/1")) is None
+    assert _safe_trace_url(ctx, "t1", _ObsStub("https://langfuse.example/t/1")) == "https://langfuse.example/t/1"
+
+    # 2. Local-LLM restricted dataset plan roundtrip + compiled AOF_EVAL_ENGINES_PLAN_B64
+    proj = client.post(
+        "/api/v1/projects",
+        headers=headers,
+        json={"slug": "local-plan-test", "name": "Local Plan Test"},
+    ).json()
+    ds = client.post(
+        "/api/v1/datasets",
+        headers=headers,
+        json={
+            "project_id": proj["id"],
+            "name": "restricted-ds",
+            "sensitivity_level": "RESTRICTED",
+            "allow_external_llm": False,
+        },
+    ).json()
+    ver = client.post(
+        f"/api/v1/datasets/{ds['id']}/versions/import",
+        headers=headers,
+        json={
+            "version_tag": "v1",
+            "cases": [
+                {
+                    "case_key": "c1",
+                    "category": "qa",
+                    "tags_json": [],
+                    "is_critical": True,
+                    "input_json": {"q": "hello"},
+                    "expected_output_json": {"a": "world"},
+                    "expected_tools_json": None,
+                    "expected_contexts_json": ["ctx-1"],
+                }
+            ],
+        },
+    ).json()
+
+    stage_cfg = {
+        "stages": [
+            {"key": "checkout", "enabled": True, "parameters": {}},
+            {
+                "key": "eval",
+                "enabled": True,
+                "parameters": {
+                    "dataset_version_id": ver["id"],
+                    "engines": [
+                        {"provider": "deterministic", "metrics": ["ExactMatch"]},
+                        {
+                            "provider": "deepeval",
+                            "metrics": ["Faithfulness"],
+                            "config": {"judge_profile_id": "local-ollama"},
+                        },
+                    ],
+                },
+            },
+            {"key": "gate", "enabled": True, "parameters": {}},
+        ]
+    }
+    with Session(app.state.engine) as db:
+        ws = db.get(Workspace, wid)
+        assert ws is not None
+        ws.model_settings_json = {
+            "default_profile_id": "local-ollama",
+            "profiles": [
+                {
+                    "id": "local-ollama",
+                    "name": "Local Ollama",
+                    "vendor": "ollama",
+                    "protocol": "openai_compatible",
+                    "endpoint": "http://127.0.0.1:11434/v1",
+                    "model": "qwen2.5:7b",
+                    "is_local": True,
+                }
+            ],
+        }
+        db.flush()
+        plan = plan_evaluation(db, ctx, proj["id"], "a" * 40, stage_cfg, [])
+        assert plan == json.loads(json.dumps(plan))
+        assert all(isinstance(ep["metrics"], list) for ep in plan["engines_plan"])
+
+        params = dispatch_parameters(db, ctx, proj["id"], stage_cfg, eval_plan=plan)
+        assert params["AOF_ALLOW_EXTERNAL_LLM"] == "false"
+        decoded_plans = json.loads(
+            base64.b64decode(params["AOF_EVAL_ENGINES_PLAN_B64"]).decode("utf-8")
         )
-        assert response.json()["error"]["code"] == "VERIFICATION_ONLY"
+        by_prov = {item["provider"]: item for item in decoded_plans}
+        assert by_prov["deterministic"]["config_sha256"]
+        assert by_prov["deepeval"]["config_sha256"]
+        assert by_prov["deepeval"]["resolved_version"] == "2.6.5"
+        assert by_prov["deepeval"]["config"]["is_local_llm"] is True

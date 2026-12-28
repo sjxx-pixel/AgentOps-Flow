@@ -11,6 +11,14 @@ from pydantic import (
     model_validator,
 )
 
+from app.core.security_guards import (
+    MAX_CA_BUNDLE_BYTES,
+    MAX_KNOWN_HOSTS_BYTES,
+    validate_ca_bundle_pem,
+    validate_git_allowlist_entry,
+    validate_ssh_known_hosts,
+)
+
 
 class Input(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -19,6 +27,15 @@ class Input(BaseModel):
 class Login(Input):
     subject: str = Field(min_length=1, max_length=200)
     password: SecretStr = Field(min_length=1, max_length=4096)
+
+
+class PasswordChange(Input):
+    current_password: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
+    new_password: SecretStr = Field(min_length=8, max_length=128)
+
+
+class PasswordChangeResult(BaseModel):
+    updated: Literal[True] = True
 
 
 class Grant(BaseModel):
@@ -76,6 +93,30 @@ class AuditView(Resource):
     details_json: dict
 
 
+AgentTokenRole = Literal["viewer", "operator"]
+
+
+class AgentTokenCreate(Input):
+    name: str = Field(min_length=1, max_length=120)
+    role: AgentTokenRole = "operator"
+    expires_in_days: int | None = Field(default=90, ge=1, le=365)
+
+
+class AgentTokenView(Resource):
+    workspace_id: str
+    created_by_user_id: str
+    name: str
+    role: AgentTokenRole
+    token_prefix: str
+    expires_at: datetime | None
+    last_used_at: datetime | None
+    revoked_at: datetime | None
+
+
+class AgentTokenIssuedView(AgentTokenView):
+    token: str
+
+
 T = TypeVar("T")
 
 
@@ -103,6 +144,8 @@ class JenkinsSettings(Input):
 ProtocolKind = Literal[
     "openai_compatible", "anthropic_messages", "gemini_generate_content"
 ]
+ThinkingMode = Literal["default", "enabled", "disabled"]
+BillingCurrency = Literal["USD", "CNY"]
 Price = Annotated[
     Decimal, Field(ge=0, max_digits=12, decimal_places=6, allow_inf_nan=False)
 ]
@@ -118,8 +161,48 @@ class ModelProfile(Input):
     credential_id: UUID | None = None
     is_local: StrictBool = False
     supports_json_mode: StrictBool = True
+    thinking_mode: ThinkingMode = "default"
+    billing_currency: BillingCurrency = "USD"
+    input_cost_per_1m: Price | None = None
+    output_cost_per_1m: Price | None = None
+    tiered_pricing_enabled: StrictBool = False
+    off_peak_input_cost_per_1m: Price | None = None
+    off_peak_output_cost_per_1m: Price | None = None
+    peak_hours_window: Annotated[str, Field(max_length=120)] | None = None
     input_cost_per_1m_usd: Price | None = None
     output_cost_per_1m_usd: Price | None = None
+
+    @model_validator(mode="after")
+    def normalize_pricing(self):
+        if self.peak_hours_window is not None:
+            cleaned = self.peak_hours_window.strip()
+            self.peak_hours_window = cleaned or None
+
+        if self.billing_currency == "USD":
+            for canonical, legacy in (
+                ("input_cost_per_1m", "input_cost_per_1m_usd"),
+                ("output_cost_per_1m", "output_cost_per_1m_usd"),
+            ):
+                cur_val = getattr(self, canonical)
+                leg_val = getattr(self, legacy)
+                if cur_val is not None and leg_val is not None and cur_val != leg_val:
+                    raise ValueError(f"Conflicting USD pricing fields: {canonical} vs {legacy}")
+                resolved = cur_val if cur_val is not None else leg_val
+                setattr(self, canonical, resolved)
+                setattr(self, legacy, resolved)
+        elif (
+            self.input_cost_per_1m_usd is not None
+            or self.output_cost_per_1m_usd is not None
+        ):
+            raise ValueError(
+                "USD-specific cost fields cannot be set when billing_currency is CNY"
+            )
+
+        if not self.tiered_pricing_enabled:
+            self.off_peak_input_cost_per_1m = None
+            self.off_peak_output_cost_per_1m = None
+            self.peak_hours_window = None
+        return self
 
 
 class DiagnosticRouting(Input):
@@ -175,4 +258,84 @@ class ModelSettings(Input):
         default = profiles[self.default_profile_id]
         self.endpoint, self.model = default.endpoint, default.model
         self.credential_id = default.credential_id
+        return self
+
+
+ObservabilityProviderKind = Literal["none", "langfuse"]
+ProjectSlug = Annotated[
+    str, Field(min_length=1, max_length=120, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}$")
+]
+
+
+class ObservabilitySettings(Input):
+    provider: ObservabilityProviderKind = "none"
+    enabled: StrictBool = False
+    base_url: Endpoint | None = None
+    credential_id: UUID | None = None
+    project_slug: ProjectSlug | None = None
+    emit_eval_scores: StrictBool = True
+    enable_trace_import: StrictBool = False
+
+    @model_validator(mode="after")
+    def validate_observability(self):
+        if self.provider == "none":
+            if self.enabled:
+                raise ValueError("Cannot enable observability with provider 'none'")
+            return self
+        if self.enabled and (not self.base_url or not self.credential_id):
+            raise ValueError("Langfuse requires base_url and credential_id when enabled")
+        if self.credential_id and not self.base_url:
+            raise ValueError("base_url required when credential_id is set")
+        return self
+
+
+class ObservabilityConnectionView(BaseModel):
+    connected: bool
+    provider: ObservabilityProviderKind
+    checked_at: datetime
+    detail: str | None = None
+
+
+class GitSettings(Input):
+    allowed_hosts: list[str] = Field(default_factory=list, max_length=64)
+    allow_insecure_http_hosts: list[str] = Field(default_factory=list, max_length=64)
+    ssh_known_hosts: str | None = Field(default=None, max_length=MAX_KNOWN_HOSTS_BYTES)
+    ca_bundle_pem: str | None = Field(default=None, max_length=MAX_CA_BUNDLE_BYTES)
+
+    @model_validator(mode="after")
+    def validate_git_settings(self) -> "GitSettings":
+        normalized_hosts: list[str] = []
+        seen_hosts: set[str] = set()
+        for raw in self.allowed_hosts:
+            entry = validate_git_allowlist_entry(raw)
+            if entry not in seen_hosts:
+                seen_hosts.add(entry)
+                normalized_hosts.append(entry)
+        self.allowed_hosts = normalized_hosts
+
+        normalized_http: list[str] = []
+        seen_http: set[str] = set()
+        for raw in self.allow_insecure_http_hosts:
+            entry = validate_git_allowlist_entry(raw)
+            if entry not in seen_hosts:
+                raise ValueError(
+                    f"allow_insecure_http_hosts entry '{entry}' must also be in allowed_hosts"
+                )
+            if entry not in seen_http:
+                seen_http.add(entry)
+                normalized_http.append(entry)
+        self.allow_insecure_http_hosts = normalized_http
+
+        if self.ssh_known_hosts is not None:
+            self.ssh_known_hosts = (
+                validate_ssh_known_hosts(self.ssh_known_hosts)
+                if self.ssh_known_hosts.strip()
+                else None
+            )
+        if self.ca_bundle_pem is not None:
+            self.ca_bundle_pem = (
+                validate_ca_bundle_pem(self.ca_bundle_pem)
+                if self.ca_bundle_pem.strip()
+                else None
+            )
         return self

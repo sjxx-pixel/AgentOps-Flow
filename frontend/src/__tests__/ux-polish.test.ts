@@ -107,7 +107,7 @@ it('polls active releases silently and keeps the selected lineage step mounted t
   await button('Next').trigger('click')
   const assertStep = () => {
     expect(wrapper.getComponent(ReleaseLineage).vm.$.uid).toBe(instance)
-    expect(wrapper.get('.lineage-steps [aria-current="step"]').text()).toBe('Commit')
+    expect(wrapper.get('.lineage-steps [aria-current="step"]').text()).toBe('Source Revision')
     expect(wrapper.get('.lineage-footer').text()).toContain('2 / 6')
   }
   const assertRows = () => {

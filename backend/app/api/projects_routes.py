@@ -1,16 +1,30 @@
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 
 from app.adapters.protocols import PageRequest
 from app.api.deps import Context, Database
 from app.api.routes import PageNum, PageSize
+from app.core.errors import forbidden
 from app.domains.evaluations.baseline import validate_baseline_eligibility
 from app.domains.pipelines.blueprints import PipelineBlueprints
-from app.domains.projects import Projects
+from app.domains.projects import (
+    Projects,
+    create_note,
+    delete_note,
+    list_notes,
+    review_note,
+    update_note,
+)
 from app.domains.quality_gates.service import ensure_default_policy
-from app.project_context import ConsumerRole, ProjectContextView, read_project_context
+from app.domains.remediations.patch_guard import normalize_allowed_source_roots
+from app.project_context import ProjectContextView, read_project_context
+from app.project_readiness import (
+    ProjectReadinessView,
+    ReadinessTarget,
+    evaluate_project_readiness,
+)
 from app.project_deletion import (
     assert_project_archivable,
     delete_project as run_delete_project,
@@ -31,6 +45,10 @@ from app.schemas.projects import (
     ConnectionView,
     DetectStack,
     ProjectAttachGit,
+    ProjectContextNoteCreate,
+    ProjectContextNoteReview,
+    ProjectContextNoteUpdate,
+    ProjectContextNoteView,
     ProjectCreate,
     ProjectDeleteRequest,
     ProjectDeletionPreviewView,
@@ -41,6 +59,7 @@ from app.schemas.projects import (
     StackProfileView,
 )
 
+PublicContextRole = Literal["local_dev_workspace", "test_design", "diagnostics"]
 router = APIRouter(prefix="/api/v1/projects")
 
 
@@ -49,15 +68,20 @@ def _projects(request: Request, db: Database) -> Projects:
         db,
         request.app.state.git,
         request.app.state.project_detector,
+        artifacts=request.app.state.artifacts,
         on_project_created=ensure_default_policy,
         validate_baseline=validate_baseline_eligibility,
         before_archive=assert_project_archivable,
+        validate_remediation_roots=normalize_allowed_source_roots,
     )
 
 
 def _blueprints(request: Request, db: Database) -> PipelineBlueprints:
     return PipelineBlueprints(
-        db, request.app.state.git, request.app.state.pipeline_generator
+        db,
+        request.app.state.git,
+        request.app.state.pipeline_generator,
+        artifacts=request.app.state.artifacts,
     )
 
 
@@ -99,12 +123,110 @@ def get_project_context(
     response: Response,
     db: Database,
     service: ProjectService,
-    role: ConsumerRole = "local_dev_workspace",
+    role: PublicContextRole = "local_dev_workspace",
 ) -> ProjectContextView:
+    if role != "local_dev_workspace" and ctx.role not in {"admin", "operator"}:
+        raise forbidden()
     response.headers["Cache-Control"] = "no-store"
     return read_project_context(
         db, request.app.state, ctx, str(id), service, consumer_role=role
     )
+
+
+@router.get("/{id}/readiness")
+def get_project_readiness(
+    id: UUID,
+    ctx: Context,
+    request: Request,
+    response: Response,
+    db: Database,
+    service: ProjectService,
+    target: ReadinessTarget = "cd_local_compose",
+    enable_eval: bool = False,
+    enable_repair: bool = False,
+    environment_id: UUID | None = None,
+    branch: Annotated[str | None, Query(max_length=160)] = None,
+    source_snapshot_id: UUID | None = None,
+    include_templates: bool = True,
+) -> ProjectReadinessView:
+    response.headers["Cache-Control"] = "no-store"
+    return evaluate_project_readiness(
+        db,
+        request.app.state,
+        ctx,
+        str(id),
+        service,
+        target=target,
+        enable_eval=enable_eval,
+        enable_repair=enable_repair,
+        environment_id=str(environment_id) if environment_id else None,
+        branch=branch,
+        source_snapshot_id=str(source_snapshot_id) if source_snapshot_id else None,
+        include_templates=include_templates,
+    )
+
+
+@router.get("/{id}/context-notes")
+def get_context_notes(
+    id: UUID,
+    ctx: Context,
+    db: Database,
+    service: ProjectService,
+    approved_only: bool = False,
+) -> list[ProjectContextNoteView]:
+    service.get(ctx, str(id))
+    return list_notes(db, ctx, str(id), approved_only=approved_only)
+
+
+@router.post("/{id}/context-notes", status_code=201)
+def add_context_note(
+    id: UUID,
+    data: ProjectContextNoteCreate,
+    ctx: Context,
+    db: Database,
+    service: ProjectService,
+) -> ProjectContextNoteView:
+    service.get(ctx, str(id))
+    return create_note(db, ctx, str(id), data)
+
+
+@router.patch("/{id}/context-notes/{note_id}")
+def edit_context_note(
+    id: UUID,
+    note_id: UUID,
+    data: ProjectContextNoteUpdate,
+    ctx: Context,
+    db: Database,
+    service: ProjectService,
+) -> ProjectContextNoteView:
+    service.get(ctx, str(id))
+    return update_note(db, ctx, str(id), str(note_id), data)
+
+
+@router.post("/{id}/context-notes/{note_id}/review")
+def review_context_note(
+    id: UUID,
+    note_id: UUID,
+    data: ProjectContextNoteReview,
+    ctx: Context,
+    db: Database,
+    service: ProjectService,
+) -> ProjectContextNoteView:
+    service.get(ctx, str(id))
+    return review_note(db, ctx, str(id), str(note_id), data)
+
+
+@router.delete("/{id}/context-notes/{note_id}", status_code=204)
+def remove_context_note(
+    id: UUID,
+    note_id: UUID,
+    ctx: Context,
+    db: Database,
+    service: ProjectService,
+) -> Response:
+    service.get(ctx, str(id))
+    delete_note(db, ctx, str(id), str(note_id))
+    return Response(status_code=204)
 
 
 @router.patch("/{id}")

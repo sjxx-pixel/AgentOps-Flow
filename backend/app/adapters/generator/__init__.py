@@ -1,14 +1,22 @@
 from dataclasses import dataclass, field
 import re
 from pathlib import Path
+import sys
 from uuid import UUID
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
+from pydantic import ValidationError
 
 from app.adapters.protocols import BlueprintSpec, JsonObject, RenderedBlueprint
 from app.core.context import AccessContext
 from app.core.errors import ServiceError
-from app.core.eval_policy import evaluation_options, validate_attested_stage_policy
+from app.core.eval_policy import (
+    evaluation_options,
+    normalize_stage_engines,
+    validate_attested_stage_policy,
+)
+from app.domains.evaluations.metric_registry import validate_metric_ownership
+from app.schemas.blueprints import EvalStageConfig
 
 TEMPLATE_VERSION = "declarative-v1"
 TEMPLATE_NAME = "declarative_Jenkinsfile.j2"
@@ -45,6 +53,19 @@ DEPENDENCIES = {
     "smoke": {"gate", "deploy_test"},
     "health_check": {"gate", "deploy"},
 }
+_EVAL_ALLOWED_EXTRA = (
+    "dataset_version_id",
+    "engines",
+    "model_config_json",
+    "evaluator_type",
+    "eval_config_hash",
+    "trial_index",
+    "execution_mode",
+    "sut_artifact_sha256",
+    "reference_knowledge_snapshot_id",
+    "runtime_knowledge_snapshot_id",
+    "retrieval_config_sha256",
+)
 
 
 @dataclass(frozen=True)
@@ -54,6 +75,7 @@ class JenkinsBlueprintSpec(BlueprintSpec):
     commit_sha: str
     existing_jenkinsfile: bytes | None = field(repr=False)
     local_verification: bool = False
+    source_snapshot_id: str | None = None
 
 
 def invalid_blueprint(message: str) -> ServiceError:
@@ -74,6 +96,75 @@ def validate_eval_options(parameters: dict, *, existing: bool) -> dict:
     return options
 
 
+def _validate_eval_engines_param(parameters: dict, *, existing: bool) -> None:
+    if existing:
+        raise invalid_blueprint("Composable eval engines require a generated Jenkinsfile")
+    try:
+        EvalStageConfig.model_validate(parameters)
+        normalized = normalize_stage_engines(parameters)
+    except (ValidationError, ValueError) as exc:
+        raise invalid_blueprint(str(exc)) from None
+    ownership = {
+        e["provider"]: e["metrics"]
+        for e in normalized
+        if e["enabled"] and e["metrics"]
+    }
+    if ownership:
+        try:
+            validate_metric_ownership(ownership)
+        except ValueError as exc:
+            raise invalid_blueprint(str(exc)) from None
+
+
+def _validate_eval_digests_and_uuids(parameters: dict) -> None:
+    for digest_key in ("sut_artifact_sha256", "retrieval_config_sha256"):
+        if digest_key in parameters:
+            val = parameters[digest_key]
+            if not isinstance(val, str) or not re.fullmatch("[0-9a-f]{64}", val):
+                raise invalid_blueprint(f"Invalid {digest_key}")
+    for uuid_key, err_label in (
+        ("dataset_version_id", "Invalid dataset version ID"),
+        ("reference_knowledge_snapshot_id", "Invalid reference knowledge snapshot ID"),
+        ("runtime_knowledge_snapshot_id", "Invalid runtime knowledge snapshot ID"),
+    ):
+        if uuid_key in parameters:
+            try:
+                if str(UUID(str(parameters[uuid_key]))) != parameters[uuid_key]:
+                    raise ValueError
+            except ValueError:
+                raise invalid_blueprint(err_label) from None
+
+
+def _validate_eval_stage(parameters: dict, *, existing: bool, stage_enabled: bool) -> set[str]:
+    allowed = set(_EVAL_ALLOWED_EXTRA)
+    allowed.update(validate_eval_options(parameters, existing=existing))
+    if "engines" in parameters:
+        _validate_eval_engines_param(parameters, existing=existing)
+    if "execution_mode" in parameters:
+        try:
+            validate_attested_stage_policy(
+                parameters, existing_jenkinsfile=existing, enabled=stage_enabled
+            )
+        except ValueError as exc:
+            raise invalid_blueprint(str(exc)) from None
+    if "trial_index" in parameters and (
+        type(parameters["trial_index"]) is not int
+        or not 1 <= parameters["trial_index"] <= 2147483647
+    ):
+        raise invalid_blueprint("Invalid trial index")
+    if "evaluator_type" in parameters and (
+        not isinstance(parameters["evaluator_type"], str)
+        or not 1 <= len(parameters["evaluator_type"]) <= 80
+    ):
+        raise invalid_blueprint("Invalid evaluator type")
+    if "eval_config_hash" in parameters and not re.fullmatch(
+        "[0-9a-f]{64}", str(parameters["eval_config_hash"])
+    ):
+        raise invalid_blueprint("Invalid evaluator configuration hash")
+    _validate_eval_digests_and_uuids(parameters)
+    return allowed
+
+
 def _validate_stages(stages: tuple[JsonObject, ...], *, existing: bool) -> dict[str, JsonObject]:
     seen: set[str] = set()
     enabled: dict[str, JsonObject] = {}
@@ -83,63 +174,21 @@ def _validate_stages(stages: tuple[JsonObject, ...], *, existing: bool) -> dict[
         if not isinstance(key, str) or key not in STAGE_KEYS or key in seen:
             raise invalid_blueprint("Stages must use distinct canonical keys")
         seen.add(key)
-        if not isinstance(parameters, dict) or not isinstance(
-            stage.get("enabled"), bool
-        ):
+        if not isinstance(parameters, dict) or not isinstance(stage.get("enabled"), bool):
             raise invalid_blueprint("Invalid stage configuration")
         allowed = (
-            {"timeout_minutes", "script"}
-            if key in SCRIPT_OVERRIDES
-            else {"timeout_minutes"}
+            {"timeout_minutes", "script"} if key in SCRIPT_OVERRIDES else {"timeout_minutes"}
         )
-        if key == 'eval':
+        if key == "eval":
             allowed.update(
-                (
-                    "dataset_version_id",
-                    "model_config_json",
-                    "evaluator_type",
-                    "eval_config_hash",
-                    "trial_index",
-                    "execution_mode",
-                    "sut_artifact_sha256",
-                    "judge_fingerprint_sha256",
+                _validate_eval_stage(
+                    parameters, existing=existing, stage_enabled=bool(stage["enabled"])
                 )
             )
-            allowed.update(validate_eval_options(parameters, existing=existing))
-            if "execution_mode" in parameters:
-                try:
-                    validate_attested_stage_policy(
-                        parameters,
-                        existing_jenkinsfile=existing,
-                        enabled=bool(stage["enabled"]),
-                    )
-                except ValueError as exc:
-                    raise invalid_blueprint(str(exc)) from None
-            if "trial_index" in parameters and (type(parameters["trial_index"]) is not int or not 1 <= parameters["trial_index"] <= 2147483647):
-                raise invalid_blueprint("Invalid trial index")
-            if "evaluator_type" in parameters and (not isinstance(parameters["evaluator_type"],str) or not 1 <= len(parameters["evaluator_type"]) <= 80):
-                raise invalid_blueprint("Invalid evaluator type")
-            if "eval_config_hash" in parameters and not re.fullmatch("[0-9a-f]{64}",str(parameters["eval_config_hash"])):
-                raise invalid_blueprint("Invalid evaluator configuration hash")
-            for digest_key in ("sut_artifact_sha256", "judge_fingerprint_sha256"):
-                if digest_key in parameters:
-                    val = parameters[digest_key]
-                    if not isinstance(val, str) or not re.fullmatch("[0-9a-f]{64}", val):
-                        raise invalid_blueprint(f"Invalid {digest_key}")
-            if 'dataset_version_id' in parameters:
-                try:
-                    if str(UUID(str(parameters['dataset_version_id']))) != parameters['dataset_version_id']:
-                        raise ValueError
-                except ValueError:
-                    raise invalid_blueprint('Invalid dataset version ID') from None
         if parameters.keys() - allowed:
             raise invalid_blueprint("Unsupported stage parameter")
         timeout = parameters.get("timeout_minutes", 10)
-        if (
-            not isinstance(timeout, int)
-            or isinstance(timeout, bool)
-            or not 1 <= timeout <= 1440
-        ):
+        if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 1440:
             raise invalid_blueprint("Invalid stage timeout")
         if "script" in parameters:
             script = parameters["script"]
@@ -160,6 +209,22 @@ def _validate_stages(stages: tuple[JsonObject, ...], *, existing: bool) -> dict[
             )
         preceding.add(key)
     return enabled
+
+
+def _default_eval_script(*, bound_dataset: bool) -> str:
+    dataset_arg = (
+        ".aof_dataset.jsonl"
+        if bound_dataset
+        else "${AOF_EVAL_DATASET:?Set the Eval Dataset path}"
+    )
+    return (
+        'python3 /opt/aof/aof_eval_runner.py '
+        f'--dataset "{dataset_arg}" '
+        '--output eval_report.json '
+        '--pipeline-run-id "${AOF_PIPELINE_RUN_ID:?Set the Pipeline Run ID}" '
+        '--dataset-version-id "${AOF_DATASET_VERSION_ID:?Set the Dataset Version ID}" '
+        '--commit-sha "$GIT_COMMIT_SHA"'
+    )
 
 
 def _defaults(stack: dict[str, list[str]]) -> dict[str, str]:
@@ -244,18 +309,13 @@ def _defaults(stack: dict[str, list[str]]) -> dict[str, str]:
             )
     return {
         "dependency_setup": "\n".join(dependency_setup) or ":",
-        "lint": "\n".join(lint) or "git diff --check HEAD",
+        "lint": "\n".join(lint)
+        or "if [ -d .git ]; then git diff --check HEAD; else :; fi",
         "unit_tests": "\n".join(unit)
         or f'{interpreter}\n"$PY" -m pytest --junitxml=junit-unit.xml',
         "integration_tests": "\n".join(integration)
         or f'{interpreter}\n"$PY" -m pytest -m integration --junitxml=junit-integration.xml',
-        "eval": (
-            f'{interpreter}\n"$PY" -m eval.run_eval --output eval_report.json '
-            '--dataset ".aof_dataset.jsonl" '
-            '--pipeline-run-id "${AOF_PIPELINE_RUN_ID:?Set the Pipeline Run ID}" '
-            '--dataset-version-id "${AOF_DATASET_VERSION_ID:?Set the Dataset Version ID}" '
-            '--commit-sha "$GIT_COMMIT_SHA"'
-        ),
+        "eval": _default_eval_script(bound_dataset=True),
         "build_image": (
             ': "${BUILDKIT_HOST:?Configure an isolated BuildKit builder}"\n'
             "buildctl build --frontend dockerfile.v0 --local context=. "
@@ -264,12 +324,24 @@ def _defaults(stack: dict[str, list[str]]) -> dict[str, str]:
     }
 
 
+def _default_pipeline_templates_dir() -> Path:
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = Path(meipass) / "templates" / "pipelines"
+        if bundled.is_dir():
+            return bundled
+    here = Path(__file__).resolve()
+    if len(here.parents) > 4:
+        repo_templates = here.parents[4] / "templates" / "pipelines"
+        if repo_templates.is_dir():
+            return repo_templates
+    return Path("/templates/pipelines")
+
+
 class DeclarativeJenkinsfileGenerator:
     def __init__(self, templates: Path | None = None):
         if templates is None:
-            templates = Path(__file__).resolve().parents[4] / "templates" / "pipelines"
-            if not templates.is_dir():
-                templates = Path("/templates/pipelines")
+            templates = _default_pipeline_templates_dir()
         self.environment = Environment(
             loader=FileSystemLoader(templates),
             undefined=StrictUndefined,
@@ -288,6 +360,8 @@ class DeclarativeJenkinsfileGenerator:
             "stages": list(spec.stages),
             "commit_sha": spec.commit_sha,
         }
+        if spec.source_snapshot_id is not None:
+            stage_config["source_snapshot_id"] = spec.source_snapshot_id
         if spec.jenkinsfile_mode == "EXISTING":
             if spec.existing_jenkinsfile is None:
                 raise invalid_blueprint(
@@ -307,8 +381,10 @@ class DeclarativeJenkinsfileGenerator:
             raise invalid_blueprint("Enable at least one CI stage")
 
         defaults = _defaults(spec.stack)
-        if 'dataset_version_id' not in enabled.get('eval', {}):
-            defaults['eval'] = defaults['eval'].replace('.aof_dataset.jsonl', '${AOF_EVAL_DATASET:?Set the Eval Dataset path}')
+        eval_params = enabled.get("eval", {})
+        defaults["eval"] = _default_eval_script(
+            bound_dataset="dataset_version_id" in eval_params
+        )
         stages = {}
         for key, parameters in enabled.items():
             if key in CI_STAGES:

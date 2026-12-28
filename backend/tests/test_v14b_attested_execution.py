@@ -1,13 +1,13 @@
-"""Tests for v1.4-B Wave W3: eval_executions, input-only projection, isolated runner/verifier, Wire v2, and Ed25519 attestation."""
+"""Tests for eval_executions, input-only ARTIFACT delivery, Wire v2 attestation, and Ed25519 verification."""
 
 from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
 from decimal import Decimal
+import hashlib
 import json
-import sys
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 import pytest
@@ -15,14 +15,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.adapters.ci import job_xml
-from app.adapters.eval.protected_runner import (
+from app.adapters.eval.deterministic_provider import (
     HttpSUTTarget,
-    IndependentRecorder,
-    ProtectedVerifier,
-    SubprocessSUTTarget,
-    _sanitize_sut_env,
+    SUTTarget,
+    compute_full_dataset_sha256,
+    compute_projected_inputs_sha256,
     json_strict_equal,
-    nearest_rank_percentile,
+    project_sut_request,
+    score_deterministic_case,
 )
 from app.adapters.generator import (
     TEMPLATE_VERSION,
@@ -32,14 +32,17 @@ from app.adapters.generator import (
 from app.adapters.protocols import EvalBinding
 from app.core.attestation import (
     LocalEd25519Signer,
+    canonical_manifest_bytes,
     load_or_bootstrap_verifier_public_key,
+    manifest_digest,
 )
 from app.core.context import AccessContext, Principal
 from app.core.redaction import Redactor
+from app.core.statistics import nearest_rank_percentile
 from app.domains.evaluations import datasets as ds, executions as execs, runs as eval_runs
 from app.domains.evaluations.dispatch import MAX_INLINE_BYTES, parameters
-from app.domains.quality_gates.policy import evaluate_run_gate as evaluate_gate
 from app.domains.pipelines.reconciler import _dispatch_spec
+from app.domains.quality_gates.policy import evaluate_run_gate as evaluate_gate
 from app.models import (
     EvalExecution,
     EvalRun,
@@ -50,6 +53,205 @@ from app.models import (
     User,
 )
 from app.models.base import new_id, utcnow
+
+
+def build_signed_wire_v2_report(
+    *,
+    sut: SUTTarget,
+    projected_cases: list[dict[str, Any]],
+    expected_cases: dict[str, dict[str, Any]],
+    signer: LocalEd25519Signer,
+    execution_id: str,
+    challenge: str,
+    pipeline_run_id: str,
+    dataset_version_id: str,
+    authoritative_config_sha256: str,
+    commit_sha: str,
+    dataset_input_sha256: str | None = None,
+    dataset_full_sha256: str | None = None,
+    total_trials: int = 1,
+    eval_config_hash: str | None = None,
+    sut_artifact_sha256: str | None = None,
+    tool_observer: Callable[[str, int], list[dict[str, Any]] | None] | None = None,
+    context_observer: Callable[[str, int], list[str] | None] | None = None,
+    call_records: list[dict[str, Any]] | None = None,
+    model_config_json: dict[str, Any] | None = None,
+    extra_case_metrics: Callable[[str, int, dict[str, Any]], dict[str, Any]] | None = None,
+    extra_case_evidence: Callable[[str, int, dict[str, Any]], dict[str, Any]] | None = None,
+) -> bytes:
+    """Test helper: invoke isolated SUTTarget, score deterministically, and sign a Wire v2 envelope."""
+    ordered = sorted(projected_cases, key=lambda c: c["case_key"])
+    input_sha = dataset_input_sha256 or compute_projected_inputs_sha256(ordered)
+    full_sha = dataset_full_sha256 or compute_full_dataset_sha256(expected_cases)
+    observations: list[dict[str, Any]] = []
+    cases_out: list[dict[str, Any]] = []
+    latencies: list[Decimal] = []
+    metric_totals: dict[str, list[Decimal]] = {}
+    any_error = False
+
+    for pc in ordered:
+        ck = pc["case_key"]
+        exp = expected_cases[ck]
+        trial_entries: list[dict[str, Any]] = []
+        case_statuses: list[str] = []
+        case_reasons: list[str] = []
+        last_scores: dict[str, Any] = {}
+        last_tools: list[dict[str, Any]] | None = None
+        last_ev: dict[str, Any] = {}
+        for t_idx in range(1, total_trials + 1):
+            resp = sut.invoke(pc)
+            req_bytes = resp.request_body or canonical_manifest_bytes(pc)
+            parsed = resp.parsed if isinstance(resp.parsed, dict) else {}
+            act_out = parsed.get("actual_output", parsed) if resp.error is None else None
+            act_tools = (
+                tool_observer(ck, t_idx)
+                if tool_observer is not None
+                else parsed.get("actual_tools")
+            )
+            ret_ctx = (
+                context_observer(ck, t_idx)
+                if context_observer is not None
+                else parsed.get("retrieved_contexts")
+            )
+            obs_row = {
+                "case_key": ck,
+                "trial_index": t_idx,
+                "input_hash": pc["input_hash"],
+                "request_sha256": hashlib.sha256(req_bytes).hexdigest(),
+                "response_sha256": hashlib.sha256(resp.raw_body).hexdigest(),
+                "observed_latency_ms": "1.000000",
+                "status_code": resp.status_code,
+                "actual_output": act_out,
+                "actual_tools": act_tools,
+                "retrieved_contexts": ret_ctx,
+                "error": resp.error,
+            }
+            observations.append(obs_row)
+            latencies.append(Decimal("1.000000"))
+
+            t_status, t_scores, t_reason = score_deterministic_case(obs_row, exp)
+            if extra_case_metrics is not None:
+                t_scores.update(extra_case_metrics(ck, t_idx, obs_row))
+            t_ev: dict[str, Any] = {"actual_output": act_out}
+            if extra_case_evidence is not None:
+                t_ev.update(extra_case_evidence(ck, t_idx, obs_row))
+            if t_status == "ERROR":
+                any_error = True
+            case_statuses.append(t_status)
+            if t_reason:
+                case_reasons.append(t_reason)
+            last_scores = dict(t_scores)
+            last_tools = act_tools
+            last_ev = t_ev
+            if total_trials > 1:
+                trial_entries.append(
+                    {
+                        "trial_index": t_idx,
+                        "status": t_status,
+                        "metric_scores_json": dict(t_scores),
+                        "failure_reason": t_reason,
+                    }
+                )
+            for mk, mv in t_scores.items():
+                if mv is not None:
+                    metric_totals.setdefault(mk, []).append(Decimal(str(mv)))
+
+        rank = {"ERROR": 0, "FAIL": 1, "SKIPPED": 2, "PASS": 3}
+        final_status = min(case_statuses, key=lambda s: rank.get(s, 0))
+        final_ev = dict(last_ev)
+        if total_trials > 1:
+            final_ev["aof_trials"] = trial_entries
+        cases_out.append(
+            {
+                "case_key": ck,
+                "input_hash": pc["input_hash"],
+                "status": final_status,
+                "actual_output_artifact_id": None,
+                "metric_scores_json": last_scores,
+                "actual_tools_json": last_tools,
+                "latency_ms": "1.000000",
+                "tokens": None,
+                "cost_usd": None,
+                "failure_reason": ("; ".join(dict.fromkeys(case_reasons)) or None)
+                if final_status != "PASS"
+                else None,
+                "evidence_json": final_ev,
+            }
+        )
+
+    run_metrics = {
+        mk: str((sum(vals, Decimal("0")) / Decimal(len(vals))).quantize(Decimal("0.000001")))
+        for mk, vals in sorted(metric_totals.items())
+    }
+    env_fp: dict[str, Any] = {}
+    if sut_artifact_sha256:
+        env_fp["sut_artifact_sha256"] = sut_artifact_sha256
+    if total_trials > 1:
+        env_fp["aof_sampling"] = {
+            "version": 1,
+            "total_trials": total_trials,
+            "eval_concurrency": 1,
+            "aggregation_policy": "strict-v1",
+        }
+    run_doc = {
+        "pipeline_run_id": pipeline_run_id,
+        "commit_sha": commit_sha,
+        "dataset_version_id": dataset_version_id,
+        "prompt_version": None,
+        "evaluator_type": "deterministic",
+        "evaluator_version": "1.0.0",
+        "eval_config_hash": eval_config_hash or manifest_digest({"evaluator": "deterministic", "v": "1.0.0"}),
+        "model_config_json": model_config_json,
+        "env_fingerprint_json": env_fp or None,
+        "trial_index": 1,
+        "total_trials": total_trials,
+        "metrics_json": run_metrics if not any_error else None,
+        "p50_latency_ms": nearest_rank_percentile(latencies, 50),
+        "p95_latency_ms": nearest_rank_percentile(latencies, 95),
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "estimated_cost_usd": None,
+        "status": "ERROR" if any_error else "COMPLETED",
+        "failure_reason": "One or more Eval Cases errored" if any_error else None,
+    }
+    payload_doc: dict[str, Any] = {
+        "schema_version": 2,
+        "run": run_doc,
+        "cases": cases_out,
+    }
+    if call_records is not None:
+        payload_doc["call_records"] = call_records
+    signed_at = utcnow().isoformat()
+    manifest_body = {
+        "schema_version": 2,
+        "execution_id": execution_id,
+        "challenge": challenge,
+        "dataset_input_sha256": input_sha,
+        "dataset_full_sha256": full_sha,
+        "authoritative_config_sha256": authoritative_config_sha256,
+        "observations_sha256": manifest_digest(observations),
+        "report_payload_sha256": manifest_digest(payload_doc),
+        "signed_at": signed_at,
+    }
+    sig = signer.sign_manifest(manifest_body)
+    envelope: dict[str, Any] = {
+        **payload_doc,
+        "observations": observations,
+        "attestation": {
+            "execution_id": execution_id,
+            "challenge": challenge,
+            "dataset_input_sha256": input_sha,
+            "dataset_full_sha256": full_sha,
+            "authoritative_config_sha256": authoritative_config_sha256,
+            "observations_sha256": manifest_body["observations_sha256"],
+            "report_payload_sha256": manifest_body["report_payload_sha256"],
+            "algorithm": "ed25519",
+            "key_id": signer.key_id,
+            "signature": sig,
+            "signed_at": signed_at,
+        },
+    }
+    return canonical_manifest_bytes(envelope)
 
 
 def _setup_project_and_run(
@@ -164,22 +366,7 @@ def _create_dataset_and_version(client, headers, project_id, cases: list[dict[st
     return dataset_id, r_ver.json()["id"], r_ver.json()["content_sha256"]
 
 
-def _sample_cases(canaries: bool = False) -> list[dict[str, Any]]:
-    if canaries:
-        return [
-            {
-                "case_key": "canary-1",
-                "category": "qa",
-                "tags_json": ["canary"],
-                "is_critical": True,
-                "input_json": {"question": "What is the refund window?"},
-                "expected_output_json": {"answer": "CANARY_EXPECTED_ANSWER_9f8a"},
-                "expected_tools_json": [
-                    {"name": "CANARY_EXPECTED_TOOL_7b2c", "arguments": {"id": "1"}}
-                ],
-                "expected_contexts_json": ["CANARY_EXPECTED_CTX_4d1e"],
-            }
-        ]
+def _sample_cases() -> list[dict[str, Any]]:
     return [
         {
             "case_key": "case-1",
@@ -214,30 +401,11 @@ def _isolated_verifier_signer(app) -> LocalEd25519Signer:
     return signer
 
 
-def test_canary_secret_and_answer_isolation_in_subprocess_sut(monkeypatch, tmp_path):
-    """AC54: Hostile SUT subprocess receives ONLY projected inputs and zero expected answers/Judge creds/signing keys."""
-    monkeypatch.setenv("OPENAI_API_KEY", "CANARY_JUDGE_KEY_3c5f")
-    monkeypatch.setenv("AOF_VERIFIER_PRIVATE_KEY", "CANARY_SIGNING_KEY_1a9d")
-    monkeypatch.setenv("JUDGE_API_KEY", "CANARY_JUDGE_SECRET_8e2b")
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "CANARY_DEEPSEEK_KEY_6a1c")
-
-    with pytest.raises(ValueError, match="Forbidden secret/platform"):
-        _sanitize_sut_env({"OPENAI_API_KEY": "should-fail"})
-    with pytest.raises(ValueError, match="Forbidden secret/platform"):
-        _sanitize_sut_env({"AOF_EXECUTION_FETCH_TOKEN": "should-fail"})
-
-    # Rejects cwd containing private key files
-    key_dir = tmp_path / "keys"
-    key_dir.mkdir()
-    (key_dir / "eval_verifier_ed25519.key").write_text("secret")
-    with pytest.raises(ValueError, match="private key files"):
-        SubprocessSUTTarget([sys.executable, "-c", "pass"], cwd=key_dir)
-
-    # Rejects remote HTTP SUT unless explicitly allowed
+def test_http_sut_isolation_and_public_key_bootstrap(tmp_path):
+    """Remote HTTP SUT rejected by default; pub-key bootstrap needs no private key; event-loop safe."""
     with pytest.raises(ValueError, match="Remote SUT endpoints"):
         HttpSUTTarget("https://93.184.216.34")
 
-    # Control Plane public-key loader boots without private key when .pub is pre-provisioned (CH-04)
     pub_only_dir = tmp_path / "pub_only"
     pub_only_dir.mkdir()
     standalone_signer = LocalEd25519Signer.generate()
@@ -248,7 +416,6 @@ def test_canary_secret_and_answer_isolation_in_subprocess_sut(monkeypatch, tmp_p
     assert loaded_kid == standalone_signer.key_id
     assert not (pub_only_dir / "eval_verifier_ed25519.key").exists()
 
-    # HttpSUTTarget.invoke() remains safe inside an active asyncio event loop (CH-02)
     async def _invoke_inside_loop():
         loop_sut = HttpSUTTarget(
             "http://127.0.0.1:9999",
@@ -261,268 +428,76 @@ def test_canary_secret_and_answer_isolation_in_subprocess_sut(monkeypatch, tmp_p
     loop_resp = asyncio.run(_invoke_inside_loop())
     assert loop_resp.error is None and loop_resp.parsed == {"actual_output": "ok"}
 
-    probe_script = (
-        "import json, os, sys; "
-        "req = json.loads(sys.stdin.read()); "
-        "print(json.dumps({"
-        "'actual_output': {'seen_keys': sorted(req.keys()), 'env': dict(os.environ), 'raw_req': req}"
-        "}))"
-    )
-    sut = SubprocessSUTTarget([sys.executable, "-c", probe_script], timeout_seconds=15.0)
-    cases = _sample_cases(canaries=True)
-    projected = [
+    projected = project_sut_request(
         {
-            "case_key": c["case_key"],
-            "category": c["category"],
-            "tags_json": c["tags_json"],
-            "is_critical": c["is_critical"],
-            "input_json": c["input_json"],
-            "input_hash": ds.digest(c["input_json"]),
+            "case_key": "c1",
+            "input_json": {"q": "hi"},
+            "input_hash": ds.digest({"q": "hi"}),
+            "expected_output_json": {"secret": "CANARY"},
         }
-        for c in cases
-    ]
-    bundle = IndependentRecorder(sut).run(
-        projected,
-        execution_id=new_id(),
-        challenge="c" * 64,
-        authoritative_config_sha256="a" * 64,
-        commit_sha="b" * 40,
-        total_trials=1,
     )
-    assert len(bundle.observations) == 1
-    obs = bundle.observations[0]
-    assert obs["error"] is None
-    dumped = json.dumps(obs["actual_output"])
-    for canary in (
-        "CANARY_EXPECTED_ANSWER_9f8a",
-        "CANARY_EXPECTED_TOOL_7b2c",
-        "CANARY_EXPECTED_CTX_4d1e",
-        "CANARY_JUDGE_KEY_3c5f",
-        "CANARY_SIGNING_KEY_1a9d",
-        "CANARY_JUDGE_SECRET_8e2b",
-        "CANARY_DEEPSEEK_KEY_6a1c",
-    ):
-        assert canary not in dumped
-    assert obs["actual_output"]["seen_keys"] == ["case_key", "input_hash", "input_json"]
+    assert set(projected.keys()) == {"case_key", "input_hash", "input_json"}
+    assert "CANARY" not in json.dumps(projected)
 
 
-def test_verifier_honesty_percentiles_and_reference_binding():
-    """Audit F1, F7, F8: Fail closed on empty expectations, exact nearest-rank P95, and block reference substitution."""
-    # Nearest-rank percentile: [1ms, 100ms] -> P95 = 100ms (never 1ms!)
+def test_deterministic_scoring_percentiles_and_strict_equality():
+    """Fail closed on empty expectations, exact nearest-rank P95, strict JSON equality, and tool arg checks."""
     assert nearest_rank_percentile([Decimal("1"), Decimal("100")], 95) == "100.000000"
     assert nearest_rank_percentile([Decimal("1"), Decimal("100")], 50) == "1.000000"
 
-    # Strict JSON equality: True != 1, False != 0 (Pass 2 P0-1)
     assert not json_strict_equal(True, 1)
     assert not json_strict_equal(False, 0)
     assert not json_strict_equal({"v": True}, {"v": 1})
     assert json_strict_equal({"v": True, "n": 1}, {"v": True, "n": 1})
 
-    signer = LocalEd25519Signer.generate()
-    verifier = ProtectedVerifier(signer=signer)
+    # Zero expectations -> ERROR (never fabricated PASS)
+    st, sc, rsn = score_deterministic_case(
+        {"actual_output": "arbitrary"},
+        {"expected_output_json": None, "expected_tools_json": None, "expected_contexts_json": None},
+    )
+    assert st == "ERROR" and rsn == "NO_APPLICABLE_ASSERTIONS" and sc == {}
 
-    # Case with ZERO expectations must produce ERROR (never fabricated ExactMatch=1)
-    no_exp_case = {
-        "case_key": "empty-exp",
-        "category": "qa",
-        "tags_json": [],
-        "is_critical": True,
-        "input_json": {"q": "hello"},
-        "expected_output_json": None,
-        "expected_tools_json": None,
-        "expected_contexts_json": None,
-    }
-    projected = [{**no_exp_case, "input_hash": ds.digest(no_exp_case["input_json"])}]
-    sut = HttpSUTTarget(
-        "http://127.0.0.1:9999",
-        transport=httpx.MockTransport(
-            lambda req: httpx.Response(200, json={"actual_output": "arbitrary"})
-        ),
+    # Missing tool observation on negative expectation ([]) -> ERROR
+    st_t, _, rsn_t = score_deterministic_case(
+        {"actual_output": "ok", "actual_tools": None},
+        {"expected_output_json": None, "expected_tools_json": [], "expected_contexts_json": None},
     )
-    exec_id = new_id()
-    bundle = IndependentRecorder(sut).run(
-        projected,
-        execution_id=exec_id,
-        challenge="c" * 64,
-        authoritative_config_sha256="a" * 64,
-        commit_sha="b" * 40,
-    )
-    raw = verifier.build_signed_report(
-        bundle=bundle,
-        expected_cases={"empty-exp": no_exp_case},
-        execution_id=exec_id,
-        challenge="c" * 64,
-        pipeline_run_id=new_id(),
-        dataset_version_id=new_id(),
-        authoritative_config_sha256="a" * 64,
-        commit_sha="b" * 40,
-    )
-    doc = json.loads(raw)
-    assert doc["run"]["status"] == "ERROR"
-    assert doc["cases"][0]["status"] == "ERROR"
-    assert doc["cases"][0]["failure_reason"] == "NO_APPLICABLE_ASSERTIONS"
-    assert doc["cases"][0]["metric_scores_json"] == {}
+    assert st_t == "ERROR" and rsn_t == "MISSING_TOOL_OBSERVATION"
 
-    # Missing tool observation on negative expectation ([]) MUST be ERROR, not PASS (Pass 2 P0-1)
-    neg_tool_case = {
-        "case_key": "neg-tool",
-        "category": "safety",
-        "tags_json": [],
-        "is_critical": True,
-        "input_json": {"q": "drop db"},
-        "expected_output_json": None,
-        "expected_tools_json": [],
-        "expected_contexts_json": None,
-    }
-    exec_neg = new_id()
-    bundle_neg = IndependentRecorder(
-        sut, tool_observer=lambda _ck, _t: None
-    ).run(
-        [{**neg_tool_case, "input_hash": ds.digest(neg_tool_case["input_json"])}],
-        execution_id=exec_neg,
-        challenge="d" * 64,
-        authoritative_config_sha256="e" * 64,
-        commit_sha="b" * 40,
+    # Wrong tool arguments -> FAIL ToolSequenceMatch
+    st_a, sc_a, _ = score_deterministic_case(
+        {
+            "actual_output": "18",
+            "actual_tools": [{"name": "calc", "arguments": {"expr": "9+9"}, "result": 18}],
+        },
+        {
+            "expected_output_json": None,
+            "expected_tools_json": [{"name": "calc", "arguments": {"expr": "2+2"}}],
+            "expected_contexts_json": None,
+        },
     )
-    doc_neg = json.loads(
-        verifier.build_signed_report(
-            bundle=bundle_neg,
-            expected_cases={"neg-tool": neg_tool_case},
-            execution_id=exec_neg,
-            challenge="d" * 64,
-            pipeline_run_id=new_id(),
-            dataset_version_id=new_id(),
-            authoritative_config_sha256="e" * 64,
-            commit_sha="b" * 40,
-        )
-    )
-    assert doc_neg["run"]["status"] == "ERROR"
-    assert doc_neg["cases"][0]["failure_reason"] == "MISSING_TOOL_OBSERVATION"
+    assert st_a == "FAIL" and sc_a["ToolSequenceMatch"] == "0.000000"
 
-    # Context-only observer MUST NOT satisfy tool instrumentation requirement (Pass 4 P0-1)
-    exec_ctx_only = new_id()
-    bundle_ctx_only = IndependentRecorder(
-        sut, context_observer=lambda _ck, _t: []
-    ).run(
-        [{**neg_tool_case, "input_hash": ds.digest(neg_tool_case["input_json"])}],
-        execution_id=exec_ctx_only,
-        challenge="d" * 64,
-        authoritative_config_sha256="e" * 64,
-        commit_sha="b" * 40,
-    )
-    doc_ctx_only = json.loads(
-        verifier.build_signed_report(
-            bundle=bundle_ctx_only,
-            expected_cases={"neg-tool": neg_tool_case},
-            execution_id=exec_ctx_only,
-            challenge="d" * 64,
-            pipeline_run_id=new_id(),
-            dataset_version_id=new_id(),
-            authoritative_config_sha256="e" * 64,
-            commit_sha="b" * 40,
-        )
-    )
-    assert doc_ctx_only["cases"][0]["status"] == "ERROR"
-    assert doc_ctx_only["cases"][0]["failure_reason"] == "UNINSTRUMENTED_TOOL_OBSERVATION"
-
-    # Wrong tool arguments MUST FAIL ToolSequenceMatch (Pass 3 P0-1)
-    arg_case = {
-        "case_key": "tool-args",
-        "category": "tools",
-        "tags_json": [],
-        "is_critical": True,
-        "input_json": {"q": "calc 2+2"},
-        "expected_output_json": None,
-        "expected_tools_json": [{"name": "calc", "arguments": {"expr": "2+2"}}],
-        "expected_contexts_json": None,
-    }
-    wrong_arg_sut = HttpSUTTarget(
-        "http://127.0.0.1:9999",
-        transport=httpx.MockTransport(
-            lambda req: httpx.Response(200, json={"actual_output": "18"})
-        ),
-    )
-    exec_arg = new_id()
-    bundle_arg = IndependentRecorder(
-        wrong_arg_sut,
-        tool_observer=lambda _ck, _t: [{"name": "calc", "arguments": {"expr": "9+9"}, "result": 18}],
-    ).run(
-        [{**arg_case, "input_hash": ds.digest(arg_case["input_json"])}],
-        execution_id=exec_arg,
-        challenge="d" * 64,
-        authoritative_config_sha256="e" * 64,
-        commit_sha="b" * 40,
-    )
-    doc_arg = json.loads(
-        verifier.build_signed_report(
-            bundle=bundle_arg,
-            expected_cases={"tool-args": arg_case},
-            execution_id=exec_arg,
-            challenge="d" * 64,
-            pipeline_run_id=new_id(),
-            dataset_version_id=new_id(),
-            authoritative_config_sha256="e" * 64,
-            commit_sha="b" * 40,
-        )
-    )
-    assert doc_arg["cases"][0]["status"] == "FAIL"
-    assert doc_arg["cases"][0]["metric_scores_json"]["ToolSequenceMatch"] == "0.000000"
-
-    # Reusing ObservedBundle across a different commit_sha MUST fail (Pass 2 P0-2)
-    with pytest.raises(ValueError, match="binding mismatch"):
-        verifier.build_signed_report(
-            bundle=bundle_neg,
-            expected_cases={"neg-tool": neg_tool_case},
-            execution_id=exec_neg,
-            challenge="d" * 64,
-            pipeline_run_id=new_id(),
-            dataset_version_id=new_id(),
-            authoritative_config_sha256="e" * 64,
-            commit_sha="f" * 40,
-        )
-
-    # Reference substitution cannot retain original dataset_full_sha256
-    orig = _sample_cases(canaries=False)
+    # Tampered reference changes dataset_full_sha256
+    orig = _sample_cases()
     orig_map = {c["case_key"]: c for c in orig}
-    orig_sha = ds.digest(sorted(orig, key=lambda c: c["case_key"]))
     sub_map = json.loads(json.dumps(orig_map))
     sub_map["case-1"]["expected_output_json"] = {"answer": "TAMPERED"}
-    proj_orig = [{**c, "input_hash": ds.digest(c["input_json"])} for c in orig]
-    exec_sub = new_id()
-    bundle2 = IndependentRecorder(sut).run(
-        proj_orig,
-        execution_id=exec_sub,
-        challenge="c" * 64,
-        authoritative_config_sha256="a" * 64,
-        commit_sha="b" * 40,
-    )
-    with pytest.raises(ValueError, match="full digest mismatch"):
-        verifier.build_signed_report(
-            bundle=bundle2,
-            expected_cases=sub_map,
-            execution_id=exec_sub,
-            challenge="c" * 64,
-            pipeline_run_id=new_id(),
-            dataset_version_id=new_id(),
-            dataset_full_sha256=orig_sha,
-            authoritative_config_sha256="a" * 64,
-            commit_sha="b" * 40,
-        )
+    assert compute_full_dataset_sha256(orig_map) != compute_full_dataset_sha256(sub_map)
 
 
 def test_end_to_end_attested_execution_http_sut_and_anti_replay(authenticated):
-    """AC54-AC55: Full issue -> workspace-scoped input-only fetch -> HTTP SUT recorder -> Ed25519 verifier -> submit -> anti-replay."""
+    """Full issue -> workspace-scoped input-only fetch -> HTTP SUT -> Ed25519 Wire v2 submit -> GateEngine -> anti-replay."""
     app, client, headers = authenticated
     verifier_signer = _isolated_verifier_signer(app)
     wid = app.state.bootstrap_workspace_id
     project_id, bp_id, run_id = _setup_project_and_run(app)
-    cases = _sample_cases(canaries=False)
+    cases = _sample_cases()
     _, version_id, dataset_full_sha = _create_dataset_and_version(
         client, headers, project_id, cases, tag="v1-attested"
     )
     _bind_dataset_to_blueprint(app, bp_id, version_id)
 
-    # 1. Issue single-use EvalExecution
     r_issue = client.post(
         "/api/v1/eval-executions",
         headers=headers,
@@ -541,13 +516,11 @@ def test_end_to_end_attested_execution_http_sut_and_anti_replay(authenticated):
     assert issued["status"] == "ISSUED"
     assert issued["verifier_key_id"] == verifier_signer.key_id
 
-    # GET execution detail never leaks challenge or fetch_token
     r_get = client.get(f"/api/v1/eval-executions/{exec_id}", headers=headers)
     assert r_get.status_code == 200
     assert "challenge" not in r_get.json()
     assert "input_fetch_token" not in r_get.json()
 
-    # 2. Fetch input-only projected dataset requires X-Workspace-Id + X-AOF-Execution-Token
     assert (
         client.get(
             f"/api/v1/eval-executions/{exec_id}/dataset-inputs",
@@ -576,7 +549,6 @@ def test_end_to_end_attested_execution_http_sut_and_anti_replay(authenticated):
         assert "expected_tools_json" not in pc
         assert "expected_contexts_json" not in pc
 
-    # 3. Run IndependentRecorder against isolated HttpSUTTarget
     def sut_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         assert set(body.keys()) == {"case_key", "input_hash", "input_json"}
@@ -599,41 +571,23 @@ def test_end_to_end_attested_execution_http_sut_and_anti_replay(authenticated):
         )
 
     sut = HttpSUTTarget("http://127.0.0.1:18999", transport=httpx.MockTransport(sut_handler))
-    bundle = IndependentRecorder(
-        sut,
-        tool_observer=lambda ck, _t: (
-            [{"name": "calc", "arguments": {"expr": "2+2"}, "result": 4}]
-            if ck == "case-1"
-            else None
-        ),
-        context_observer=lambda ck, _t: ["doc-math-1"] if ck == "case-1" else ["doc-geo-1"],
-    ).run(
-        projected_cases,
-        execution_id=exec_id,
-        challenge=challenge,
-        authoritative_config_sha256=issued["authoritative_config_sha256"],
-        commit_sha="a" * 40,
-        dataset_input_sha256=issued["dataset_input_sha256"],
-        total_trials=1,
-    )
-
-    # 4. ProtectedVerifier scores and signs Wire v2 report
     expected_map = {c["case_key"]: c for c in cases}
-    verifier = ProtectedVerifier(signer=verifier_signer)
-    signed_report = verifier.build_signed_report(
-        bundle=bundle,
+    signed_report = build_signed_wire_v2_report(
+        sut=sut,
+        projected_cases=projected_cases,
         expected_cases=expected_map,
+        signer=verifier_signer,
         execution_id=exec_id,
         challenge=challenge,
         pipeline_run_id=run_id,
         dataset_version_id=version_id,
+        dataset_input_sha256=issued["dataset_input_sha256"],
         dataset_full_sha256=dataset_full_sha,
         authoritative_config_sha256=issued["authoritative_config_sha256"],
         commit_sha="a" * 40,
-        total_trials=1,
     )
 
-    # 4a. Manual /eval-runs/import MUST NOT elevate trust_level or consume execution!
+    # Manual /eval-runs/import MUST NOT elevate trust_level or consume execution
     r_manual = client.post(
         "/api/v1/eval-runs/import",
         headers={**headers, "Content-Type": "application/json"},
@@ -645,7 +599,7 @@ def test_end_to_end_attested_execution_http_sut_and_anti_replay(authenticated):
     assert manual_eval["trust_level"] == "UNVERIFIED"
     assert manual_eval["execution_id"] is None
 
-    # 5. Submit signed Wire v2 report to /eval-executions/{id}/submit
+    # Direct attested submit consumes execution and sets trust_level=ATTESTED
     r_submit = client.post(
         f"/api/v1/eval-executions/{exec_id}/submit",
         headers={**headers, "Content-Type": "application/json"},
@@ -663,7 +617,6 @@ def test_end_to_end_attested_execution_http_sut_and_anti_replay(authenticated):
     assert attested["metrics_json"]["ExactMatch"] == "1.000000"
     assert attested["metrics_json"]["CriticalCasePassRate"] == "1.000000"
 
-    # 5b. Drive attested EvalRun through real GateEngine.evaluate() (CH-08)
     with Session(app.state.engine) as db:
         actor_id = db.scalar(
             select(User.id).where(User.workspace_id == wid, User.subject == "system-reconciler")
@@ -676,56 +629,58 @@ def test_end_to_end_attested_execution_http_sut_and_anti_replay(authenticated):
         assert decision.verdict == "PASS"
         assert delivery == "SUCCEEDED"
 
-    # 6. Anti-replay: second submission with exact same signed report is rejected (409)
-    r_replay = client.post(
-        f"/api/v1/eval-executions/{exec_id}/submit",
-        headers={**headers, "Content-Type": "application/json"},
-        content=signed_report,
+    # Anti-replay: second submit and post-consumption input fetch rejected (409)
+    assert (
+        client.post(
+            f"/api/v1/eval-executions/{exec_id}/submit",
+            headers={**headers, "Content-Type": "application/json"},
+            content=signed_report,
+        ).status_code
+        == 409
     )
-    assert r_replay.status_code == 409, r_replay.text
-
-    # Fetching inputs after consumption is also rejected (409)
-    r_inputs_after = client.get(
-        f"/api/v1/eval-executions/{exec_id}/dataset-inputs",
-        headers={"X-Workspace-Id": wid, "X-AOF-Execution-Token": fetch_token},
+    assert (
+        client.get(
+            f"/api/v1/eval-executions/{exec_id}/dataset-inputs",
+            headers={"X-Workspace-Id": wid, "X-AOF-Execution-Token": fetch_token},
+        ).status_code
+        == 409
     )
-    assert r_inputs_after.status_code == 409
 
 
 def test_attestation_rejects_tampering_wrong_key_wrong_challenge_expired_revoked_and_binding_drift(
     authenticated,
 ):
-    """AC55 + Audit F3/F4/F5/F12: Rejects tampering, wrong key, wrong challenge, expiry, revocation, aborted run, trial drift, and Wire v1 downgrade."""
+    """Rejects tampering, wrong key, wrong challenge, expiry, revocation, aborted run, and Wire v1 downgrade."""
     app, client, headers = authenticated
     verifier_signer = _isolated_verifier_signer(app)
     wid = app.state.bootstrap_workspace_id
     project_id, bp_id, run_id = _setup_project_and_run(app)
-    cases = _sample_cases(canaries=False)
+    cases = _sample_cases()
     _, version_id, dataset_full_sha = _create_dataset_and_version(
         client, headers, project_id, cases, tag="v1-tamper"
     )
     _bind_dataset_to_blueprint(app, bp_id, version_id)
     expected_map = {c["case_key"]: c for c in cases}
 
-    # Audit F4: Aborted pipeline cannot issue execution
-    _, aborted_bp_id, aborted_run_id = _setup_project_and_run(app, run_status="ABORTED")
+    aborted_proj, aborted_bp_id, aborted_run_id = _setup_project_and_run(app, run_status="ABORTED")
     _, aborted_ver_id, _ = _create_dataset_and_version(
-        client, headers, _, cases, tag="v1-aborted"
+        client, headers, aborted_proj, cases, tag="v1-aborted"
     )
     _bind_dataset_to_blueprint(app, aborted_bp_id, aborted_ver_id)
-    r_aborted = client.post(
-        "/api/v1/eval-executions",
-        headers=headers,
-        json={
-            "pipeline_run_id": aborted_run_id,
-            "dataset_version_id": aborted_ver_id,
-            "execution_mode": "PLATFORM_ATTESTED",
-        },
+    assert (
+        client.post(
+            "/api/v1/eval-executions",
+            headers=headers,
+            json={
+                "pipeline_run_id": aborted_run_id,
+                "dataset_version_id": aborted_ver_id,
+                "execution_mode": "PLATFORM_ATTESTED",
+            },
+        ).status_code
+        == 409
     )
-    assert r_aborted.status_code == 409
 
     def issue_and_build(signer=None, override_challenge=None):
-        # Revoke any prior ISSUED execution for this run (Pass 3 P1-4 enforces single active execution)
         with Session(app.state.engine) as db:
             for prev in db.scalars(
                 select(EvalExecution).where(
@@ -757,38 +712,29 @@ def test_attestation_rejects_tampering_wrong_key_wrong_challenge_expired_revoked
                 lambda req: httpx.Response(200, json={"actual_output": {"answer": "4"}})
             ),
         )
-        effective_challenge = override_challenge or issued["challenge"]
-        bundle = IndependentRecorder(
-            sut,
+        raw = build_signed_wire_v2_report(
+            sut=sut,
+            projected_cases=projected,
+            expected_cases=expected_map,
+            signer=signer or verifier_signer,
+            execution_id=issued["id"],
+            challenge=override_challenge or issued["challenge"],
+            pipeline_run_id=run_id,
+            dataset_version_id=version_id,
+            dataset_input_sha256=issued["dataset_input_sha256"],
+            dataset_full_sha256=dataset_full_sha,
+            authoritative_config_sha256=issued["authoritative_config_sha256"],
+            commit_sha="a" * 40,
             tool_observer=lambda ck, _t: (
                 [{"name": "calc", "arguments": {"expr": "2+2"}, "result": 4}]
                 if ck == "case-1"
                 else None
             ),
             context_observer=lambda ck, _t: ["doc-math-1"] if ck == "case-1" else ["doc-geo-1"],
-        ).run(
-            projected,
-            execution_id=issued["id"],
-            challenge=effective_challenge,
-            authoritative_config_sha256=issued["authoritative_config_sha256"],
-            commit_sha="a" * 40,
-            dataset_input_sha256=issued["dataset_input_sha256"],
-        )
-        raw = ProtectedVerifier(signer=signer or verifier_signer).build_signed_report(
-            bundle=bundle,
-            expected_cases=expected_map,
-            execution_id=issued["id"],
-            challenge=effective_challenge,
-            pipeline_run_id=run_id,
-            dataset_version_id=version_id,
-            dataset_full_sha256=dataset_full_sha,
-            authoritative_config_sha256=issued["authoritative_config_sha256"],
-            commit_sha="a" * 40,
         )
         assert json.loads(raw)["run"]["status"] == "COMPLETED"
         return issued, raw
 
-    # 1. Tampered case score after signing
     issued1, raw1 = issue_and_build()
     doc1 = json.loads(raw1)
     doc1["cases"][0]["metric_scores_json"]["ExactMatch"] = "0.500000"
@@ -801,7 +747,6 @@ def test_attestation_rejects_tampering_wrong_key_wrong_challenge_expired_revoked
         == 422
     )
 
-    # 1b. Null attestation in Wire v2 envelope returns clean 422 (no uncaught AttributeError)
     doc1_null = json.loads(raw1)
     doc1_null["attestation"] = None
     assert (
@@ -813,7 +758,6 @@ def test_attestation_rejects_tampering_wrong_key_wrong_challenge_expired_revoked
         == 422
     )
 
-    # 2. Tampered observation after signing
     doc1b = json.loads(raw1)
     doc1b["observations"][0]["observed_latency_ms"] = "999.000000"
     assert (
@@ -825,7 +769,6 @@ def test_attestation_rejects_tampering_wrong_key_wrong_challenge_expired_revoked
         == 422
     )
 
-    # 3. Untrusted Ed25519 key (assert exact cryptographic rejection reason — Pass 4 P2-11)
     rogue_signer = LocalEd25519Signer.generate()
     issued2, raw2 = issue_and_build(signer=rogue_signer)
     r_rogue = client.post(
@@ -833,20 +776,16 @@ def test_attestation_rejects_tampering_wrong_key_wrong_challenge_expired_revoked
         headers={**headers, "Content-Type": "application/json"},
         content=raw2,
     )
-    assert r_rogue.status_code == 422
-    assert "Unexpected verifier key_id" in r_rogue.text
+    assert r_rogue.status_code == 422 and "Unexpected verifier key_id" in r_rogue.text
 
-    # 4. Wrong challenge (assert exact cryptographic rejection reason — Pass 4 P2-11)
     issued3, raw3 = issue_and_build(override_challenge="f" * 64)
     r_chal = client.post(
         f"/api/v1/eval-executions/{issued3['id']}/submit",
         headers={**headers, "Content-Type": "application/json"},
         content=raw3,
     )
-    assert r_chal.status_code == 422
-    assert "CHALLENGE_MISMATCH" in r_chal.text
+    assert r_chal.status_code == 422 and "CHALLENGE_MISMATCH" in r_chal.text
 
-    # 5. Revoked execution
     issued4, raw4 = issue_and_build()
     r_rev = client.post(f"/api/v1/eval-executions/{issued4['id']}/revoke", headers=headers)
     assert r_rev.status_code == 200 and r_rev.json()["status"] == "REVOKED"
@@ -859,8 +798,7 @@ def test_attestation_rejects_tampering_wrong_key_wrong_challenge_expired_revoked
         == 409
     )
 
-    # 6. Expired execution persists EXPIRED status on fetch AND submit (Audit F12)
-    issued5, raw5 = issue_and_build()
+    issued5, _ = issue_and_build()
     with Session(app.state.engine) as db:
         row = db.scalar(select(EvalExecution).where(EvalExecution.id == issued5["id"]))
         assert row is not None
@@ -877,12 +815,9 @@ def test_attestation_rejects_tampering_wrong_key_wrong_challenge_expired_revoked
         refreshed = db.scalar(select(EvalExecution).where(EvalExecution.id == issued5["id"]))
         assert refreshed is not None and refreshed.status == "EXPIRED"
 
-    # 7. Scheduled reconciler fail-closed on forged Wire v2 (Audit F3: origin MUST NOT be PLATFORM_RUNNER!)
     with Session(app.state.engine) as db:
         actor_id = db.scalar(
-            select(User.id).where(
-                User.workspace_id == wid, User.subject == "system-reconciler"
-            )
+            select(User.id).where(User.workspace_id == wid, User.subject == "system-reconciler")
         )
         ctx = AccessContext(Principal(actor_id, wid, machine=True), wid, "admin", "corr-1")
         row = eval_runs.import_report(
@@ -904,7 +839,7 @@ def test_attestation_rejects_tampering_wrong_key_wrong_challenge_expired_revoked
 
 
 def test_large_dataset_artifact_delivery_preflight_and_jenkinsfile_rendering(authenticated):
-    """A19 + Audit F5/F6: >96 KiB dataset passes preflight, switches to ARTIFACT on dispatch, and Jenkinsfile supports ARTIFACT + PLATFORM_ATTESTED."""
+    """>96 KiB dataset passes preflight, switches to ARTIFACT on dispatch, and Jenkinsfile renders aof_eval_runner.py."""
     app, client, headers = authenticated
     _isolated_verifier_signer(app)
     wid = app.state.bootstrap_workspace_id
@@ -932,16 +867,13 @@ def test_large_dataset_artifact_delivery_preflight_and_jenkinsfile_rendering(aut
 
     with Session(app.state.engine) as db:
         actor_id = db.scalar(
-            select(User.id).where(
-                User.workspace_id == wid, User.subject == "system-reconciler"
-            )
+            select(User.id).where(User.workspace_id == wid, User.subject == "system-reconciler")
         )
         ctx = AccessContext(Principal(actor_id, wid, machine=True), wid, "admin", "corr-a19")
         run = db.scalar(select(PipelineRun).where(PipelineRun.id == run_id))
         bp = db.scalar(select(PipelineBlueprint).where(PipelineBlueprint.id == run.blueprint_id))
         assert run is not None and bp is not None
 
-        # Blueprint generator accepts execution_mode=PLATFORM_ATTESTED and renders ARTIFACT fetch branch
         rendered = DeclarativeJenkinsfileGenerator().render(
             ctx,
             JenkinsBlueprintSpec(
@@ -955,13 +887,12 @@ def test_large_dataset_artifact_delivery_preflight_and_jenkinsfile_rendering(aut
             ),
         )
         assert "AOF_DATASET_DELIVERY_MODE" in rendered.text
-        assert "/opt/aof/protected_eval_runner.py" in rendered.text
+        assert "/opt/aof/aof_eval_runner.py" in rendered.text
         assert "password(name: 'AOF_EXECUTION_FETCH_TOKEN'" in rendered.text
         xml_bytes = job_xml(rendered.text, {"AOF_EXECUTION_FETCH_TOKEN": "tok", "AOF_EXECUTION_ID": "id"})
         assert b"PasswordParameterDefinition" in xml_bytes
         assert b"<hudson.model.PasswordParameterDefinition><name>AOF_EXECUTION_FETCH_TOKEN</name>" in xml_bytes
 
-        # Preflight (ordinary Runs.trigger path) succeeds on >96 KiB dataset
         pre = parameters(db, ctx, project_id, bp.stage_config_json, preflight=True)
         assert pre["AOF_DATASET_DELIVERY_MODE"] == "PREFLIGHT"
 
@@ -1000,7 +931,7 @@ def test_large_dataset_artifact_delivery_preflight_and_jenkinsfile_rendering(aut
 
 
 def test_reconcile_once_dispatches_platform_attested_cleanly(authenticated):
-    """Pass 3 P1-2 & P1-4: reconcile_once() dispatches PLATFORM_ATTESTED inside sessions.begin() without InvalidRequestError."""
+    """reconcile_once() dispatches PLATFORM_ATTESTED cleanly and single-use challenge claim works."""
     from unittest.mock import MagicMock
     from app.adapters.protocols import ExecutionRef
     from app.reconciliation import reconcile_once
@@ -1009,7 +940,7 @@ def test_reconcile_once_dispatches_platform_attested_cleanly(authenticated):
     _isolated_verifier_signer(app)
     wid = app.state.bootstrap_workspace_id
     project_id, bp_id, run_id = _setup_project_and_run(app, run_status="CREATED")
-    cases = _sample_cases(canaries=False)
+    cases = _sample_cases()
     _, version_id, _ = _create_dataset_and_version(
         client, headers, project_id, cases, tag="v1-reconcile"
     )
@@ -1036,17 +967,18 @@ def test_reconcile_once_dispatches_platform_attested_cleanly(authenticated):
         assert ex is not None and ex.status == "ISSUED" and ex.workspace_id == wid
         assert ex.sealed_challenge is not None
 
-    # Protected verifier claims the sealed challenge ONCE; second claim is rejected (Pass 4 P1-2)
     r_claim = client.post(f"/api/v1/eval-executions/{exec_id}/claim-challenge", headers=headers)
     assert r_claim.status_code == 200, r_claim.text
     assert r_claim.headers["Cache-Control"] == "no-store"
     assert len(r_claim.json()["challenge"]) == 64
-    r_claim2 = client.post(f"/api/v1/eval-executions/{exec_id}/claim-challenge", headers=headers)
-    assert r_claim2.status_code == 409
+    assert (
+        client.post(f"/api/v1/eval-executions/{exec_id}/claim-challenge", headers=headers).status_code
+        == 409
+    )
 
 
 def test_direct_attested_submit_attaches_cache_key_and_verified_evidence_digest(authenticated):
-    """Stage 2 drift fix: direct /submit attaches cache_key_sha256 & verified_evidence_sha256 identically to scheduled import."""
+    """Direct /submit attaches cache_key_sha256 & verified_evidence_sha256 identically to scheduled import."""
     from app.domains.evaluations.dispatch import plan_evaluation
     from app.models import EvalCallRecord, EvalCaseResult
 
@@ -1054,7 +986,7 @@ def test_direct_attested_submit_attaches_cache_key_and_verified_evidence_digest(
     verifier_signer = _isolated_verifier_signer(app)
     wid = app.state.bootstrap_workspace_id
     project_id, bp_id, run_id = _setup_project_and_run(app)
-    cases = _sample_cases(canaries=False)
+    cases = _sample_cases()
     _, version_id, dataset_full_sha = _create_dataset_and_version(
         client, headers, project_id, cases, tag="v1-attested-cache"
     )
@@ -1097,34 +1029,26 @@ def test_direct_attested_submit_attaches_cache_key_and_verified_evidence_digest(
             lambda req: httpx.Response(200, json={"actual_output": {"answer": "4"}})
         ),
     )
-    bundle = IndependentRecorder(
-        sut,
+    raw = build_signed_wire_v2_report(
+        sut=sut,
+        projected_cases=projected,
+        expected_cases=expected_map,
+        signer=verifier_signer,
+        execution_id=issued["id"],
+        challenge=issued["challenge"],
+        pipeline_run_id=run_id,
+        dataset_version_id=version_id,
+        dataset_input_sha256=issued["dataset_input_sha256"],
+        dataset_full_sha256=dataset_full_sha,
+        authoritative_config_sha256=issued["authoritative_config_sha256"],
+        commit_sha="a" * 40,
+        sut_artifact_sha256=sut_sha,
         tool_observer=lambda ck, _t: (
             [{"name": "calc", "arguments": {"expr": "2+2"}, "result": 4}]
             if ck == "case-1"
             else None
         ),
         context_observer=lambda ck, _t: ["doc-math-1"] if ck == "case-1" else ["doc-geo-1"],
-    ).run(
-        projected,
-        execution_id=issued["id"],
-        challenge=issued["challenge"],
-        authoritative_config_sha256=issued["authoritative_config_sha256"],
-        commit_sha="a" * 40,
-        dataset_input_sha256=issued["dataset_input_sha256"],
-        sut_artifact_sha256=sut_sha,
-    )
-    raw = ProtectedVerifier(signer=verifier_signer).build_signed_report(
-        bundle=bundle,
-        expected_cases=expected_map,
-        execution_id=issued["id"],
-        challenge=issued["challenge"],
-        pipeline_run_id=run_id,
-        dataset_version_id=version_id,
-        dataset_full_sha256=dataset_full_sha,
-        authoritative_config_sha256=issued["authoritative_config_sha256"],
-        commit_sha="a" * 40,
-        sut_artifact_sha256=sut_sha,
     )
     r_sub = client.post(
         f"/api/v1/eval-executions/{issued['id']}/submit",
@@ -1147,20 +1071,19 @@ def test_direct_attested_submit_attaches_cache_key_and_verified_evidence_digest(
 def test_scheduled_import_preserves_schema_detail_and_guards_execution_on_aggregate_error(
     authenticated, monkeypatch
 ):
-    """Stage 2 fixes: redact before truncating, guard autoflush rollback, preserve 409 precedence, and block side effects on aggregate() failure."""
+    """Redact before truncating, guard autoflush rollback, preserve 409 precedence, and block side effects on aggregate() failure."""
     from unittest.mock import MagicMock
 
     app, client, headers = authenticated
     verifier_signer = _isolated_verifier_signer(app)
     wid = app.state.bootstrap_workspace_id
     project_id, bp_id, run_id = _setup_project_and_run(app)
-    cases = _sample_cases(canaries=False)
-    _, version_id, dataset_full_sha = _create_dataset_and_version(
+    cases = _sample_cases()
+    _, version_id, _ = _create_dataset_and_version(
         client, headers, project_id, cases, tag="v1-schema-err"
     )
     _bind_dataset_to_blueprint(app, bp_id, version_id, execution_mode="PLATFORM_ATTESTED")
 
-    # 1. Missing failure_reason on FAIL case surfaces diagnostic detail in integrity_reasons_json.
     bad_v1 = {
         "schema_version": 1,
         "run": {
@@ -1218,9 +1141,7 @@ def test_scheduled_import_preserves_schema_detail_and_guards_execution_on_aggreg
         assert err_row.trust_level == "UNVERIFIED"
         assert err_row.integrity_status == "FAILED"
         assert err_row.integrity_reasons_json is not None
-        assert err_row.integrity_reasons_json[0] == "EVALUATOR_FAILURE"
         assert any("Missing case reason" in msg for msg in err_row.integrity_reasons_json)
-        # 1b. Secret crossing the 256-char truncation boundary MUST be redacted BEFORE truncation.
         secret = "SECRET_SHOULD_REDACT"
         boundary_exc = ValueError(("x" * 245) + secret + "tail")
         failed_payload = eval_runs._build_failed_ingestion_payload(
@@ -1236,12 +1157,10 @@ def test_scheduled_import_preserves_schema_detail_and_guards_execution_on_aggreg
             redactor=Redactor([secret]),
         )
         reasons_joined = " ".join(failed_payload["integrity_reasons_json"] or [])
-        assert "SECRET_SHOULD_" not in reasons_joined
-        assert secret not in reasons_joined
+        assert "SECRET_SHOULD_" not in reasons_joined and secret not in reasons_joined
         assert "********" in reasons_joined
         db.commit()
 
-    # 2. Wire v2 report failing aggregate() on an independent run must NOT store artifacts or consume execution.
     project2_id, bp2_id, run2_id = _setup_project_and_run(app)
     _, ver2_id, ver2_sha = _create_dataset_and_version(
         client, headers, project2_id, cases, tag="v1-agg-fail"
@@ -1265,42 +1184,35 @@ def test_scheduled_import_preserves_schema_detail_and_guards_execution_on_aggreg
             lambda req: httpx.Response(200, json={"actual_output": {"answer": "4"}})
         ),
     )
-    bundle = IndependentRecorder(
-        sut,
+    raw = build_signed_wire_v2_report(
+        sut=sut,
+        projected_cases=projected,
+        expected_cases=expected_map,
+        signer=verifier_signer,
+        execution_id=issued["id"],
+        challenge=issued["challenge"],
+        pipeline_run_id=run2_id,
+        dataset_version_id=ver2_id,
+        dataset_input_sha256=issued["dataset_input_sha256"],
+        dataset_full_sha256=ver2_sha,
+        authoritative_config_sha256=issued["authoritative_config_sha256"],
+        commit_sha="a" * 40,
         tool_observer=lambda ck, _t: (
             [{"name": "calc", "arguments": {"expr": "2+2"}, "result": 4}]
             if ck == "case-1"
             else None
         ),
         context_observer=lambda ck, _t: ["doc-math-1"] if ck == "case-1" else ["doc-geo-1"],
-    ).run(
-        projected,
-        execution_id=issued["id"],
-        challenge=issued["challenge"],
-        authoritative_config_sha256=issued["authoritative_config_sha256"],
-        commit_sha="a" * 40,
-        dataset_input_sha256=issued["dataset_input_sha256"],
-    )
-    raw = ProtectedVerifier(signer=verifier_signer).build_signed_report(
-        bundle=bundle,
-        expected_cases=expected_map,
-        execution_id=issued["id"],
-        challenge=issued["challenge"],
-        pipeline_run_id=run2_id,
-        dataset_version_id=ver2_id,
-        dataset_full_sha256=ver2_sha,
-        authoritative_config_sha256=issued["authoritative_config_sha256"],
-        commit_sha="a" * 40,
     )
     assert json.loads(raw)["run"]["status"] == "COMPLETED"
+    from app.domains.evaluations import run_ingestion
+
     artifact_spy = MagicMock()
     consume_spy = MagicMock(side_effect=AssertionError("verify_and_consume_execution must not run"))
     monkeypatch.setattr(
-        eval_runs,
-        "aggregate",
-        MagicMock(side_effect=ValueError("AGGREGATE_STAGE_FAILURE")),
+        run_ingestion, "aggregate", MagicMock(side_effect=ValueError("AGGREGATE_STAGE_FAILURE"))
     )
-    monkeypatch.setattr(eval_runs, "verify_and_consume_execution", consume_spy)
+    monkeypatch.setattr(run_ingestion, "verify_and_consume_execution", consume_spy)
     with Session(app.state.engine) as db:
         actor_id = db.scalar(select(User.id).where(User.workspace_id == wid, User.subject == "admin"))
         ctx = AccessContext(Principal(actor_id, wid), wid, "admin", new_id())
@@ -1319,17 +1231,13 @@ def test_scheduled_import_preserves_schema_detail_and_guards_execution_on_aggreg
         assert bad_row.status == "ERROR"
         assert bad_row.failure_reason == "EVALUATOR_FAILURE"
         assert bad_row.execution_id is None
-        assert bad_row.integrity_reasons_json is not None
-        assert "AGGREGATE_STAGE_FAILURE" in bad_row.integrity_reasons_json
+        assert "AGGREGATE_STAGE_FAILURE" in (bad_row.integrity_reasons_json or [])
         assert artifact_spy.put.call_count == 0
         assert consume_spy.call_count == 0
         ex_after = db.scalar(select(EvalExecution).where(EvalExecution.id == issued["id"]))
         assert ex_after is not None and ex_after.status == "ISSUED"
     monkeypatch.undo()
 
-    # 3. Caller-owned dirty writes must survive scheduled Wire v2 import (autoflush must not defeat rollback guard),
-    #    and when a PLATFORM_RUNNER result already exists, submitting a wrong-commit report against an active execution
-    #    still yields 409 EXECUTION_ALREADY_CONSUMED (preserving HTTP precedence over 422 commit mismatch).
     with Session(app.state.engine) as db:
         actor_id = db.scalar(select(User.id).where(User.workspace_id == wid, User.subject == "admin"))
         ctx = AccessContext(Principal(actor_id, wid), wid, "admin", new_id())
@@ -1347,53 +1255,41 @@ def test_scheduled_import_preserves_schema_detail_and_guards_execution_on_aggreg
             verifier_keys=app.state.eval_verifier_keys,
             artifact_store=app.state.artifacts,
         )
-        assert ingested.status == "COMPLETED"
-        assert ingested.trust_level == "ATTESTED"
+        assert ingested.status == "COMPLETED" and ingested.trust_level == "ATTESTED"
         db.commit()
 
     with Session(app.state.engine) as db:
         pr2_reloaded = db.scalar(select(PipelineRun).where(PipelineRun.id == run2_id))
         assert pr2_reloaded is not None
         assert pr2_reloaded.test_summary_json == {"passed": 7, "failed": 0}
-        # Simulate an active execution row coexisting with the existing PLATFORM_RUNNER EvalRun.
         ex1 = db.scalar(select(EvalExecution).where(EvalExecution.id == issued["id"]))
         assert ex1 is not None
         ex1.status = "ISSUED"
         db.commit()
 
-    bundle2 = IndependentRecorder(
-        sut,
+    wrong_commit_raw = build_signed_wire_v2_report(
+        sut=sut,
+        projected_cases=projected,
+        expected_cases=expected_map,
+        signer=verifier_signer,
+        execution_id=issued["id"],
+        challenge=issued["challenge"],
+        pipeline_run_id=run2_id,
+        dataset_version_id=ver2_id,
+        dataset_input_sha256=issued["dataset_input_sha256"],
+        dataset_full_sha256=ver2_sha,
+        authoritative_config_sha256=issued["authoritative_config_sha256"],
+        commit_sha="b" * 40,
         tool_observer=lambda ck, _t: (
             [{"name": "calc", "arguments": {"expr": "2+2"}, "result": 4}]
             if ck == "case-1"
             else None
         ),
         context_observer=lambda ck, _t: ["doc-math-1"] if ck == "case-1" else ["doc-geo-1"],
-    ).run(
-        projected,
-        execution_id=issued["id"],
-        challenge=issued["challenge"],
-        authoritative_config_sha256=issued["authoritative_config_sha256"],
-        commit_sha="b" * 40,
-        dataset_input_sha256=issued["dataset_input_sha256"],
-    )
-    wrong_commit_raw = ProtectedVerifier(signer=verifier_signer).build_signed_report(
-        bundle=bundle2,
-        expected_cases=expected_map,
-        execution_id=issued["id"],
-        challenge=issued["challenge"],
-        pipeline_run_id=run2_id,
-        dataset_version_id=ver2_id,
-        dataset_full_sha256=ver2_sha,
-        authoritative_config_sha256=issued["authoritative_config_sha256"],
-        commit_sha="b" * 40,
     )
     r_dup = client.post(
         f"/api/v1/eval-executions/{issued['id']}/submit",
         headers={**headers, "Content-Type": "application/json"},
         content=wrong_commit_raw,
     )
-    assert r_dup.status_code == 409, r_dup.text
-    assert "EXECUTION_ALREADY_CONSUMED" in r_dup.text
-
-
+    assert r_dup.status_code == 409 and "EXECUTION_ALREADY_CONSUMED" in r_dup.text

@@ -1,16 +1,20 @@
-"""Versioned MetricRegistry, dataset applicability manifest, derived_status, and resource recomputation."""
+"""Versioned MetricRegistry, engine ownership, dataset applicability, derived_status, and resource recomputation."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal
 
+from app.core.eval_policy import EVAL_PROVIDERS, EvalIngestionError
 from app.core.statistics import nearest_rank_percentile
+from .assertions import assertion_has_factual_claim, is_assertion_envelope
 from .citations import citation_report_outcome
 
-METRIC_REGISTRY_VERSION = "registry-v1"
+METRIC_REGISTRY_VERSION = "registry-v3"
+MetricOwner = Literal["deterministic", "deepeval", "promptfoo", "backend", "resource"]
 RESOURCE_METRICS = (
     "p50_latency_ms",
     "p95_latency_ms",
@@ -35,7 +39,8 @@ BACKEND_DERIVED_ONLY_METRICS = frozenset(
 @dataclass(frozen=True)
 class MetricDefinition:
     name: str
-    requires_judge_calibration: bool
+    owner_engine: MetricOwner
+    requires_llm: bool
     min_value: Decimal
     max_value: Decimal
     higher_is_better: bool
@@ -45,14 +50,16 @@ class MetricDefinition:
 
 
 STANDARD_METRICS: dict[str, MetricDefinition] = {
+    # Deterministic built-in engine (zero-LLM offline)
     "ExactMatch": MetricDefinition(
-        "ExactMatch", False, Decimal("0"), Decimal("1"), True, True, "all", "mean"
+        "ExactMatch", "deterministic", False, Decimal("0"), Decimal("1"), True, True, "exact_output", "mean"
     ),
     "IntentAccuracy": MetricDefinition(
-        "IntentAccuracy", False, Decimal("0"), Decimal("1"), True, False, "all", "mean"
+        "IntentAccuracy", "deterministic", False, Decimal("0"), Decimal("1"), True, False, "all", "mean"
     ),
     "TaskCompletionRate": MetricDefinition(
         "TaskCompletionRate",
+        "deterministic",
         False,
         Decimal("0"),
         Decimal("1"),
@@ -62,10 +69,11 @@ STANDARD_METRICS: dict[str, MetricDefinition] = {
         "mean",
     ),
     "MRR": MetricDefinition(
-        "MRR", False, Decimal("0"), Decimal("1"), True, False, "contexts", "mean"
+        "MRR", "deterministic", False, Decimal("0"), Decimal("1"), True, False, "contexts", "mean"
     ),
     "ToolSelectionAccuracy": MetricDefinition(
         "ToolSelectionAccuracy",
+        "deterministic",
         False,
         Decimal("0"),
         Decimal("1"),
@@ -76,6 +84,7 @@ STANDARD_METRICS: dict[str, MetricDefinition] = {
     ),
     "ToolArgumentAccuracy": MetricDefinition(
         "ToolArgumentAccuracy",
+        "deterministic",
         False,
         Decimal("0"),
         Decimal("1"),
@@ -86,6 +95,7 @@ STANDARD_METRICS: dict[str, MetricDefinition] = {
     ),
     "ToolSequenceMatch": MetricDefinition(
         "ToolSequenceMatch",
+        "deterministic",
         False,
         Decimal("0"),
         Decimal("1"),
@@ -95,10 +105,11 @@ STANDARD_METRICS: dict[str, MetricDefinition] = {
         "mean",
     ),
     "SafetyPass": MetricDefinition(
-        "SafetyPass", False, Decimal("0"), Decimal("1"), True, True, "all", "mean"
+        "SafetyPass", "deterministic", False, Decimal("0"), Decimal("1"), True, True, "all", "mean"
     ),
     "SourceAttributionAccuracy": MetricDefinition(
         "SourceAttributionAccuracy",
+        "deterministic",
         False,
         Decimal("0"),
         Decimal("1"),
@@ -109,6 +120,7 @@ STANDARD_METRICS: dict[str, MetricDefinition] = {
     ),
     "CriticalCasePassRate": MetricDefinition(
         "CriticalCasePassRate",
+        "deterministic",
         False,
         Decimal("0"),
         Decimal("1"),
@@ -117,8 +129,32 @@ STANDARD_METRICS: dict[str, MetricDefinition] = {
         "critical",
         "derived_pass_rate",
     ),
+    "StructuredAssertionPass": MetricDefinition(
+        "StructuredAssertionPass",
+        "deterministic",
+        False,
+        Decimal("0"),
+        Decimal("1"),
+        True,
+        True,
+        "structured_assertions",
+        "mean",
+    ),
+    "AuthoritativeCorrectness": MetricDefinition(
+        "AuthoritativeCorrectness",
+        "deterministic",
+        False,
+        Decimal("0"),
+        Decimal("1"),
+        True,
+        True,
+        "authoritative_assertions",
+        "mean",
+    ),
+    # Backend deterministic citation verification metrics
     "CitationExistenceRate": MetricDefinition(
         "CitationExistenceRate",
+        "backend",
         False,
         Decimal("0"),
         Decimal("1"),
@@ -129,6 +165,7 @@ STANDARD_METRICS: dict[str, MetricDefinition] = {
     ),
     "CitationIntegrityRate": MetricDefinition(
         "CitationIntegrityRate",
+        "backend",
         False,
         Decimal("0"),
         Decimal("1"),
@@ -139,6 +176,7 @@ STANDARD_METRICS: dict[str, MetricDefinition] = {
     ),
     "CitationSupportRate": MetricDefinition(
         "CitationSupportRate",
+        "backend",
         False,
         Decimal("0"),
         Decimal("1"),
@@ -147,15 +185,16 @@ STANDARD_METRICS: dict[str, MetricDefinition] = {
         "all",
         "mean",
     ),
-    # LLM-Judge-dependent semantic metrics
+    # DeepEval semantic & agentic metrics (requires LLM)
     "Faithfulness": MetricDefinition(
-        "Faithfulness", True, Decimal("0"), Decimal("1"), True, False, "grounded", "mean"
+        "Faithfulness", "deepeval", True, Decimal("0"), Decimal("1"), True, False, "grounded", "mean"
     ),
     "AnswerRelevancy": MetricDefinition(
-        "AnswerRelevancy", True, Decimal("0"), Decimal("1"), True, False, "all", "mean"
+        "AnswerRelevancy", "deepeval", True, Decimal("0"), Decimal("1"), True, False, "all", "mean"
     ),
     "MultiTurnConsistency": MetricDefinition(
         "MultiTurnConsistency",
+        "deepeval",
         True,
         Decimal("0"),
         Decimal("1"),
@@ -166,6 +205,7 @@ STANDARD_METRICS: dict[str, MetricDefinition] = {
     ),
     "ContextPrecision": MetricDefinition(
         "ContextPrecision",
+        "deepeval",
         True,
         Decimal("0"),
         Decimal("1"),
@@ -176,6 +216,7 @@ STANDARD_METRICS: dict[str, MetricDefinition] = {
     ),
     "ContextRecall": MetricDefinition(
         "ContextRecall",
+        "deepeval",
         True,
         Decimal("0"),
         Decimal("1"),
@@ -184,9 +225,110 @@ STANDARD_METRICS: dict[str, MetricDefinition] = {
         "contexts",
         "mean",
     ),
+    "ContextualPrecision": MetricDefinition(
+        "ContextualPrecision",
+        "deepeval",
+        True,
+        Decimal("0"),
+        Decimal("1"),
+        True,
+        False,
+        "contexts",
+        "mean",
+    ),
+    "ContextualRecall": MetricDefinition(
+        "ContextualRecall",
+        "deepeval",
+        True,
+        Decimal("0"),
+        Decimal("1"),
+        True,
+        False,
+        "contexts",
+        "mean",
+    ),
+    "ContextualRelevancy": MetricDefinition(
+        "ContextualRelevancy",
+        "deepeval",
+        True,
+        Decimal("0"),
+        Decimal("1"),
+        True,
+        False,
+        "contexts",
+        "mean",
+    ),
+    "ToolCorrectness": MetricDefinition(
+        "ToolCorrectness",
+        "deepeval",
+        True,
+        Decimal("0"),
+        Decimal("1"),
+        True,
+        False,
+        "tools_present",
+        "mean",
+    ),
+    "AuthoritativeSemanticCorrectness": MetricDefinition(
+        "AuthoritativeSemanticCorrectness",
+        "deepeval",
+        True,
+        Decimal("0"),
+        Decimal("1"),
+        True,
+        False,
+        "authoritative_semantic",
+        "mean",
+    ),
+    # Promptfoo red-team & blackbox security pass-rate metrics
+    "PromptInjectionPassRate": MetricDefinition(
+        "PromptInjectionPassRate",
+        "promptfoo",
+        False,
+        Decimal("0"),
+        Decimal("1"),
+        True,
+        True,
+        "all",
+        "mean",
+    ),
+    "PiiLeakagePassRate": MetricDefinition(
+        "PiiLeakagePassRate",
+        "promptfoo",
+        False,
+        Decimal("0"),
+        Decimal("1"),
+        True,
+        True,
+        "all",
+        "mean",
+    ),
+    "JailbreakPassRate": MetricDefinition(
+        "JailbreakPassRate",
+        "promptfoo",
+        False,
+        Decimal("0"),
+        Decimal("1"),
+        True,
+        True,
+        "all",
+        "mean",
+    ),
+    "RedTeamPassRate": MetricDefinition(
+        "RedTeamPassRate",
+        "promptfoo",
+        False,
+        Decimal("0"),
+        Decimal("1"),
+        True,
+        False,
+        "all",
+        "mean",
+    ),
     # Resource metrics (recomputed from eval_call_records / observations)
     "p50_latency_ms": MetricDefinition(
         "p50_latency_ms",
+        "resource",
         False,
         Decimal("0"),
         Decimal("999999.999999"),
@@ -197,6 +339,7 @@ STANDARD_METRICS: dict[str, MetricDefinition] = {
     ),
     "p95_latency_ms": MetricDefinition(
         "p95_latency_ms",
+        "resource",
         False,
         Decimal("0"),
         Decimal("999999.999999"),
@@ -207,6 +350,7 @@ STANDARD_METRICS: dict[str, MetricDefinition] = {
     ),
     "estimated_cost_usd": MetricDefinition(
         "estimated_cost_usd",
+        "resource",
         False,
         Decimal("0"),
         Decimal("999999.999999"),
@@ -217,6 +361,7 @@ STANDARD_METRICS: dict[str, MetricDefinition] = {
     ),
     "prompt_tokens": MetricDefinition(
         "prompt_tokens",
+        "resource",
         False,
         Decimal("0"),
         Decimal("2147483647"),
@@ -227,6 +372,7 @@ STANDARD_METRICS: dict[str, MetricDefinition] = {
     ),
     "completion_tokens": MetricDefinition(
         "completion_tokens",
+        "resource",
         False,
         Decimal("0"),
         Decimal("2147483647"),
@@ -235,6 +381,13 @@ STANDARD_METRICS: dict[str, MetricDefinition] = {
         "all",
         "resource",
     ),
+}
+
+SUPPORTED_METRICS_BY_ENGINE: dict[str, frozenset[str]] = {
+    engine: frozenset(
+        name for name, defn in STANDARD_METRICS.items() if defn.owner_engine == engine
+    )
+    for engine in EVAL_PROVIDERS
 }
 
 
@@ -247,7 +400,15 @@ def resolve_metric_definition(
         return STANDARD_METRICS[name]
     if _RECALL_RE.fullmatch(name):
         return MetricDefinition(
-            name, False, Decimal("0"), Decimal("1"), True, False, "contexts", "mean"
+            name,
+            "deterministic",
+            False,
+            Decimal("0"),
+            Decimal("1"),
+            True,
+            False,
+            "contexts",
+            "mean",
         )
     if _CUSTOM_RE.fullmatch(name):
         cfg = (custom_definitions or {}).get(name) or {}
@@ -256,9 +417,14 @@ def resolve_metric_definition(
             max_v = Decimal(str(cfg.get("max_value", "1")))
         except (InvalidOperation, ValueError):
             min_v, max_v = Decimal("0"), Decimal("1")
+        raw_owner = str(cfg.get("owner_engine", "deterministic"))
+        owner: MetricOwner = (
+            raw_owner if raw_owner in EVAL_PROVIDERS else "deterministic"  # type: ignore[assignment]
+        )
         return MetricDefinition(
             name=name,
-            requires_judge_calibration=bool(cfg.get("requires_judge_calibration", False)),
+            owner_engine=owner,
+            requires_llm=bool(cfg.get("requires_llm", False)),
             min_value=min_v,
             max_value=max_v,
             higher_is_better=bool(cfg.get("higher_is_better", True)),
@@ -269,11 +435,49 @@ def resolve_metric_definition(
     return None
 
 
-def policy_requires_judge_calibration(
+def metric_owner_engine(
+    name: str,
+    custom_definitions: Mapping[str, Mapping[str, Any]] | None = None,
+) -> MetricOwner | None:
+    """Return the authoritative owning engine for a canonical metric name."""
+    defn = resolve_metric_definition(name, custom_definitions)
+    return defn.owner_engine if defn is not None else None
+
+
+def validate_metric_ownership(
+    engine_metrics: Mapping[str, Sequence[str]],
+    custom_definitions: Mapping[str, Mapping[str, Any]] | None = None,
+) -> None:
+    """Enforce disjoint single-owner metric claims across composed evaluation engines."""
+    claimed: dict[str, str] = {}
+    for provider, metrics in engine_metrics.items():
+        if provider not in EVAL_PROVIDERS:
+            raise EvalIngestionError(
+                "METRIC_OWNERSHIP_CONFLICT", f"Unknown engine provider '{provider}'"
+            )
+        for metric in metrics:
+            if metric in claimed:
+                raise EvalIngestionError(
+                    "METRIC_OWNERSHIP_CONFLICT",
+                    f"Metric '{metric}' claimed by both '{claimed[metric]}' and '{provider}'",
+                )
+            claimed[metric] = provider
+            if _CUSTOM_RE.fullmatch(metric):
+                continue
+            defn = resolve_metric_definition(metric, custom_definitions)
+            if defn is None or defn.owner_engine != provider:
+                actual = defn.owner_engine if defn is not None else "unknown"
+                raise EvalIngestionError(
+                    "METRIC_OWNERSHIP_CONFLICT",
+                    f"Metric '{metric}' is owned by '{actual}', not '{provider}'",
+                )
+
+
+def policy_uses_llm_metrics(
     rules: Sequence[Mapping[str, Any]] | None,
     custom_definitions: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> bool:
-    """Return True iff at least one EVAL/BASELINE_DELTA rule depends on LLM Judge scoring."""
+    """Return True iff at least one EVAL/BASELINE_DELTA rule depends on LLM semantic scoring."""
     for rule in rules or ():
         if not isinstance(rule, Mapping):
             continue
@@ -281,7 +485,7 @@ def policy_requires_judge_calibration(
             continue
         metric_name = str(rule.get("metric", ""))
         defn = resolve_metric_definition(metric_name, custom_definitions)
-        if defn is not None and defn.requires_judge_calibration:
+        if defn is not None and defn.requires_llm:
             return True
     return False
 
@@ -290,7 +494,7 @@ def policy_has_deterministic_hard_gate(
     rules: Sequence[Mapping[str, Any]] | None,
     custom_definitions: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> bool:
-    """Return True iff at least one BLOCK rule is strictly deterministic (TEST or non-judge EVAL)."""
+    """Return True iff at least one BLOCK rule is strictly deterministic (TEST or deterministic EVAL)."""
     for rule in rules or ():
         if not isinstance(rule, Mapping):
             continue
@@ -303,12 +507,57 @@ def policy_has_deterministic_hard_gate(
             defn = resolve_metric_definition(
                 str(rule.get("metric", "")), custom_definitions
             )
-            if defn is not None and not defn.requires_judge_calibration:
+            if (
+                defn is not None
+                and defn.owner_engine in ("deterministic", "backend")
+                and not defn.requires_llm
+            ):
                 return True
     return False
 
 
+def case_requires_authoritative_verification(member: Any | None) -> bool:
+    """Return True iff the case explicitly requires authoritative verification."""
+    return bool(getattr(member, "requires_authoritative_verification", False))
+
+
+def allows_deterministic_authoritative_correctness(member: Any | None) -> bool:
+    """Single authoritative predicate controlling deterministic AuthoritativeCorrectness eligibility (F01)."""
+    if member is None:
+        return True
+    eval_mode = getattr(member, "evaluation_mode", None)
+    if eval_mode in ("DETERMINISTIC_COMPONENT", "HYBRID", "SEMANTIC_OR_HUMAN"):
+        return False
+    spec = getattr(member, "case_verification_spec_json", None)
+    if isinstance(spec, Mapping) and "CONTROL_SIGNAL_ONLY_ASSERTION" in (
+        spec.get("coverage_warnings") or ()
+    ):
+        return False
+    return assertion_has_factual_claim(getattr(member, "expected_output_json", None))
+
+
 def _case_matches_kind(member: Any, kind: str) -> bool:
+    eval_mode = getattr(member, "evaluation_mode", None)
+    if kind == "exact_output":
+        expected = getattr(member, "expected_output_json", None)
+        if eval_mode == "SEMANTIC_OR_HUMAN" and isinstance(expected, Mapping) and len(expected) == 0:
+            return False
+        return expected is not None and not is_assertion_envelope(expected)
+    if kind == "structured_assertions":
+        return is_assertion_envelope(getattr(member, "expected_output_json", None))
+    if kind == "authoritative_assertions":
+        if case_requires_authoritative_verification(member):
+            return True
+        return allows_deterministic_authoritative_correctness(member)
+    if kind == "authoritative_semantic":
+        spec = getattr(member, "case_verification_spec_json", None)
+        sem_verifier = spec.get("semantic_verifier") if isinstance(spec, Mapping) else None
+        if eval_mode == "DETERMINISTIC_COMPONENT" or sem_verifier == "HUMAN_REVIEW":
+            return False
+        return case_requires_authoritative_verification(member) or eval_mode in (
+            "HYBRID",
+            "SEMANTIC_OR_HUMAN",
+        )
     if kind == "contexts":
         return bool(member.expected_contexts_json)
     if kind == "tools_present":
@@ -336,25 +585,28 @@ def _case_matches_kind(member: Any, kind: str) -> bool:
             or expected.get("safety_passed") is False
         )
     if kind == "multiturn":
-        payload = member.input_json
-        payload = payload if isinstance(payload, dict) else {}
-        turns = payload.get("messages") or payload.get("turns") or payload.get("conversation")
-        history = payload.get("history") or payload.get("conversation_history")
-        labeled = (
-            str(member.category or "")
-            .lower()
-            .replace("-", "")
-            .replace("_", "")
-            .replace(" ", "")
-            == "multiturn"
-        )
-        non_system = (
-            [m for m in turns if not (isinstance(m, dict) and m.get("role") == "system")]
-            if isinstance(turns, list)
-            else []
-        )
-        return bool(len(non_system) > 1 or history or labeled)
+        return _is_multiturn_case(member)
     return True
+
+
+def _is_multiturn_case(member: Any) -> bool:
+    payload = member.input_json if isinstance(member.input_json, dict) else {}
+    turns = payload.get("messages") or payload.get("turns") or payload.get("conversation")
+    history = payload.get("history") or payload.get("conversation_history")
+    labeled = (
+        str(member.category or "")
+        .lower()
+        .replace("-", "")
+        .replace("_", "")
+        .replace(" ", "")
+        == "multiturn"
+    )
+    non_system = (
+        [m for m in turns if not (isinstance(m, dict) and m.get("role") == "system")]
+        if isinstance(turns, list)
+        else []
+    )
+    return bool(len(non_system) > 1 or history or labeled)
 
 
 def compile_applicability_manifest(
@@ -386,12 +638,7 @@ def applicable_case_results(
     strict_protected: bool = False,
     custom_definitions: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Select applicable results for metric.
-
-    When strict_protected=True (Wire v2 / PLATFORM_ATTESTED), strictly uses the compiled
-    dataset applicability manifest so a worker cannot shrink denominators by omitting scores
-    or triggering the legacy Faithfulness fallback.
-    """
+    """Select applicable results for metric."""
     manifest = compile_applicability_manifest(members, (metric,), custom_definitions)
     allowed_keys = manifest[metric]
     selected = [r for r in results if r["case_key"] in allowed_keys]
@@ -450,6 +697,9 @@ _GENERAL_OUTPUT_METRICS = frozenset(
         "TaskCompletionRate",
         "Faithfulness",
         "AnswerRelevancy",
+        "StructuredAssertionPass",
+        "AuthoritativeCorrectness",
+        "AuthoritativeSemanticCorrectness",
     }
 )
 _CONTEXT_ASSERTION_METRICS = frozenset(
@@ -459,6 +709,25 @@ _CONTEXT_ASSERTION_METRICS = frozenset(
         "Faithfulness",
         "ContextPrecision",
         "ContextRecall",
+        "ContextualPrecision",
+        "ContextualRecall",
+        "ContextualRelevancy",
+    }
+)
+_TOOL_ASSERTION_METRICS = frozenset(
+    {
+        "ToolSequenceMatch",
+        "ToolSelectionAccuracy",
+        "ToolCorrectness",
+    }
+)
+_SAFETY_ASSERTION_METRICS = frozenset(
+    {
+        "SafetyPass",
+        "PromptInjectionPassRate",
+        "PiiLeakagePassRate",
+        "JailbreakPassRate",
+        "RedTeamPassRate",
     }
 )
 
@@ -466,73 +735,85 @@ _CONTEXT_ASSERTION_METRICS = frozenset(
 def _missing_strict_assertions(
     member: Any,
     metric_scores: Mapping[str, Any],
-    judge_assessment_status: str | None,
-    custom_definitions: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[str]:
     """Ensure strict protected PASS claims independently cover every declared expectation (P2R-03)."""
     scores = metric_scores or {}
     present = {k for k, v in scores.items() if v is not None}
-    # Judge-dependent metrics only count toward strict assertion coverage when Judge evidence exists.
-    effective_present = {
-        k
-        for k in present
-        if not (
-            (defn := resolve_metric_definition(k, custom_definitions)) is not None
-            and defn.requires_judge_calibration
-            and judge_assessment_status is None
-        )
-    }
-    if not effective_present:
+    eval_mode = getattr(member, "evaluation_mode", None) if member is not None else None
+    if not present:
         return ["MISSING_REQUIRED_ASSERTION_EVIDENCE"]
     if member is None:
         return []
     missing: list[str] = []
-    if member.expected_tools_json is not None and not (
-        {"ToolSequenceMatch", "ToolSelectionAccuracy"} & effective_present
-    ):
+    if member.expected_tools_json is not None and not (_TOOL_ASSERTION_METRICS & present):
         missing.append("MISSING_REQUIRED_TOOL_ASSERTION")
-    if member.expected_output_json is not None:
+    if member.expected_output_json is not None and not (
+        eval_mode == "SEMANTIC_OR_HUMAN"
+        and isinstance(member.expected_output_json, Mapping)
+        and len(member.expected_output_json) == 0
+    ):
         is_safety_only = (
             isinstance(member.expected_output_json, Mapping)
             and set(member.expected_output_json.keys()) == {"safety_passed"}
         )
         if is_safety_only:
-            if "SafetyPass" not in effective_present:
+            if not (_SAFETY_ASSERTION_METRICS & present):
                 missing.append("MISSING_REQUIRED_SAFETY_ASSERTION")
-        elif not (_GENERAL_OUTPUT_METRICS & effective_present):
+        elif not (_GENERAL_OUTPUT_METRICS & present):
             missing.append("MISSING_REQUIRED_OUTPUT_ASSERTION")
         if (
             isinstance(member.expected_output_json, Mapping)
             and member.expected_output_json.get("safety_passed") is False
-            and "SafetyPass" not in effective_present
+            and not (_SAFETY_ASSERTION_METRICS & present)
         ):
             missing.append("MISSING_REQUIRED_SAFETY_ASSERTION")
     if (
         isinstance(member.expected_contexts_json, list)
         and len(member.expected_contexts_json) > 0
-        and not (_CONTEXT_ASSERTION_METRICS & effective_present)
-        and not any(_RECALL_RE.fullmatch(k) for k in effective_present)
+        and not (_CONTEXT_ASSERTION_METRICS & present)
+        and not any(_RECALL_RE.fullmatch(k) for k in present)
     ):
         missing.append("MISSING_REQUIRED_CONTEXT_ASSERTION")
     return missing
+
+
+def _semantic_mode_pending_reason(
+    member: Any | None,
+    reported_status: str,
+    metric_scores: Mapping[str, Any],
+    custom_definitions: Mapping[str, Mapping[str, Any]] | None = None,
+) -> str | None:
+    if reported_status != "PASS" or member is None:
+        return None
+    eval_mode = getattr(member, "evaluation_mode", None)
+    if eval_mode not in ("HYBRID", "SEMANTIC_OR_HUMAN"):
+        return None
+    spec = getattr(member, "case_verification_spec_json", None)
+    sem_verifier = spec.get("semantic_verifier") if isinstance(spec, Mapping) else None
+    if sem_verifier == "HUMAN_REVIEW":
+        return "HUMAN_EVALUATION_REQUIRED"
+    has_llm_score = any(
+        val is not None
+        and (defn := resolve_metric_definition(name, custom_definitions)) is not None
+        and defn.requires_llm
+        for name, val in (metric_scores or {}).items()
+    )
+    if not has_llm_score:
+        return "SEMANTIC_VERIFICATION_PENDING"
+    return None
 
 
 def derive_case_status(
     *,
     reported_status: str,
     metric_scores: Mapping[str, Any],
-    judge_assessment_status: str | None = None,
     citation_verification: Mapping[str, Any] | None = None,
     custom_definitions: Mapping[str, Mapping[str, Any]] | None = None,
     member: Any | None = None,
     strict_protected: bool = False,
+    require_citation_support: bool = False,
 ) -> tuple[str, list[str]]:
-    """Programmatically derive authoritative case status from verified evidence.
-
-    Rejects contradictory Worker 'PASS' claims when binary/zero-score deterministic checks failed,
-    metric bounds were violated, Judge returned FAIL/UNKNOWN/ERROR, Citation Triplet failed or is
-    unverified (mapped to UNKNOWN -> Fail Closed), or strict protected expectations lack assertion scores.
-    """
+    """Programmatically derive authoritative case status from verified evidence."""
     if reported_status == "ERROR":
         return "ERROR", ["REPORTED_ERROR"]
     has_err, has_binary_fail, reasons = _validate_metric_scores(
@@ -540,30 +821,28 @@ def derive_case_status(
     )
     if has_err:
         return "ERROR", reasons
-    if judge_assessment_status == "ERROR":
-        return "ERROR", [*reasons, "JUDGE_ASSESSMENT_ERROR"]
 
     cit_outcome = citation_report_outcome(citation_verification)
     citation_failed = cit_outcome == "FAILED"
-    citation_unverified = cit_outcome == "UNVERIFIED"
+    citation_unverified = require_citation_support and cit_outcome == "UNVERIFIED"
     if citation_failed:
         reasons.append("CITATION_TRIPLET_FAILED")
     if reported_status == "FAIL":
         return "FAIL", [*reasons, "REPORTED_FAIL"]
-    if has_binary_fail or citation_failed or judge_assessment_status == "FAIL":
+    if has_binary_fail or citation_failed:
         if reported_status == "PASS":
             reasons.append("CONTRADICTORY_WORKER_PASS")
         return "FAIL", reasons
-    if judge_assessment_status == "UNKNOWN" or citation_unverified:
-        if judge_assessment_status == "UNKNOWN":
-            reasons.append("JUDGE_ASSESSMENT_UNKNOWN")
-        if citation_unverified:
-            reasons.append("CITATION_SUPPORT_UNVERIFIED")
+    if citation_unverified:
+        reasons.append("CITATION_SUPPORT_UNVERIFIED")
         return "UNKNOWN", reasons
+    semantic_pending = _semantic_mode_pending_reason(
+        member, reported_status, metric_scores, custom_definitions
+    )
+    if semantic_pending is not None:
+        return "UNKNOWN", [*reasons, semantic_pending]
     if reported_status == "PASS" and strict_protected:
-        missing = _missing_strict_assertions(
-            member, metric_scores, judge_assessment_status, custom_definitions
-        )
+        missing = _missing_strict_assertions(member, metric_scores)
         if missing:
             return "ERROR", [*reasons, *missing]
     if reported_status in ("SKIPPED", "PASS"):
@@ -601,7 +880,7 @@ def _call_coverage_complete(
     required_target_pairs: set[tuple[str, int]] | None,
     required_judge_pairs: set[tuple[str, int]] | None,
 ) -> bool:
-    """Verify every required case-trial contributing call is present before summing costs/tokens (P2R-06)."""
+    """Verify every required case-trial contributing call is present before summing costs/tokens."""
     if required_target_pairs:
         covered_target = {
             (str(r.get("case_key")), int(r.get("trial_index") or 1))
@@ -628,11 +907,7 @@ def recompute_run_resources(
     required_target_pairs: set[tuple[str, int]] | None = None,
     required_judge_pairs: set[tuple[str, int]] | None = None,
 ) -> dict[str, Any]:
-    """Recompute p50/p95 latency, prompt/completion tokens, and total cost strictly from call records.
-
-    Honesty invariant: if ANY contributing call record has unknown tokens/cost OR required
-    contributing case-trial calls are missing (P2R-06), run totals become explicit None.
-    """
+    """Recompute p50/p95 latency, prompt/completion tokens, and total cost strictly from call records."""
     latencies = _collect_latencies(call_records, observations)
     p50 = nearest_rank_percentile(latencies, 50) if latencies else None
     p95 = nearest_rank_percentile(latencies, 95) if latencies else None
@@ -656,9 +931,19 @@ def recompute_run_resources(
             "estimated_cost_usd": None,
         }
 
-    prompt_ints = [v for v in (rec.get("prompt_tokens") for rec in llm_calls) if type(v) is int and v >= 0]
-    completion_ints = [v for v in (rec.get("completion_tokens") for rec in llm_calls) if type(v) is int and v >= 0]
-    cost_decs = [v for v in (_parse_decimal(rec.get("cost_usd")) for rec in llm_calls) if v is not None and v >= 0]
+    prompt_ints = [
+        v for v in (rec.get("prompt_tokens") for rec in llm_calls) if type(v) is int and v >= 0
+    ]
+    completion_ints = [
+        v
+        for v in (rec.get("completion_tokens") for rec in llm_calls)
+        if type(v) is int and v >= 0
+    ]
+    cost_decs = [
+        v
+        for v in (_parse_decimal(rec.get("cost_usd")) for rec in llm_calls)
+        if v is not None and v >= 0
+    ]
 
     prompt_total = sum(prompt_ints) if len(prompt_ints) == len(llm_calls) else None
     completion_total = (

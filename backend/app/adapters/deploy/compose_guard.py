@@ -6,7 +6,7 @@ from pathlib import PurePosixPath
 import re
 from typing import Any
 
-import yaml
+import yaml  # type: ignore[import-untyped]
 
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 FORBIDDEN_ENV_KEYS = frozenset(

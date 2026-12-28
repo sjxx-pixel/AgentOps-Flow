@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ChevronRight, GitBranch } from 'lucide-vue-next'
-import { duration, projectPath, runPath, type Blueprint, type Project, type Run } from '../contracts'
+import { Archive, ChevronRight, GitBranch } from 'lucide-vue-next'
+import { duration, isSnapshotRun, projectPath, runPath, type Blueprint, type Project, type Run } from '../contracts'
 import { t, number, time } from '../i18n'
 import Status from './Status.vue'
 
@@ -29,7 +29,10 @@ defineProps<{ rows: Run[]; blueprints?: Blueprint[]; projects?: Map<string, Proj
           <RouterLink :to="projectPath(run.project_id) + '/runs'">{{ projects.get(run.project_id)?.name ?? run.project_id }}</RouterLink>
           <el-tag v-if="projects.get(run.project_id)?.status === 'ARCHIVED'" size="small" type="info">{{ t('ARCHIVED') }}</el-tag>
         </div>
-        <div class="branch"><GitBranch :size="13" /><span>{{ run.branch }}</span></div>
+        <div v-if="isSnapshotRun(run)" class="branch snapshot-ref" data-testid="run-snapshot-badge">
+          <Archive :size="13" /><span>{{ t('Snapshot') }} · {{ (run.commit_sha ?? run.source_snapshot_id ?? '').slice(0, 12) || '—' }}</span>
+        </div>
+        <div v-else class="branch"><GitBranch :size="13" /><span>{{ run.branch }}</span></div>
       </div>
       <div class="commit">
         <code class="sha" :title="run.commit_sha ?? ''">{{ run.commit_sha?.slice(0, 10) ?? '—' }}</code>
@@ -60,22 +63,25 @@ defineProps<{ rows: Run[]; blueprints?: Blueprint[]; projects?: Map<string, Proj
   justify-items: center;
   text-align: center;
   gap: 12px;
-  grid-template-columns: minmax(108px, 0.95fr) 92px minmax(105px, 1.3fr) minmax(176px, 1.4fr) minmax(68px, 0.7fr) minmax(72px, 0.75fr) minmax(145px, 1.25fr) 18px;
+  grid-template-columns: minmax(112px, 0.95fr) 92px minmax(110px, 1.3fr) minmax(176px, 1.4fr) minmax(74px, 0.7fr) minmax(78px, 0.75fr) minmax(150px, 1.25fr) 18px;
   padding: 14px 12px;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
   font-variant-numeric: tabular-nums;
 }
 
 .list-head { background: var(--subtle); color: var(--muted); font-weight: 600; font-size: 12px; border-radius: 8px; padding-block: 10px; }
+.list-head span { white-space: nowrap; }
 .run-record + .run-record { border-top: 1px solid var(--border); }
 .run-record:hover, .run-record:focus-within { background: var(--canvas); }
 .run-record time, .run-record > svg, .source a + .branch { color: var(--muted); font-size: 12px; }
+.run-record time, .trigger, .duration { white-space: nowrap; }
 .run-record > svg { justify-self: end; }
 .run-id { font-size: 12.5px; font-weight: 500; color: var(--ink); white-space: nowrap; }
 .source { display: grid; justify-items: center; gap: 2px; min-width: 0; }
 .source-proj { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: center; }
 .source a { font-weight: 600; }
 .branch { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.snapshot-ref { color: var(--accent); font-weight: 550; }
 .commit { display: flex; flex-wrap: nowrap; justify-content: center; gap: 8px; align-items: center; min-width: 0; }
 .commit .sha, .commit .revision {
   display: inline-flex;
@@ -92,10 +98,10 @@ defineProps<{ rows: Run[]; blueprints?: Blueprint[]; projects?: Map<string, Proj
 .source a, .revision { position: relative; }
 .run-link:hover { text-decoration: none; }
 
-@container (width < 880px) {
+@container (width < 940px) {
   .list-head { display: none; }
   .run-record {
-    grid-template-columns: 128px minmax(0, 1fr) auto 16px;
+    grid-template-columns: auto minmax(0, 1fr) auto 16px;
     justify-items: start;
     text-align: left;
     gap: 8px 14px;

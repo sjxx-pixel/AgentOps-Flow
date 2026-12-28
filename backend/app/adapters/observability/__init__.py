@@ -1,8 +1,13 @@
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal
 import json
 import logging
+
+from app.adapters.protocols import ConnectionStatus, FailedTraceSample, RedactedEvent
 from app.core.context import AccessContext
 from app.core.redaction import Redactor
-from app.adapters.protocols import RedactedEvent
 
 
 class StructuredLogObservabilityAdapter:
@@ -27,3 +32,44 @@ class StructuredLogObservabilityAdapter:
                 }
             )
         )
+
+    def test_connection(self, ctx: AccessContext) -> ConnectionStatus:
+        return ConnectionStatus(
+            connected=False, detail="External observability is disabled"
+        )
+
+    def trace_url_for(self, ctx: AccessContext, trace_id: str) -> str | None:
+        return None
+
+    def fetch_failed_traces(
+        self,
+        ctx: AccessContext,
+        *,
+        limit: int = 20,
+        since: datetime | None = None,
+        tag: str | None = None,
+        max_score: Decimal | None = None,
+    ) -> tuple[FailedTraceSample, ...]:
+        return ()
+
+
+from app.adapters.observability.langfuse import (  # noqa: E402
+    LANGFUSE_CREDENTIAL_KIND,
+    LANGFUSE_MAX_RESPONSE_BYTES,
+    LANGFUSE_TIMEOUT_SECONDS,
+    LangfuseObservabilityAdapter,
+    ObservabilityUnavailable,
+    parse_langfuse_credential,
+    safe_trace_url,
+)
+
+__all__ = [
+    "LANGFUSE_CREDENTIAL_KIND",
+    "LANGFUSE_MAX_RESPONSE_BYTES",
+    "LANGFUSE_TIMEOUT_SECONDS",
+    "LangfuseObservabilityAdapter",
+    "ObservabilityUnavailable",
+    "StructuredLogObservabilityAdapter",
+    "parse_langfuse_credential",
+    "safe_trace_url",
+]

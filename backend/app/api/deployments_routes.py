@@ -8,12 +8,14 @@ from app.api.runs_routes import Key
 from app.domains.deployments import releases
 from app.domains.deployments.environments import (
     create_environment,
+    decommission_environment,
     list_environments,
     patch_environment,
 )
 from app.schemas.deployments import (
     Approval,
     EnvironmentCreate,
+    EnvironmentDecommission,
     EnvironmentPatch,
     EnvironmentView,
     ReleaseCreate,
@@ -64,6 +66,19 @@ def update_environment(
     state = request.app.state
     return patch_environment(
         db, ctx, str(id), data, state.secrets, state.artifacts.root
+    )
+
+
+@router.post("/environments/{id}/decommission")
+def decommission(
+    id: UUID,
+    data: EnvironmentDecommission,
+    request: Request,
+    db: Database,
+    ctx: Context,
+) -> EnvironmentView:
+    return decommission_environment(
+        db, ctx, str(id), data, request.app.state.secrets
     )
 
 

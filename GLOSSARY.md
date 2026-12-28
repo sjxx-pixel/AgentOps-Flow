@@ -17,8 +17,12 @@ The verified combination of **Principal**, target **Workspace**, role permission
 _Avoid_: Auth header, user context, session
 
 **Credential**:
-An encrypted secret reference owned by a **Workspace** used to authenticate against an external code host (`git`), execution engine (`jenkins`), model provider (`model`/`llm`), remote SSH target (`ssh`), inbound webhook verifier (`webhook`), encrypted environment variable bundle (`env_bundle`), or planned read-only knowledge source (`knowledge_*`).
+An encrypted secret reference owned by a **Workspace** used to authenticate against an external code host (`git`, `github`, `gitee`, `gitlab`, `gitea`, `git_ssh`), execution engine (`jenkins`), model provider (`model`/`llm`), remote SSH target (`ssh`), inbound webhook verifier (`webhook`), encrypted environment variable bundle (`env_bundle`), or planned read-only knowledge source (`knowledge_*`).
 _Avoid_: Token row, raw secret, key config
+
+**Git Network Policy**:
+The Admin-governed, audited **Workspace** trust configuration (`allowed_hosts`, `allow_insecure_http_hosts`, shared OpenSSH `ssh_known_hosts`, and internal Root/leaf `ca_bundle_pem`) controlling which private/internal Git servers may be reached while strictly enforcing unconditional SSRF denylists (loopback, link-local, cloud metadata, own services, and management/infrastructure ports) and forbidding `GIT_SSL_NO_VERIFY`.
+_Avoid_: Global proxy bypass, SSL ignore toggle
 
 **Audit Entry**:
 An immutable record of a security-relevant or state-mutating action performed by a **Principal** inside a **Workspace**.
@@ -27,8 +31,12 @@ _Avoid_: Activity log, history item
 ## Project & Pipeline
 
 **Project**:
-A tracked AI or software repository registered within a **Workspace**, linking source revisions to builds, evaluations, gates, and deployments (and, starting in planned `v1.5`, optionally registered as a `LOCAL_ONLY` local project before attaching a Git repository while preserving the same `project_id`).
+A tracked AI or software repository registered within a **Workspace**, linking source revisions (Git commits for `GIT_BOUND` projects, or immutable **Source Snapshot**s for `LOCAL_ONLY` projects) to builds, evaluations, gates, and deployments (and optionally upgrading a `LOCAL_ONLY` project via `Attach Git Repository` while preserving the same `project_id`).
 _Avoid_: App, repo item, service
+
+**Source Snapshot**:
+An immutable, deterministically canonicalized, SHA-256 content-addressed source archive stored in `ArtifactStore` (captured via `aof-hostd` from an **Authorized Root** or uploaded directly as `.tar.gz`/`.zip`) that pins **Pipeline Run**s, **Eval Run**s, and **Release**s for `LOCAL_ONLY` projects through short-lived worker fetch grants without exposing local host filesystems to execution containers.
+_Avoid_: Local folder mount, mutable workspace tarball
 
 **Stack Profile**:
 The structured inventory of languages, frameworks, package managers, test runners, container manifests, detected container port and Compose services, and evidence detected or confirmed for a **Project**.

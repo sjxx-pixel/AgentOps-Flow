@@ -18,7 +18,8 @@ class Evidence:
     failure_reason: str | None
     total_trials: int = 1
     aggregation_policy: str | None = None
-    judge_fingerprint_sha256: str | None = None
+    engine_versions: dict[str, str] | None = None
+    unknown_required_case_count: int = 0
 
 
 def comparability(target, base):
@@ -29,7 +30,7 @@ def comparability(target, base):
     if (target.config_hash != base.config_hash
             or target.total_trials != base.total_trials
             or target.aggregation_policy != base.aggregation_policy
-            or target.judge_fingerprint_sha256 != base.judge_fingerprint_sha256):
+            or (target.engine_versions or {}) != (base.engine_versions or {})):
         return "LIMITED"
     return "DIRECT"
 
@@ -80,11 +81,23 @@ def _evaluate_rule(rule, tests, target, base, comparison, baseline_ineligible_re
     else:
         observed = str(measured)
         threshold = Decimal(str(rule["threshold"]))
-        passed = (
-            measured >= threshold
-            if rule["comparison"] == "GE"
-            else measured <= threshold
-        )
+        cmp_op = rule.get("comparison")
+        if cmp_op in ("GE", "GTE"):
+            passed = measured >= threshold
+        elif cmp_op == "GT":
+            passed = measured > threshold
+        elif cmp_op in ("LE", "LTE"):
+            passed = measured <= threshold
+        elif cmp_op == "LT":
+            passed = measured < threshold
+        else:
+            return "UNCOMPUTABLE_METRIC", dict(
+                id=rule["id"],
+                observed=None,
+                threshold=rule["threshold"],
+                outcome="ERROR",
+                reason="UNCOMPUTABLE_METRIC",
+            )
         verdict = (
             "PASS" if passed else ("FAIL" if rule["severity"] == "BLOCK" else "WARNING")
         )
@@ -135,8 +148,8 @@ class GateEngine:
         missing_report=False,
         baseline_ineligible_reason: str | None = None,
         eval_disabled: bool = False,
-        calibration_error: str | None = None,
         require_deterministic_hard_gate: bool = False,
+        unknown_required_approved: bool = False,
     ):
         allow_eval_skip = bool(
             eval_disabled and getattr(policy, "allow_skipped_eval", False) and target is None
@@ -159,7 +172,19 @@ class GateEngine:
         if target is not None and target.status == "ERROR":
             reason = target.failure_reason or ""
             classification = next(
-                (k for k in ("MODEL_UNAVAILABLE", "EGRESS_DENIED", "MISSING_REPORT") if k in reason),
+                (
+                    k
+                    for k in (
+                        "MODEL_UNAVAILABLE",
+                        "EGRESS_DENIED",
+                        "MISSING_ENGINE_REPORT",
+                        "ENGINE_SCHEMA_MISMATCH",
+                        "ENGINE_VERSION_MISMATCH",
+                        "METRIC_OWNERSHIP_CONFLICT",
+                        "MISSING_REPORT",
+                    )
+                    if k in reason
+                ),
                 "EVALUATOR_FAILURE",
             )
             return Outcome("ERROR", comparison, [], classification, "GATE_BLOCKED")
@@ -177,8 +202,6 @@ class GateEngine:
                 "HIGH_RISK_DETERMINISTIC_GATE_REQUIRED",
                 "GATE_BLOCKED",
             )
-        if calibration_error:
-            return Outcome("ERROR", comparison, [], calibration_error, "GATE_BLOCKED")
         error, outcomes = _evaluate_rules(
             policy.rules_json,
             tests,
@@ -194,5 +217,19 @@ class GateEngine:
             if error
             else next((v for v in ("FAIL", "WARNING", "SKIPPED") if v in verdicts), "PASS")
         )
+        if (
+            not allow_eval_skip
+            and target is not None
+            and target.unknown_required_case_count > 0
+            and not unknown_required_approved
+            and not error
+        ):
+            return Outcome(
+                "ERROR",
+                comparison,
+                outcomes,
+                "UNKNOWN_REQUIRED_OUTCOME",
+                "GATE_BLOCKED",
+            )
         blocked = final in ("ERROR", "FAIL") or (final == "WARNING" and policy.block_warning)
         return Outcome(final, comparison, outcomes, error, "GATE_BLOCKED" if blocked else "SUCCEEDED")

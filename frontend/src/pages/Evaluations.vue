@@ -5,7 +5,7 @@ import { computed, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { useApi } from '../api'
 import { runPath, type EvalRun, type Page, type Project } from '../contracts'
-import { evaluationPath, metricSummary, useLatest } from '../evaluation'
+import { evalEngineChips, evaluationPath, metricSummary, useLatest } from '../evaluation'
 import { number, t } from '../i18n'
 import { projectSectionPath } from '../navigation'
 import { useProjectContext } from '../projectContext'
@@ -13,6 +13,8 @@ import Failure from '../components/Failure.vue'
 import Pager from '../components/Pager.vue'
 import ProjectHeader from '../components/ProjectHeader.vue'
 import Status from '../components/Status.vue'
+
+const EvalRunColumn = ElTableColumn<EvalRun>
 
 const props = defineProps<{ id?: string }>()
 const api = useApi(), route = useRoute()
@@ -64,16 +66,25 @@ const runs = useLatest(() => [project.value, status.value, page.value, refresh.v
             <div><code class="sha" :title="row.commit_sha ?? ''">{{ row.commit_sha?.slice(0, 12) ?? '—' }}</code></div>
           </template>
         </el-table-column>
-        <el-table-column :label="t('Status') + ' / ' + t('Evaluator')" min-width="140">
+        <EvalRunColumn :label="t('Status') + ' / ' + t('Evaluator')" min-width="180">
           <template #default="{ row }">
             <div class="badge-row">
               <Status :value="row.status" />
               <el-tag v-if="(row.total_trials ?? 1) > 1" size="small" effect="plain">{{ row.total_trials }} {{ t('trials') }}</el-tag>
               <el-tag v-if="row.cache_status === 'HIT'" size="small" effect="plain" type="info">{{ t('Cached') }}</el-tag>
             </div>
-            <div class="meta">{{ row.evaluator_type }}</div>
+            <div class="badge-row engine-list">
+              <el-tag
+                v-for="chip in evalEngineChips(row)"
+                :key="chip.provider + '@' + (chip.version ?? '')"
+                size="small"
+                effect="plain"
+                :type="chip.status === 'ERROR' ? 'danger' : chip.status === 'SKIPPED' ? 'info' : 'primary'"
+              >{{ chip.label }}</el-tag>
+              <span v-if="!evalEngineChips(row).length" class="meta">{{ row.evaluator_type }}</span>
+            </div>
           </template>
-        </el-table-column>
+        </EvalRunColumn>
         <el-table-column :label="t('Aggregate Metrics')" min-width="180" show-overflow-tooltip><template #default="{ row }">{{ metricSummary(row.metrics_json) }}</template></el-table-column>
         <el-table-column :label="t('P95 Latency (ms)')" min-width="130"><template #default="{ row }">{{ number(row.p95_latency_ms) }}</template></el-table-column>
         <el-table-column :label="t('Tokens (Prompt / Completion)')" min-width="145"><template #default="{ row }">{{ number(row.prompt_tokens) }} / {{ number(row.completion_tokens) }}</template></el-table-column>

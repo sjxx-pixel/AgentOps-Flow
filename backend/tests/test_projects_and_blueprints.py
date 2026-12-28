@@ -325,17 +325,20 @@ def test_local_git_and_stack_overrides(authenticated, platform, repository):
 
 def test_official_demo(authenticated, tmp_path):
     app, client, headers = authenticated
-    repo = DEMO
-    if not (repo / ".git").exists():
-        repo = tmp_path / "order-support-agent"
-        shutil.copytree(
-            DEMO.parents[2] / "examples" / "order-support-agent", repo,
-            ignore=shutil.ignore_patterns(".pytest_cache", "__pycache__", "*.pyc", "eval_report*.json", "junit*.xml"),
-        )
-        initialize(repo)
-        git(repo, "add", ".")
-        record_tree(repo, "Seed Order Support Agent")
-        app.state.git.roots += (repo.parent,)
+    # Always copy the version-controlled demo fixture into an isolated tmp_path repo so
+    # host .local/demo-repos ACLs or working-directory resolution never destabilize the test.
+    repo = tmp_path / "order-support-agent"
+    shutil.copytree(
+        DEMO.parents[2] / "examples" / "order-support-agent",
+        repo,
+        ignore=shutil.ignore_patterns(
+            ".pytest_cache", "__pycache__", "*.pyc", "eval_report*.json", "junit*.xml"
+        ),
+    )
+    initialize(repo)
+    git(repo, "add", ".")
+    record_tree(repo, "Seed Order Support Agent")
+    app.state.git.roots += (repo.parent,)
     project = create_project(client, headers, str(repo))
     endpoint = PROJECTS + "/" + project["id"]
     conn = client.post(endpoint + "/test-connection", headers=headers, json={})
@@ -657,7 +660,8 @@ def test_blueprint_preview_and_revision_save(authenticated, repository):
         "/opt/aof-pybase/bin/python",
         "junit-unit.xml",
         "timeout(time: 4",
-        "eval.run_eval --output eval_report.json",
+        "/opt/aof/aof_eval_runner.py",
+        "--output eval_report.json",
         r"printf \'%s\' ok",
     ):
         assert value in rendered
@@ -893,6 +897,10 @@ def test_concurrent_branches_and_commits_do_not_hit_sqlite_busy(
     from app.adapters.protocols import Branch, Commit, Page as AdapterPage
 
     app, client, headers = authenticated
+    monkeypatch.setattr(
+        "app.core.security_guards.socket.getaddrinfo",
+        lambda host, port, *a, **k: [(0, 0, 0, "", ("93.184.216.34", port))],
+    )
     cred = client.post(
         "/api/v1/credentials",
         headers=headers,

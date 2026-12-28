@@ -1,19 +1,23 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import type { ReleaseLineage } from '../contracts'
-import { runPath } from '../contracts'
+import { formatBytes, isSnapshotRun, runPath, type ReleaseLineage } from '../contracts'
 import { evaluationPath } from '../evaluation'
 import { t } from '../i18n'
 import Status from './Status.vue'
 
 const props = defineProps<{ lineage: ReleaseLineage }>()
 const emit = defineEmits<{ release: [id: string] }>()
-const steps = ['Release', 'Commit', 'Pipeline Run', 'Quality Gate Decision', 'Eval Run', 'Dataset Version']
+const steps = ['Release', 'Source Revision', 'Pipeline Run', 'Quality Gate Decision', 'Eval Run', 'Dataset Version']
 const step = ref(0)
 watch(() => props.lineage.release.id, () => { step.value = 0 })
+const snapshot = computed(() => props.lineage.source_snapshot ?? null)
+const isSnapshot = computed(() => Boolean(snapshot.value) || isSnapshotRun(props.lineage.pipeline_run))
 const commit = computed(() => {
   const { commit, release } = props.lineage
-  return { sha: typeof commit === 'string' ? commit : commit?.sha ?? release.commit_sha, subject: typeof commit === 'object' ? commit?.subject : undefined }
+  return {
+    sha: snapshot.value?.content_sha256 ?? (typeof commit === 'string' ? commit : commit?.sha ?? release.commit_sha),
+    subject: typeof commit === 'object' ? commit?.subject : undefined,
+  }
 })
 </script>
 
@@ -38,15 +42,36 @@ const commit = computed(() => {
       <h3>{{ t('Health Check Details') }}</h3>
       <pre class="code-block">{{ lineage.release.health_check_json == null ? '—' : JSON.stringify(lineage.release.health_check_json, null, 2) }}</pre>
     </template>
-    <dl v-else-if="step === 1" class="lineage-meta">
-      <dt>SHA</dt><dd><code>{{ commit.sha }}</code></dd>
-      <template v-if="commit.subject">
-        <dt>{{ t('Commit message') }}</dt><dd>{{ commit.subject }}</dd>
+    <dl v-else-if="step === 1" class="lineage-meta" data-testid="lineage-source-revision">
+      <template v-if="isSnapshot">
+        <dt>{{ t('Source') }}</dt><dd><el-tag size="small" type="info">{{ t('Source Snapshot') }}</el-tag></dd>
+        <dt>{{ t('Snapshot SHA-256') }}</dt><dd><code>{{ commit.sha }}</code></dd>
+        <template v-if="snapshot">
+          <dt>{{ t('Origin') }}</dt><dd>{{ t(snapshot.origin) }}</dd>
+          <dt>{{ t('Files') }}</dt><dd>{{ snapshot.file_count }} ({{ formatBytes(snapshot.size_bytes) }})</dd>
+          <template v-if="snapshot.label">
+            <dt>{{ t('Label') }}</dt><dd>{{ snapshot.label }}</dd>
+          </template>
+        </template>
+        <template v-else-if="lineage.pipeline_run?.source_snapshot_id">
+          <dt>{{ t('Snapshot ID') }}</dt><dd><code>{{ lineage.pipeline_run.source_snapshot_id }}</code></dd>
+        </template>
+      </template>
+      <template v-else>
+        <dt>SHA</dt><dd><code>{{ commit.sha }}</code></dd>
+        <template v-if="commit.subject">
+          <dt>{{ t('Commit message') }}</dt><dd>{{ commit.subject }}</dd>
+        </template>
       </template>
     </dl>
     <dl v-else-if="step === 2 && lineage.pipeline_run" class="lineage-meta">
       <dt>ID</dt><dd><RouterLink :to="runPath(lineage.pipeline_run.id)">{{ lineage.pipeline_run.id }}</RouterLink></dd>
-      <dt>{{ t('Branch') }}</dt><dd>{{ lineage.pipeline_run.branch }}</dd>
+      <template v-if="isSnapshotRun(lineage.pipeline_run)">
+        <dt>{{ t('Source') }}</dt><dd>{{ t('Snapshot') }} · <code>{{ (lineage.pipeline_run.commit_sha ?? lineage.pipeline_run.source_snapshot_id ?? '').slice(0, 12) }}</code></dd>
+      </template>
+      <template v-else>
+        <dt>{{ t('Branch') }}</dt><dd>{{ lineage.pipeline_run.branch }}</dd>
+      </template>
       <dt>{{ t('Status') }}</dt><dd><Status :value="lineage.pipeline_run.status" /></dd>
     </dl>
     <template v-else-if="step === 3 && lineage.gate_decision">
@@ -81,7 +106,7 @@ const commit = computed(() => {
 
 <style scoped>
 .lineage-steps { gap: 8px; padding-block: 4px; }
-.lineage-meta { display: grid; grid-template-columns: minmax(0, 30%) minmax(0, 1fr); gap: 10px 14px; margin: 0; overflow-wrap: anywhere; }
+.lineage-meta { display: grid; grid-template-columns: minmax(110px, 30%) minmax(0, 1fr); gap: 10px 14px; margin: 0; overflow-wrap: break-word; }
 .lineage-meta dt { color: var(--muted); }
 .lineage-meta dd { margin: 0; }
 .lineage-footer { justify-content: space-between; }

@@ -1,0 +1,51 @@
+"""Opt-in outbound sandboxed external coding agent adapters (v1.7 P12-B)."""
+
+from .protocol import (
+    FORBIDDEN_HOST_WRAPPERS,
+    CodingAgentAdapter,
+    CodingAgentConfig,
+    CodingAgentProviderKind,
+    CodingAgentRequest,
+    CodingAgentResult,
+    IsolationMode,
+    NetworkMode,
+)
+from .sandbox import (
+    FORBIDDEN_CONTAINER_FLAGS,
+    FORBIDDEN_DIAGNOSTIC_KEYS,
+    FORBIDDEN_ENV_KEYS,
+    FORBIDDEN_ENV_PREFIXES,
+    FORBIDDEN_HOST_PATH_MARKERS,
+    SandboxedCodingAgentAdapter,
+    audit_workspace_mutations,
+    build_container_command,
+    build_provider_invocation,
+    build_sanitized_env,
+    sanitize_diagnostic_payload,
+    stage_allowlisted_sources,
+    validate_sandbox_command,
+)
+
+__all__ = [
+    "CodingAgentAdapter",
+    "CodingAgentConfig",
+    "CodingAgentProviderKind",
+    "CodingAgentRequest",
+    "CodingAgentResult",
+    "FORBIDDEN_CONTAINER_FLAGS",
+    "FORBIDDEN_DIAGNOSTIC_KEYS",
+    "FORBIDDEN_ENV_KEYS",
+    "FORBIDDEN_ENV_PREFIXES",
+    "FORBIDDEN_HOST_PATH_MARKERS",
+    "FORBIDDEN_HOST_WRAPPERS",
+    "IsolationMode",
+    "NetworkMode",
+    "SandboxedCodingAgentAdapter",
+    "audit_workspace_mutations",
+    "build_container_command",
+    "build_provider_invocation",
+    "build_sanitized_env",
+    "sanitize_diagnostic_payload",
+    "stage_allowlisted_sources",
+    "validate_sandbox_command",
+]

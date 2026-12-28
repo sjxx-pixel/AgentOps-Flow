@@ -349,9 +349,32 @@ def _scan_dir_markers(folder: Path) -> dict[str, Any]:
     }
 
 
+_VENV_PYTHON_NAME_RE = re.compile(
+    r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE
+)
+
+
 def _venv_python_exists(venv_path: Path) -> bool:
-    rel = Path("Scripts/python.exe") if os.name == "nt" else Path("bin/python")
-    return _safe_lstat_kind(venv_path / rel) == "file"
+    bin_dir = venv_path / ("Scripts" if os.name == "nt" else "bin")
+    if _safe_lstat_kind(bin_dir) != "dir":
+        return False
+    exe_path = bin_dir / ("python.exe" if os.name == "nt" else "python")
+    try:
+        info = os.lstat(exe_path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            target = Path(os.path.realpath(exe_path, strict=True))
+            tinfo = os.stat(target)
+        except OSError:
+            return False
+        return stat.S_ISREG(tinfo.st_mode) and bool(
+            _VENV_PYTHON_NAME_RE.fullmatch(target.name)
+        )
+    if getattr(info, "st_file_attributes", 0) & 0x0400:
+        return False
+    return stat.S_ISREG(info.st_mode)
 
 
 def _scan_dir_markers_cached(
@@ -1076,7 +1099,7 @@ def _inspect_python_dir(
     )
     effective_root = "." if run_from_root else sub_rel
     py_env, env_conf = _choose_python_env(
-        root_markers, sub_markers, effective_root, managers, has_python_deps
+        root_markers, sub_markers, sub_rel, managers, has_python_deps
     )
     if parsed["kind"] == "uvicorn" and parsed["app_var"]:
         mod_base = f"{sub_rel.replace('/', '.')}.{script[:-3]}" if run_from_root else script[:-3]
@@ -1186,6 +1209,8 @@ def _inspect_service_subdir(
     sub_markers = _scan_dir_markers(sub_path)
     if sub_markers["has_git"]:
         return
+    for vdir in sub_markers["venv_dirs"]:
+        state["subdir_venvs"].append(f"{dname}/{vdir}")
     _scan_manifests_into(root, sub_rel, f"{dname}/", sub_markers["files"], state, include_compose=False)
     if "package.json" in sub_markers["files"]:
         _merge_js_into(_inspect_js_dir(root, project_rel, dname, sub_markers, state["hashes"]), state)
@@ -1276,6 +1301,7 @@ def inspect_project(
         "proxy_ports": [],
         "has_workspaces": has_ws,
         "extra_signals": [],
+        "subdir_venvs": [],
     }
     pkg_name: str | None = None
     # Do not aggregate unrelated child services when the folder is classified as a container.
@@ -1313,7 +1339,10 @@ def inspect_project(
     be_names = [s["name"] for s in services if s["service_kind"] == "BACKEND"]
     proxy_hint = state["proxy_ports"][0] if state["proxy_ports"] else None
     relations = [{"from": fe, "to": be, "proxy_port_hint": proxy_hint} for fe in fe_names for be in be_names]
-    python_envs = [{"kind": "project_venv", "relative_dir": v} for v in root_markers["venv_dirs"]]
+    python_envs: list[dict[str, Any]] = [
+        {"kind": "project_venv", "relative_dir": v}
+        for v in (*root_markers["venv_dirs"], *state["subdir_venvs"])
+    ]
     if "uv" in state["package_managers"]:
         python_envs.append({"kind": "uv"})
 

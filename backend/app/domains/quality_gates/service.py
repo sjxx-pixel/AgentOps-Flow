@@ -1,10 +1,9 @@
 from collections.abc import Callable
 from decimal import Decimal
-from app.core.db import one, record, scoped
+from app.core.db import immediate_write_transaction, one, record, scoped
 from app.core.errors import ServiceError, conflict, forbidden
 from app.core.idempotency import Acceptance, IdempotencyService
 from app.domains.audit import append
-from app.domains.evaluations.calibrations import resolve_calibration_preset
 from app.domains.evaluations.runs import results_query
 from app.models import (
     EvalRun,
@@ -46,42 +45,33 @@ def policy(db, ctx, project_id):
 def update(db, ctx, project_id, data):
     if ctx.role != "admin":
         raise forbidden()
-    prior = policy(db, ctx, project_id)
-    if prior.revision != data.expected_revision:
-        raise conflict("Stale policy revision")
-    prior_tier = prior.risk_tier or "STANDARD_PRODUCTION"
-    risk_tier = getattr(data, "risk_tier", None) or prior_tier
-    overrides = getattr(data, "calibration_preset_overrides", None)
-    reset_preset = bool(getattr(data, "reset_calibration_preset", False))
-    if overrides is not None:
-        preset_snapshot = resolve_calibration_preset(risk_tier, overrides)
-    elif reset_preset or risk_tier != prior_tier:
-        preset_snapshot = resolve_calibration_preset(risk_tier)
-    elif prior.calibration_preset_json is not None:
-        preset_snapshot = resolve_calibration_preset(risk_tier, prior.calibration_preset_json)
-    else:
-        preset_snapshot = None
-    timeout_minutes = (
-        getattr(data, "human_review_timeout_minutes", None)
-        or getattr(prior, "human_review_timeout_minutes", None)
-        or 1440
-    )
-    row = QualityGatePolicy(
-        workspace_id=ctx.workspace_id,
-        project_id=project_id,
-        revision=prior.revision + 1,
-        enabled=data.enabled,
-        block_warning=data.block_warning,
-        allow_skipped_eval=data.allow_skipped_eval,
-        risk_tier=risk_tier,
-        calibration_preset_json=preset_snapshot,
-        human_review_timeout_minutes=timeout_minutes,
-        rules_json=[r.model_dump(mode="json") for r in data.rules],
-    )
-    db.add(row)
-    db.flush()
-    append(db, ctx, "quality_gate_policy.revise", "quality_gate_policy", row.id)
-    db.commit()
+    with immediate_write_transaction(db):
+        prior = policy(db, ctx, project_id)
+        if prior.revision != data.expected_revision:
+            raise conflict("Stale policy revision")
+        prior_tier = prior.risk_tier or "STANDARD_PRODUCTION"
+        risk_tier = getattr(data, "risk_tier", None) or prior_tier
+        timeout_minutes = (
+            getattr(data, "human_review_timeout_minutes", None)
+            or getattr(prior, "human_review_timeout_minutes", None)
+            or 1440
+        )
+        row = QualityGatePolicy(
+            workspace_id=ctx.workspace_id,
+            project_id=project_id,
+            revision=prior.revision + 1,
+            enabled=data.enabled,
+            block_warning=data.block_warning,
+            allow_skipped_eval=data.allow_skipped_eval,
+            risk_tier=risk_tier,
+            calibration_preset_json=None,
+            human_review_timeout_minutes=timeout_minutes,
+            rules_json=[r.model_dump(mode="json") for r in data.rules],
+        )
+        db.add(row)
+        db.flush()
+        append(db, ctx, "quality_gate_policy.revise", "quality_gate_policy", row.id)
+        db.commit()
     return record(row)
 
 
@@ -188,16 +178,21 @@ def compare(db, ctx, project_id, base_id, target_id):
                 newly_failed.append(k)
             if b[k] == "PASS" and a[k] in ("FAIL", "ERROR"):
                 fixed.append(k)
-    reason = {
-        "DIRECT": "Matching dataset and evaluator configuration",
-        "LIMITED": "Evaluator configurations or trial settings differ",
-        "INCOMPATIBLE": "Dataset contents differ",
-    }[level]
+    if level == "LIMITED" and (base.engine_versions or {}) != (target.engine_versions or {}):
+        reason = "Evaluation engine versions differ"
+    else:
+        reason = {
+            "DIRECT": "Matching dataset, evaluator configuration, and engine versions",
+            "LIMITED": "Evaluator configurations or trial settings differ",
+            "INCOMPATIBLE": "Dataset contents differ",
+        }[level]
     return dict(
         base_run_id=base_id,
         target_run_id=target_id,
         comparability=level,
         reason=reason,
+        base_engine_versions=base.engine_versions or {},
+        target_engine_versions=target.engine_versions or {},
         metrics=metrics,
         newly_failed_cases=newly_failed,
         fixed_cases=fixed,

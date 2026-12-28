@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  Activity, ArrowRight, Box, ChevronRight, Database, FolderPlus, FolderSearch, GitBranch,
+  Activity, Archive, ArrowRight, Box, ChevronRight, Database, FolderPlus, FolderSearch, GitBranch,
   Laptop, ListChecks, Plus, RefreshCw, Server, Settings2, Workflow,
 } from 'lucide-vue-next'
 import { useWorkspaceRuns } from '../workspaceRuns'
@@ -9,19 +9,23 @@ import { useApi } from '../api'
 import { useAction } from '../async'
 import {
   isLocalOnlyProject,
+  isSnapshotRun,
   projectPath,
   runPath,
+  type AuthorizedRoot,
   type Dependency,
   type DevelopmentHost,
   type Project,
   type ProjectLocalSummary,
   type RunStatus,
 } from '../contracts'
+import { desktopGetStatus, isDesktopRuntime, type DesktopStatus } from '../desktop'
 import { number, t, time } from '../i18n'
 import Failure from '../components/Failure.vue'
 import LocalDiscoveryDialog from '../components/LocalDiscoveryDialog.vue'
 import NewProjectDialog from '../components/NewProjectDialog.vue'
 import ProjectIcon from '../components/ProjectIcon.vue'
+import QuickStartChecklist from '../components/QuickStartChecklist.vue'
 import RunDistribution from '../components/RunDistribution.vue'
 import Status from '../components/Status.vue'
 
@@ -30,14 +34,24 @@ const dependencies = useAction(), liveness = useAction()
 const health = ref<string>()
 const checks = ref<Dependency[]>()
 const localHosts = ref<DevelopmentHost[]>([])
+const authorizedRootCount = ref(0)
+const rootsLoaded = ref(false)
 const localSummaries = ref<Record<string, ProjectLocalSummary>>({})
+const inDesktop = isDesktopRuntime()
+const desktopStatus = ref<DesktopStatus | null>(null)
 const { projects, recent, byId, load, error, busy } = useWorkspaceRuns(10)
 const status = ref<RunStatus | ''>('')
 const dialog = ref(false)
 const discoveryOpen = ref(false)
 const refreshing = computed(() => busy.value || dependencies.busy.value || liveness.busy.value)
+const jenkinsStatus = computed(() =>
+  checks.value?.find(item => item.name.toLowerCase() === 'jenkins')?.status ?? null,
+)
 watch(recent, rows => {
   if (!rows?.some(run => run.status === status.value)) status.value = ''
+})
+watch(discoveryOpen, (open, prev) => {
+  if (prev && !open) refresh(false)
 })
 const activeProjects = computed(() => projects.value?.filter(project => project.status === 'ACTIVE') ?? [])
 const shortcuts = computed(() => {
@@ -73,8 +87,33 @@ function refresh(force = false) {
     checks.value = (await api.json<{ items: Dependency[] }>('/system/dependencies', { signal })).items
   })
   void api.json<DevelopmentHost[]>('/local-workspace/hosts', { signal })
-    .then(rows => { localHosts.value = Array.isArray(rows) ? rows : [] })
-    .catch(() => { localHosts.value = [] })
+    .then(rows => {
+      const list = Array.isArray(rows) ? rows : []
+      localHosts.value = list
+      const online = list.filter(host => host.status === 'ONLINE').slice(0, 5)
+      if (!online.length) {
+        authorizedRootCount.value = 0
+        rootsLoaded.value = true
+        return
+      }
+      void Promise.all(
+        online.map(host =>
+          api.json<AuthorizedRoot[]>(`/local-workspace/hosts/${encodeURIComponent(host.id)}/roots`, { signal })
+            .catch(() => []),
+        ),
+      ).then(groups => {
+        authorizedRootCount.value = groups
+          .flat()
+          .filter(root => root && typeof root.opaque_root_key === 'string' && !root.revoked_at)
+          .length
+        rootsLoaded.value = true
+      })
+    })
+    .catch(() => {
+      localHosts.value = []
+      authorizedRootCount.value = 0
+      rootsLoaded.value = true
+    })
   void api.json<ProjectLocalSummary[]>('/local-workspace/projects/summary', { signal })
     .then(rows => {
       localSummaries.value = Array.isArray(rows)
@@ -84,8 +123,27 @@ function refresh(force = false) {
     .catch(() => { localSummaries.value = {} })
   void load(force)
 }
-onMounted(() => refresh(false))
-onBeforeUnmount(() => controller.abort())
+function onCiChanged() {
+  if (inDesktop) void desktopGetStatus().then(s => { desktopStatus.value = s })
+  refresh(false)
+}
+function onOpenDiscovery() {
+  discoveryOpen.value = true
+}
+function openDesktopCiEngine() {
+  window.dispatchEvent(new CustomEvent('aof:open-ci-engine'))
+}
+onMounted(() => {
+  refresh(false)
+  if (inDesktop) void desktopGetStatus().then(s => { desktopStatus.value = s })
+  window.addEventListener('aof:ci-status-changed', onCiChanged)
+  window.addEventListener('aof:open-local-discovery', onOpenDiscovery)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('aof:ci-status-changed', onCiChanged)
+  window.removeEventListener('aof:open-local-discovery', onOpenDiscovery)
+  controller.abort()
+})
 </script>
 
 <template>
@@ -101,6 +159,22 @@ onBeforeUnmount(() => controller.abort())
       </div>
     </div>
     <Failure :error="error" />
+    <QuickStartChecklist
+      :hosts="localHosts"
+      :authorized-root-count="authorizedRootCount"
+      :roots-loaded="rootsLoaded"
+      :project-count="activeProjects.length"
+      :local-service-count="localCockpit.totalServices"
+      :running-service-count="localCockpit.runningServices"
+      :recent-run-count="recent?.length ?? 0"
+      :jenkins-status="jenkinsStatus"
+      :in-desktop="inDesktop"
+      :desktop-host-ready="Boolean(desktopStatus?.hostd_running)"
+      :ci-stack-running="Boolean(desktopStatus?.ci_stack_running)"
+      @discover="discoveryOpen = true"
+      @new-project="dialog = true"
+      @open-ci-engine="openDesktopCiEngine"
+    />
     <section v-if="activeProjects.length" class="project-strip">
       <div class="section-head">
         <div class="strip-heading">
@@ -115,23 +189,24 @@ onBeforeUnmount(() => controller.abort())
             <ProjectIcon :provider="project.provider" />
             <div>
               <strong :title="project.name">{{ project.name }}</strong>
-              <span v-if="isLocalOnlyProject(project)">
+              <span
+                v-if="isLocalOnlyProject(project)"
+                :title="t('Local Project') + (localSummaries[project.id] ? ` · ${localSummaries[project.id].running_services}/${localSummaries[project.id].total_services} ${t('Services running')}` : '')"
+              >
                 <Laptop :size="13" /> {{ t('Local Project') }}
                 <template v-if="localSummaries[project.id]">
                   · {{ localSummaries[project.id].running_services }}/{{ localSummaries[project.id].total_services }} {{ t('Services running') }}
                 </template>
               </span>
-              <span v-else><GitBranch :size="13" /> {{ project.default_branch }}</span>
+              <span v-else :title="project.default_branch ?? ''"><GitBranch :size="13" /> {{ project.default_branch }}</span>
             </div>
             <Status v-if="localSummaries[project.id]" :value="localSummaries[project.id].overall_status" />
             <ChevronRight :size="16" />
           </RouterLink>
-          <div v-if="isLocalOnlyProject(project)" class="shortcut-links">
-            <RouterLink :to="projectPath(project.id)" :aria-label="t('Open Local Workbench') + ' · ' + project.name">
+          <div class="shortcut-links">
+            <RouterLink v-if="isLocalOnlyProject(project)" :to="projectPath(project.id)" :aria-label="t('Open Local Workbench') + ' · ' + project.name">
               <Laptop :size="15" /><span>{{ t('Open Local Workbench') }}</span><small>{{ t('Local') }}</small>
             </RouterLink>
-          </div>
-          <div v-else class="shortcut-links">
             <RouterLink :to="projectPath(project.id) + '/runs'" :aria-label="t('Pipeline Runs') + ' · ' + project.name">
               <ListChecks :size="15" /><span>{{ t('Pipeline Runs') }}</span><small>{{ t('Runs') }}</small>
             </RouterLink>
@@ -167,13 +242,14 @@ onBeforeUnmount(() => controller.abort())
           <div class="empty-icon"><Workflow :size="26" /></div>
           <strong>{{ t('No Pipeline Runs yet') }}</strong>
           <p class="meta">{{ t('Set up a pipeline, then trigger a run from the project.') }}</p>
-          <RouterLink v-if="shortcuts.length === 1 && !isLocalOnlyProject(shortcuts[0])" :to="projectPath(shortcuts[0].id) + '/pipeline'">{{ t('Configure pipeline') }} <ArrowRight :size="15" /></RouterLink>
+          <RouterLink v-if="shortcuts.length === 1" :to="projectPath(shortcuts[0].id) + '/pipeline'">{{ t('Configure pipeline') }} <ArrowRight :size="15" /></RouterLink>
           <RouterLink v-else to="/projects">{{ t('Projects') }} <ArrowRight :size="15" /></RouterLink>
         </div>
         <RouterLink v-for="run in visible" :key="run.id" class="run-row" :to="runPath(run.id)">
           <div class="run-ident">
             <strong>{{ byId.get(run.project_id)?.name ?? run.project_id }}</strong>
-            <span><GitBranch :size="13" /> {{ run.branch }}</span>
+            <span v-if="isSnapshotRun(run)"><Archive :size="13" /> {{ t('Snapshot') }} · {{ (run.commit_sha ?? run.source_snapshot_id ?? '').slice(0, 12) }}</span>
+            <span v-else><GitBranch :size="13" /> {{ run.branch }}</span>
           </div>
           <code class="sha" :title="run.commit_sha ?? ''">{{ run.commit_sha?.slice(0, 9) ?? '—' }}</code>
           <Status :value="run.status" />
@@ -189,19 +265,19 @@ onBeforeUnmount(() => controller.abort())
             <h2><Laptop :size="16" /> {{ t('Local Dev Status') }}</h2>
           </div>
           <div class="dependency">
-            <Server :size="16" />{{ t('Online Hosts') }}
+            <Server :size="16" /><span class="dep-label">{{ t('Online Hosts') }}</span>
             <span class="cockpit-val">{{ localCockpit.onlineHosts }} / {{ localCockpit.hostsCount }}</span>
           </div>
           <div class="dependency">
-            <Activity :size="16" />{{ t('Running Services') }}
+            <Activity :size="16" /><span class="dep-label">{{ t('Running Services') }}</span>
             <span class="cockpit-val">{{ localCockpit.runningServices }} / {{ localCockpit.totalServices }}</span>
           </div>
           <div v-if="localCockpit.attention > 0" class="dependency">
-            <Box :size="16" />{{ t('Attention Needed') }}
+            <Box :size="16" /><span class="dep-label">{{ t('Attention Needed') }}</span>
             <Status value="WARNING" />
           </div>
           <div v-for="h in localHosts.slice(0, 3)" :key="h.id" class="dependency">
-            <Laptop :size="15" />{{ h.name }}
+            <Laptop :size="15" /><span class="dep-label" :title="h.name">{{ h.name }}</span>
             <Status :value="h.status" />
           </div>
         </section>
@@ -215,11 +291,11 @@ onBeforeUnmount(() => controller.abort())
           <Failure :error="liveness.error.value" />
           <Failure :error="dependencies.error.value" />
           <div v-if="health" class="dependency">
-            <Activity :size="16" />{{ t('API health') }}<Status :value="health === 'ok' ? 'UP' : health" />
+            <Activity :size="16" /><span class="dep-label">{{ t('API health') }}</span><Status :value="health === 'ok' ? 'UP' : health" />
           </div>
           <div v-for="item in checks" :key="item.name" class="dependency" :title="time(item.checked_at)">
             <component :is="item.name === 'jenkins' ? Server : ['sql', 'database'].includes(item.name) ? Database : Box" :size="16" />
-            {{ t(item.name) }}<Status :value="item.status" />
+            <span class="dep-label">{{ t(item.name) }}</span><Status :value="item.status" />
           </div>
           <p v-if="checks?.length === 0" class="meta">{{ t('No dependencies reported') }}</p>
           <p v-if="checks?.length" class="meta">{{ t('Last updated') }} · {{ time(checks[0].checked_at) }}</p>
@@ -236,7 +312,7 @@ onBeforeUnmount(() => controller.abort())
 .project-strip .section-head { margin-bottom: 13px; }
 .strip-heading { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .local-cockpit h2 { display: inline-flex; align-items: center; gap: 7px; }
-.cockpit-val { margin-left: auto; font-weight: 650; font-variant-numeric: tabular-nums; color: var(--ink); }
+.cockpit-val { margin-left: auto; font-weight: 650; font-variant-numeric: tabular-nums; color: var(--ink); white-space: nowrap; flex-shrink: 0; }
 .count {
   display: inline-block;
   padding: 1px 7px;
@@ -248,12 +324,13 @@ onBeforeUnmount(() => controller.abort())
   vertical-align: 2px;
 }
 
-.shortcuts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 255px), 1fr)); gap: 16px; }
-.shortcut { padding: 17px 18px 14px; transition: border-color .18s, box-shadow .18s; }
+.shortcuts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 305px), 1fr)); gap: 16px; }
+.shortcut { padding: 16px 16px 14px; transition: border-color .18s, box-shadow .18s; }
 .shortcut:focus-within, .shortcut:hover { border-color: var(--el-color-primary-light-5); box-shadow: 0 4px 13px rgb(38 75 180 / 7%); }
-.shortcut-title, .shortcut-links, .shortcut-links a, .dependency { display: flex; align-items: center; gap: 11px; }
+.shortcut-title, .shortcut-links, .shortcut-links a, .dependency { display: flex; align-items: center; gap: 10px; }
 .shortcut-title { color: var(--ink); }
-.shortcut-title div, .run-ident { min-width: 0; }
+.shortcut-title > div { flex: 1; min-width: 0; }
+.run-ident { min-width: 0; }
 .shortcut-title strong, .run-ident strong, .shortcut-title :where(div) span, .run-ident span {
   display: block;
   overflow: hidden;
@@ -263,28 +340,29 @@ onBeforeUnmount(() => controller.abort())
 
 .shortcut-title strong { font-size: 15px; }
 .shortcut-title :where(div) span, .run-ident span { color: var(--muted); font-size: 12px; margin-top: 2px; }
-.shortcut-title > svg { margin-left: auto; color: var(--muted); }
-.shortcut-links { border-top: 1px solid var(--border); margin-top: 15px; padding-top: 12px; gap: 18px; flex-wrap: wrap; }
-.shortcut-links a { color: var(--text); font-weight: 500; font-size: 13px; gap: 7px; }
+.shortcut-title > svg { flex: none; margin-left: 0; color: var(--muted); }
+.shortcut-links { border-top: 1px solid var(--border); margin-top: 14px; padding-top: 12px; gap: 18px; flex-wrap: wrap; }
+.shortcut-links a { color: var(--text); font-weight: 500; font-size: 13px; gap: 7px; white-space: nowrap; }
 .shortcut-title:hover, .shortcut-links a:hover { text-decoration: none; color: var(--accent); }
 .shortcut-links svg { color: var(--accent); }
 .shortcut-links small { display: none; }
 .overview-grid { display: grid; grid-template-columns: minmax(0, 1fr) clamp(317px, 27vw, 373px); gap: 20px; align-items: start; }
 .summary { display: grid; gap: 20px; }
-.dependency { padding-block: 10px; border-bottom: 1px solid var(--border); color: var(--text); font-size: 13px; }
-.dependency svg { color: var(--muted); }
+.dependency { padding-block: 10px; border-bottom: 1px solid var(--border); color: var(--text); font-size: 13px; min-width: 0; }
+.dependency svg { color: var(--muted); flex: none; }
+.dep-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dependency .status { margin-left: auto; }
 .system-status .section-head { margin: -5px -6px 5px 0; }
 .system-status .meta { margin-top: 15px; font-size: 12px; }
-.recent-panel { min-height: 210px; padding-bottom: 10px; }
+.recent-panel { container-type: inline-size; min-height: 210px; padding-bottom: 10px; }
 .more-runs { display: block; text-align: center; border-top: 1px solid var(--border); padding: 13px 0 5px; font-size: 13px; }
 .recent-panel .el-select { width: 150px; }
 .recent-panel .meta { margin-top: 4px; font-size: 12px; }
 .run-row {
   display: grid;
   align-items: center;
-  grid-template-columns: minmax(110px, 1fr) .54fr minmax(115px, .85fr) auto 16px;
-  gap: 14px;
+  grid-template-columns: minmax(110px, 1fr) auto auto auto 16px;
+  gap: 12px;
   border-top: 1px solid var(--border);
   margin-inline: -10px;
   padding: 12px 10px;
@@ -293,14 +371,19 @@ onBeforeUnmount(() => controller.abort())
   transition: background .16s, color .16s;
 }
 
-.run-row time, .run-row > svg { color: var(--muted); font-size: 12px; }
-.run-row .sha { justify-self: start; }
+.run-row time, .run-row > svg { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.run-row .sha { justify-self: start; white-space: nowrap; }
 .run-row:hover { background: var(--canvas); text-decoration: none; color: var(--accent); }
 .no-runs, .welcome { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px; justify-content: center; min-height: 235px; }
 .welcome { align-self: stretch; padding-block: 46px; }
 .welcome p, .no-runs p { max-width: 380px; }
 .welcome-actions { margin-top: 10px; justify-content: center; flex-wrap: wrap; }
 .empty-icon { display: grid; place-items: center; width: 52px; height: 52px; border-radius: 15px; background: var(--active); color: var(--accent); margin-bottom: 6px; }
+
+@container (width < 580px) {
+  .run-row { grid-template-columns: minmax(0, 1fr) auto auto 15px; }
+  .run-row .sha { display: none; }
+}
 
 @media (width <= 1300px) {
   .run-row { grid-template-columns: minmax(0, 1fr) auto auto 15px; }

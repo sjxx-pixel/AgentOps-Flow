@@ -1,20 +1,22 @@
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, computed_field, field_validator
 
 from app.schemas.governance import Input, Resource
 from app.schemas.projects import BranchName, Version
 
 
 CommitSha = Annotated[str, Field(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")]
+RunSourceKind = Literal["GIT", "SNAPSHOT"]
 
 
 class TriggerRun(Input):
     blueprint_id: UUID
     branch: BranchName | None = None
     commit_sha: CommitSha | None = None
+    source_snapshot_id: UUID | None = None
     parameters: dict[Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")], Annotated[str, Field(max_length=4096)]] = Field(default_factory=dict, max_length=64)
     run_eval: bool | None = None
 
@@ -38,6 +40,7 @@ class RunView(Resource):
     policy_id: str
     baseline_eval_run_id: str | None
     retry_of_run_id: str | None
+    source_snapshot_id: str | None = None
     cancel_requested_at: datetime | None
     commit_sha: str | None
     branch: str
@@ -50,6 +53,10 @@ class RunView(Resource):
     started_at: datetime | None
     finished_at: datetime | None
     version_no: int
+
+    @computed_field
+    def source_kind(self) -> RunSourceKind:
+        return "SNAPSHOT" if self.source_snapshot_id is not None else "GIT"
 
 
 class StageView(Resource):

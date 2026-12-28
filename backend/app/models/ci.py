@@ -21,7 +21,7 @@ class Project(Versioned, OwnedRow, Base):
         ),
         sa.CheckConstraint(
             "provider IS NULL OR "
-            "provider IN ('github', 'gitee', 'local')",
+            "provider IN ('github', 'gitee', 'gitlab', 'gitea', 'generic_git', 'local')",
             name=constraint_name("ck_projects_provider_values"),
         ),
         sa.UniqueConstraint(
@@ -102,6 +102,9 @@ class Project(Versioned, OwnedRow, Base):
     )
     baseline_eval_run_id: Mapped[str | None] = mapped_column(
         sa.String(36), nullable=True
+    )
+    remediation_allowed_roots_json: Mapped[list[str] | None] = mapped_column(
+        sa.JSON(none_as_null=True), nullable=True
     )
 
 
@@ -195,6 +198,11 @@ class PipelineRun(Versioned, OwnedRow, Base):
             ["pipeline_runs.workspace_id", "pipeline_runs.id"],
             name=constraint_name("fk_pipeline_runs_retry_of_run_id"),
         ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id", "source_snapshot_id"],
+            ["source_snapshots.workspace_id", "source_snapshots.id"],
+            name=constraint_name("fk_pipeline_runs_source_snapshot_id"),
+        ),
         sa.CheckConstraint(
             "version_no >= 1", name=constraint_name("ck_pipeline_runs_version_no")
         ),
@@ -215,6 +223,11 @@ class PipelineRun(Versioned, OwnedRow, Base):
             "workspace_id",
             "status",
         ),
+        sa.Index(
+            constraint_name("ix_pipeline_runs_workspace_id_source_snapshot_id"),
+            "workspace_id",
+            "source_snapshot_id",
+        ),
         sa.CheckConstraint(
             "trigger_type IN ('MANUAL', 'SCHEDULED', 'SCM_POLL', 'WEBHOOK', 'RETRY', 'REMEDIATION')",
             name=constraint_name("ck_pipeline_runs_trigger_type"),
@@ -234,6 +247,9 @@ class PipelineRun(Versioned, OwnedRow, Base):
         UTCDateTime(), nullable=True
     )
     retry_of_run_id: Mapped[str | None] = mapped_column(sa.String(36), nullable=True)
+    source_snapshot_id: Mapped[str | None] = mapped_column(
+        sa.String(36), nullable=True
+    )
     client_run_token: Mapped[str] = mapped_column(sa.String(36), nullable=False)
     commit_sha: Mapped[str | None] = mapped_column(sa.String(64), nullable=True)
     branch: Mapped[str] = mapped_column(sa.String(255), nullable=False)
@@ -371,3 +387,219 @@ class Artifact(OwnedRow, Base):
     storage_key: Mapped[str] = mapped_column(sa.Text(), nullable=False)
     content_sha256: Mapped[str] = mapped_column(sa.String(64), nullable=False)
     size_bytes: Mapped[int] = mapped_column(sa.BigInteger(), nullable=False)
+
+
+class ProjectContextNote(Versioned, OwnedRow, Base):
+    __tablename__ = "project_context_notes"
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "workspace_id",
+            "id",
+            name=constraint_name("uq_project_context_notes_workspace_id_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id"],
+            ["workspaces.id"],
+            name=constraint_name("fk_project_context_notes_workspace_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id", "project_id"],
+            ["projects.workspace_id", "projects.id"],
+            name=constraint_name("fk_project_context_notes_project_id"),
+        ),
+        sa.CheckConstraint(
+            "version_no >= 1", name=constraint_name("ck_project_context_notes_version_no")
+        ),
+        sa.CheckConstraint(
+            "kind IN ('SPEC', 'RULE', 'LESSON', 'CONSTRAINT', 'TOOL_CONTRACT', 'STATE_MACHINE', 'IO_CONTRACT')",
+            name=constraint_name("ck_project_context_notes_kind"),
+        ),
+        sa.CheckConstraint(
+            "sensitivity_level IN ('PUBLIC', 'INTERNAL', 'RESTRICTED')",
+            name=constraint_name("ck_project_context_notes_sensitivity_level"),
+        ),
+        sa.CheckConstraint(
+            "review_status IN ('DRAFT', 'APPROVED', 'REJECTED')",
+            name=constraint_name("ck_project_context_notes_review_status"),
+        ),
+        sa.CheckConstraint(
+            "(review_status = 'APPROVED' AND reviewed_content_sha256 IS NOT NULL AND reviewed_by IS NOT NULL AND reviewed_at IS NOT NULL) "
+            "OR (review_status IN ('DRAFT', 'REJECTED'))",
+            name=constraint_name("ck_project_context_notes_approval_consistency"),
+        ),
+        sa.Index(
+            constraint_name("ix_project_context_notes_ws_project_status"),
+            "workspace_id",
+            "project_id",
+            "review_status",
+        ),
+    )
+    project_id: Mapped[str] = mapped_column(sa.String(36), nullable=False)
+    kind: Mapped[str] = mapped_column(sa.String(24), nullable=False)
+    title: Mapped[str] = mapped_column(sa.String(200), nullable=False)
+    body_json: Mapped[Any] = mapped_column(sa.JSON(none_as_null=True), nullable=False)
+    source_refs_json: Mapped[Any] = mapped_column(
+        sa.JSON(none_as_null=True), nullable=False, default=list
+    )
+    sensitivity_level: Mapped[str] = mapped_column(
+        sa.String(16), nullable=False, default="INTERNAL", server_default="INTERNAL"
+    )
+    allow_external_llm: Mapped[bool] = mapped_column(
+        sa.Boolean(), nullable=False, default=False, server_default=sa.false()
+    )
+    content_sha256: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    review_status: Mapped[str] = mapped_column(
+        sa.String(16), nullable=False, default="DRAFT", server_default="DRAFT"
+    )
+    reviewed_content_sha256: Mapped[str | None] = mapped_column(
+        sa.String(64), nullable=True
+    )
+    reviewed_by: Mapped[str | None] = mapped_column(sa.String(120), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class SourceSnapshot(OwnedRow, Base):
+    __tablename__ = "source_snapshots"
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "workspace_id",
+            "id",
+            name=constraint_name("uq_source_snapshots_workspace_id_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id"],
+            ["workspaces.id"],
+            name=constraint_name("fk_source_snapshots_workspace_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id", "project_id"],
+            ["projects.workspace_id", "projects.id"],
+            name=constraint_name("fk_source_snapshots_project_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id", "artifact_id"],
+            ["artifacts.workspace_id", "artifacts.id"],
+            name=constraint_name("fk_source_snapshots_artifact_id"),
+            use_alter=True,
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id", "created_by"],
+            ["users.workspace_id", "users.id"],
+            name=constraint_name("fk_source_snapshots_created_by"),
+        ),
+        sa.CheckConstraint(
+            "origin IN ('HOSTD_LOCAL', 'ARCHIVE_UPLOAD')",
+            name=constraint_name("ck_source_snapshots_origin"),
+        ),
+        sa.CheckConstraint(
+            "size_bytes > 0",
+            name=constraint_name("ck_source_snapshots_size_bytes"),
+        ),
+        sa.CheckConstraint(
+            "file_count >= 1",
+            name=constraint_name("ck_source_snapshots_file_count"),
+        ),
+        sa.Index(
+            constraint_name("ix_source_snapshots_workspace_project_created"),
+            "workspace_id",
+            "project_id",
+            "created_at",
+            "id",
+        ),
+        sa.Index(
+            constraint_name("ix_source_snapshots_workspace_project_sha256"),
+            "workspace_id",
+            "project_id",
+            "content_sha256",
+        ),
+        sa.Index(
+            constraint_name("ix_source_snapshots_workspace_artifact"),
+            "workspace_id",
+            "artifact_id",
+        ),
+    )
+    project_id: Mapped[str] = mapped_column(sa.String(36), nullable=False)
+    artifact_id: Mapped[str | None] = mapped_column(sa.String(36), nullable=True)
+    origin: Mapped[str] = mapped_column(sa.String(24), nullable=False)
+    content_sha256: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(sa.BigInteger(), nullable=False)
+    file_count: Mapped[int] = mapped_column(sa.Integer(), nullable=False)
+    label: Mapped[str | None] = mapped_column(sa.String(160), nullable=True)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(
+        sa.JSON(none_as_null=True), nullable=False, default=dict
+    )
+    archive_purged_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(), nullable=True
+    )
+    created_by: Mapped[str | None] = mapped_column(sa.String(36), nullable=True)
+
+
+class SourceSnapshotGrant(OwnedRow, Base):
+    __tablename__ = "source_snapshot_grants"
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "workspace_id",
+            "id",
+            name=constraint_name("uq_source_snapshot_grants_workspace_id_id"),
+        ),
+        sa.UniqueConstraint(
+            "workspace_id",
+            "token_sha256",
+            name=constraint_name("uq_source_snapshot_grants_ws_token_sha256"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id"],
+            ["workspaces.id"],
+            name=constraint_name("fk_source_snapshot_grants_workspace_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id", "project_id"],
+            ["projects.workspace_id", "projects.id"],
+            name=constraint_name("fk_source_snapshot_grants_project_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id", "snapshot_id"],
+            ["source_snapshots.workspace_id", "source_snapshots.id"],
+            name=constraint_name("fk_source_snapshot_grants_snapshot_id"),
+        ),
+        sa.CheckConstraint(
+            "target_kind IN ('PIPELINE_RUN', 'RELEASE')",
+            name=constraint_name("ck_source_snapshot_grants_target_kind"),
+        ),
+        sa.CheckConstraint(
+            "status IN ('ISSUED', 'REVOKED', 'EXPIRED')",
+            name=constraint_name("ck_source_snapshot_grants_status"),
+        ),
+        sa.CheckConstraint(
+            "fetch_count >= 0 AND max_fetches >= 1 AND fetch_count <= max_fetches",
+            name=constraint_name("ck_source_snapshot_grants_fetch_bounds"),
+        ),
+        sa.Index(
+            constraint_name("ix_source_snapshot_grants_ws_target"),
+            "workspace_id",
+            "target_kind",
+            "target_id",
+            "status",
+        ),
+        sa.Index(
+            constraint_name("ix_source_snapshot_grants_ws_snapshot"),
+            "workspace_id",
+            "snapshot_id",
+        ),
+    )
+    project_id: Mapped[str] = mapped_column(sa.String(36), nullable=False)
+    snapshot_id: Mapped[str] = mapped_column(sa.String(36), nullable=False)
+    target_kind: Mapped[str] = mapped_column(sa.String(24), nullable=False)
+    target_id: Mapped[str] = mapped_column(sa.String(36), nullable=False)
+    token_sha256: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    status: Mapped[str] = mapped_column(
+        sa.String(16), nullable=False, default="ISSUED", server_default="ISSUED"
+    )
+    fetch_count: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, default=0, server_default="0"
+    )
+    max_fetches: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, default=5, server_default="5"
+    )
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)

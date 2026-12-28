@@ -19,13 +19,29 @@ def password_hash(password: bytes, salt: bytes | None = None) -> str:
 
 class LocalJwtIdentityAdapter:
     def __init__(
-        self, key: bytes, lookup: Callable[[str, str], tuple[str, str] | None]
+        self,
+        key: bytes,
+        lookup: Callable[[str, str], tuple[str, str] | None],
+        *,
+        session_ttl_minutes: int = 30,
     ):
         if len(key) < 32:
             raise ValueError("JWT key must contain at least 32 bytes")
         self.key = key
         self.lookup = lookup
+        self.session_ttl_minutes = max(5, int(session_ttl_minutes))
         self.dummy_hash = password_hash(secrets.token_bytes(32))
+
+    def issue(self, workspace_id: str, subject_id: str) -> TokenGrant:
+        expires = utcnow() + timedelta(minutes=self.session_ttl_minutes)
+        claims = {
+            "sub": subject_id,
+            "wid": workspace_id,
+            "exp": expires,
+            "iss": "agentopsflow",
+            "aud": "agentopsflow-api",
+        }
+        return TokenGrant(jwt.encode(claims, self.key, algorithm="HS256"), expires)
 
     def login(self, workspace_id: str, proof: LoginProof) -> TokenGrant:
         result = self.lookup(workspace_id, proof.subject)
@@ -38,15 +54,7 @@ class LocalJwtIdentityAdapter:
         )
         if not hmac.compare_digest(candidate, stored) or not result:
             raise unauthenticated()
-        expires = utcnow() + timedelta(minutes=30)
-        claims = {
-            "sub": result[0],
-            "wid": workspace_id,
-            "exp": expires,
-            "iss": "agentopsflow",
-            "aud": "agentopsflow-api",
-        }
-        return TokenGrant(jwt.encode(claims, self.key, algorithm="HS256"), expires)
+        return self.issue(workspace_id, result[0])
 
     def verify(self, bearer: SecretBytes) -> Principal:
         try:

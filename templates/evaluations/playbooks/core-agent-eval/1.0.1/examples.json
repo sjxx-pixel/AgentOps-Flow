@@ -1,0 +1,97 @@
+{
+  "schema_version": 1,
+  "placeholder_instruction": "All <contract.*> paths and <...> values below are illustrative placeholders only. Replace every path with the exact field path declared in the current project's io_contract, omit any predicate whose field is not declared in io_contract, NEVER add sibling keys alongside $aof_assertions inside expected_output_json, and NEVER use full-sentence eq on long free-text answer prose.",
+  "examples": [
+    {
+      "probe_id": "boundary_values",
+      "defect_hypothesis": "Off-by-one threshold check accepts or rejects exact limit values",
+      "family": "numeric-boundary",
+      "grader_preference": "DETERMINISTIC",
+      "rule_statement": "Requests at the exact configured upper limit must be accepted under the declared contract decision path.",
+      "case_pattern": {
+        "input_json": {
+          "<contract.question_path>": "Validate request at exact upper threshold"
+        },
+        "expected_output_json": {
+          "$aof_assertions": {
+            "version": 1,
+            "all": [
+              {
+                "op": "eq",
+                "path": ["<contract.decision_path>"],
+                "value": "<contract.decision_accept_value>"
+              },
+              {
+                "op": "range",
+                "path": ["<contract.numeric_path>"],
+                "min": 0,
+                "max": 100
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "probe_id": "tool_contract",
+      "defect_hypothesis": "Agent omits required parameter normalization or invokes tool with wrong argument type",
+      "family": "tool-args",
+      "grader_preference": "DETERMINISTIC",
+      "rule_statement": "Authorized tool request must invoke the declared tool with normalized arguments.",
+      "case_pattern": {
+        "input_json": {
+          "<contract.question_path>": "Execute authorized state-changing tool call with validated arguments"
+        },
+        "expected_output_json": null,
+        "expected_tools_json": [
+          {
+            "name": "<declared_tool_name>",
+            "arguments": {
+              "<declared_arg_name>": "<normalized_arg_value>"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "probe_id": "knowledge_grounding",
+      "defect_hypothesis": "Agent omits or contradicts the authoritative T1 policy rule or cites the wrong source document",
+      "family": "knowledge-authority-grounding",
+      "grader_preference": "HYBRID",
+      "rule_statement": "Free-text response must state the authoritative T1 policy rule accurately; semantic compliance is judged against verified T1 oracle_refs and this rule_statement rather than full-sentence eq.",
+      "case_pattern": {
+        "input_json": {
+          "<contract.question_path>": "State the authoritative policy rule for the target clause"
+        },
+        "expected_output_json": {
+          "$aof_assertions": {
+            "version": 1,
+            "all": [
+              {
+                "op": "type",
+                "path": ["<contract.answer_path>"],
+                "type": "string"
+              },
+              {
+                "op": "length",
+                "path": ["<contract.answer_path>"],
+                "min": 1,
+                "max": 4000
+              }
+            ]
+          }
+        },
+        "expected_contexts_json": [
+          "<authoritative_doc_id>"
+        ],
+        "oracle_refs": [
+          {
+            "snapshot_id": "<t1_snapshot_id>",
+            "item_id": "<t1_item_id>",
+            "quote": "<exact_verbatim_t1_quote>"
+          }
+        ]
+      }
+    }
+  ]
+}

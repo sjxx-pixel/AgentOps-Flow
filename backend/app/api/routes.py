@@ -3,21 +3,29 @@ from uuid import UUID
 from fastapi import APIRouter, Query, Request, Response
 from pydantic import SecretBytes
 from sqlalchemy import select
-from app.api.deps import Admin, Context, Database, Service, WorkspaceId
+from app.api.deps import Admin, Context, Database, Service, WorkspaceId, require_human_admin
 from app.adapters.protocols import LoginProof
-from app.domains.workspaces import membership
+from app.domains.workspaces import agent_tokens, membership
 from app.core.probes import dependencies
 from app.models import Workspace
 from app.schemas.governance import (
+    AgentTokenCreate,
+    AgentTokenIssuedView,
+    AgentTokenView,
     AuditView,
     CredentialView,
+    GitSettings,
     Grant,
     JenkinsSettings,
     Login,
     Me,
     ModelSettings,
     NewCredential,
+    ObservabilityConnectionView,
+    ObservabilitySettings,
     Page,
+    PasswordChange,
+    PasswordChangeResult,
     PrincipalView,
     Rotation,
     WorkspaceView,
@@ -68,6 +76,18 @@ def login(
     return Grant(access_token=grant.access_token, expires_at=grant.expires_at)
 
 
+@router.post("/auth/refresh", response_model=Grant)
+def refresh_session_route(
+    request: Request,
+    response: Response,
+    ctx: Context,
+    session: Database,
+) -> Grant:
+    grant = membership.refresh(session, request.app.state.identity, ctx)
+    response.headers["Cache-Control"] = "no-store"
+    return Grant(access_token=grant.access_token, expires_at=grant.expires_at)
+
+
 @router.get("/auth/me")
 def me(ctx: Context) -> Me:
     return Me(
@@ -77,6 +97,33 @@ def me(ctx: Context) -> Me:
         workspace_id=ctx.workspace_id,
         role=ctx.role,
     )
+
+
+@router.post("/auth/password", response_model=PasswordChangeResult)
+def change_password_route(
+    data: PasswordChange,
+    request: Request,
+    response: Response,
+    ctx: Admin,
+    session: Database,
+) -> PasswordChangeResult:
+    require_human_admin(ctx)
+    bootstrap_path = (
+        request.app.state.settings.secret_key_file.parent / "bootstrap_admin_secret.txt"
+    )
+    membership.change_password(
+        session,
+        ctx,
+        current_password=(
+            data.current_password.get_secret_value().encode("utf-8")
+            if data.current_password is not None
+            else None
+        ),
+        new_password=data.new_password.get_secret_value().encode("utf-8"),
+        bootstrap_secret_path=bootstrap_path,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return PasswordChangeResult(updated=True)
 
 
 @router.get("/workspaces", response_model=Page[WorkspaceView])
@@ -136,6 +183,34 @@ def save_models(data: ModelSettings, ctx: Admin, service: Service):
     return service.settings(ctx, "models", data)
 
 
+@router.get("/settings/observability", response_model=ObservabilitySettings)
+def observability_settings(ctx: Admin, service: Service):
+    return service.settings(ctx, "observability")
+
+
+@router.put("/settings/observability", response_model=ObservabilitySettings)
+def save_observability_settings(
+    data: ObservabilitySettings, ctx: Admin, service: Service
+):
+    return service.settings(ctx, "observability", data)
+
+
+@router.post("/settings/observability/test", response_model=ObservabilityConnectionView)
+def test_observability_settings(ctx: Admin, request: Request, service: Service):
+    return service.test_observability(ctx, request.app.state.observability)
+
+
+@router.get("/settings/git", response_model=GitSettings)
+def git_settings(ctx: Admin, service: Service):
+    return service.settings(ctx, "git")
+
+
+@router.put("/settings/git", response_model=GitSettings)
+def save_git_settings(data: GitSettings, ctx: Admin, service: Service):
+    require_human_admin(ctx)
+    return service.settings(ctx, "git", data)
+
+
 @router.get("/system/dependencies")
 def probe(ctx: Context, request: Request, session: Database):
     settings = session.scalars(
@@ -145,3 +220,24 @@ def probe(ctx: Context, request: Request, session: Database):
     return dependencies(
         request.app.state.engine, request.app.state.artifacts.root, settings.get("url")
     )
+
+
+@router.get("/agent-tokens", response_model=list[AgentTokenView])
+def list_agent_tokens_route(ctx: Admin, session: Database):
+    require_human_admin(ctx)
+    return agent_tokens.list_agent_tokens(session, ctx)
+
+
+@router.post("/agent-tokens", status_code=201, response_model=AgentTokenIssuedView)
+def create_agent_token_route(
+    data: AgentTokenCreate, ctx: Admin, session: Database, response: Response
+):
+    require_human_admin(ctx)
+    response.headers["Cache-Control"] = "no-store"
+    return agent_tokens.issue_agent_token(session, ctx, data)
+
+
+@router.post("/agent-tokens/{id}/revoke", response_model=AgentTokenView)
+def revoke_agent_token_route(id: UUID, ctx: Admin, session: Database):
+    require_human_admin(ctx)
+    return agent_tokens.revoke_agent_token(session, ctx, str(id))

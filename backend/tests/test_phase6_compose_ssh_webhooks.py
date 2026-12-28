@@ -112,8 +112,12 @@ services:
     assert ovr.json()["effective"]["entry_service"] == "backend"
 
 
-def test_ac23_ac25_compose_guard_and_encrypted_env_redaction(authenticated):
+def test_ac23_ac25_compose_guard_and_encrypted_env_redaction(authenticated, monkeypatch):
     app, client, headers = authenticated
+    monkeypatch.setattr(
+        "app.core.security_guards.socket.getaddrinfo",
+        lambda host, port, *a, **k: [(0, 0, 0, "", ("93.184.216.34", port))],
+    )
     wid = headers["X-Workspace-Id"]
     me = client.get(f"{API}/auth/me", headers=headers).json()
     ctx = AccessContext(Principal(me["principal"]["id"], wid), wid, "admin", new_id())
@@ -223,9 +227,9 @@ volumes:
             "version_no": patch_res.json()["version_no"],
             "env_vars": {
                 "LLM_PROVIDER": "deepseek",
-                "DEEPSEEK_MODEL": "deepseek-v4-pro",
+                "DEEPSEEK_MODEL": "deepseek-flash",
                 "DEEPSEEK_BASE_URL": "https://api.deepseek.com",
-                "BGE_M3_MODEL_PATH": "/opt/mbz/models/bge-m3",
+                "BGE_M3_MODEL_PATH": "/opt/demo-agent/models/bge-m3",
                 "ENABLE_AUTH": "true",
                 "DEEPSEEK_API_KEY": ds_key,
                 "REDIS_URL": redis_dsn,
@@ -236,13 +240,13 @@ volumes:
     assert patch_mixed.status_code == 200, patch_mixed.text
     redactor_mixed = redactor_for(app.state, ctx)
     sample = (
-        f"provider=deepseek model=deepseek-v4-pro url=https://api.deepseek.com "
-        f"path=/opt/mbz/models/bge-m3 enabled=true key={ds_key} "
+        f"provider=deepseek model=deepseek-flash url=https://api.deepseek.com "
+        f"path=/opt/demo-agent/models/bge-m3 enabled=true key={ds_key} "
         f"redis={redis_dsn} custom={opaque_secret}"
     )
     assert redactor_mixed.redact(sample) == (
-        "provider=deepseek model=deepseek-v4-pro url=https://api.deepseek.com "
-        "path=/opt/mbz/models/bge-m3 enabled=true key=******** "
+        "provider=deepseek model=deepseek-flash url=https://api.deepseek.com "
+        "path=/opt/demo-agent/models/bge-m3 enabled=true key=******** "
         "redis=******** custom=********"
     )
 
@@ -267,7 +271,7 @@ def test_ac24_ac26_private_git_checkout_remote_ssh_and_signed_webhooks(
     ssh_cred = client.post(
         f"{API}/credentials",
         headers=headers,
-        json={"name": "lighthouse-ssh", "kind": "ssh", "secret": ssh_key},
+        json={"name": "staging-ssh", "kind": "ssh", "secret": ssh_key},
     ).json()
     hook_secret = "GiteeWebhookSigningSecret_2026"
     hook_cred = client.post(

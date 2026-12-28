@@ -28,7 +28,8 @@ const tone = computed(() => {
   font-size: 12px;
   font-weight: 600;
   line-height: 1.35;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  flex-shrink: 0;
   vertical-align: middle;
 }
 

@@ -6,8 +6,6 @@ import json
 import os
 from pathlib import Path
 
-import pytest
-
 from aof_hostd.discovery import directory_identity
 from aof_hostd.project_discovery import browse_directory, discover_projects, inspect_project
 
@@ -93,17 +91,17 @@ def test_zero_service_folder_is_not_recommended_selected_by_default(tmp_path: Pa
 def test_opaque_directory_identity_matches_across_overlapping_roots_without_path_leak(tmp_path: Path):
     parent_root = tmp_path / "dev_root"
     child_root = parent_root / "nested"
-    app_dir = child_root / "Health_Agent"
+    app_dir = child_root / "Sample_Agent"
     app_dir.mkdir(parents=True)
 
     secret = b"0123456789abcdef0123456789abcdef"
     ws_id = "11111111-1111-1111-1111-111111111111"
 
     id_from_parent = directory_identity(
-        parent_root, "nested/Health_Agent", workspace_id=ws_id, key_id="k12345678", secret=secret
+        parent_root, "nested/Sample_Agent", workspace_id=ws_id, key_id="k12345678", secret=secret
     )
     id_from_child = directory_identity(
-        child_root, "Health_Agent", workspace_id=ws_id, key_id="k12345678", secret=secret
+        child_root, "Sample_Agent", workspace_id=ws_id, key_id="k12345678", secret=secret
     )
     id_of_parent = directory_identity(
         parent_root, "nested", workspace_id=ws_id, key_id="k12345678", secret=secret
@@ -114,12 +112,12 @@ def test_opaque_directory_identity_matches_across_overlapping_roots_without_path
 
     if os.name == "nt":
         id_lowercase = directory_identity(
-            child_root, "health_agent", workspace_id=ws_id, key_id="k12345678", secret=secret
+            child_root, "sample_agent", workspace_id=ws_id, key_id="k12345678", secret=secret
         )
         assert id_lowercase["self"] == id_from_child["self"]
 
     serialized = json.dumps(id_from_parent)
-    assert "Health_Agent" not in serialized
+    assert "Sample_Agent" not in serialized
     assert "dev_root" not in serialized
     assert str(tmp_path) not in serialized
 

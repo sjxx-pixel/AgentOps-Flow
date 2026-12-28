@@ -113,11 +113,12 @@ it('loads and persists evaluation controls while preserving unrelated stage para
   await flushPromises()
   const concurrency = field(wrapper, 'Evaluation Concurrency').get<HTMLInputElement>('input')
   const trials = field(wrapper, 'Statistical Trials').get<HTMLInputElement>('input')
-  const cache = () => wrapper.get<HTMLInputElement>('.eval-settings input[type="checkbox"]')
+  const cache = () => wrapper.get<HTMLInputElement>('[data-testid="eval-allow-cache"] input[type="checkbox"]')
   expect(concurrency.element.value).toBe('1')
   expect(trials.element.value).toBe('1')
   expect(cache().element.checked).toBe(false)
-  await choose(wrapper, 'Evaluation Mode', 'live')
+  await wrapper.get('[data-testid="engine-toggle-deepeval"]').trigger('click')
+  await nextTick()
   expect(concurrency.element.value).toBe('4')
   await concurrency.setValue('6')
   await trials.setValue('3')
@@ -133,7 +134,7 @@ it('loads and persists evaluation controls while preserving unrelated stage para
   await flushPromises()
   expect(field(reopened, 'Evaluation Concurrency').get<HTMLInputElement>('input').element.value).toBe('6')
   expect(field(reopened, 'Statistical Trials').get<HTMLInputElement>('input').element.value).toBe('3')
-  expect(reopened.get<HTMLInputElement>('.eval-settings input[type="checkbox"]').element.checked).toBe(true)
+  expect(reopened.get<HTMLInputElement>('[data-testid="eval-allow-cache"] input[type="checkbox"]').element.checked).toBe(true)
 })
 
 it('saves and clears Diagnostic Routing and applies pricing only from explicit Pricing Preset selections', async () => {
@@ -141,7 +142,7 @@ it('saves and clears Diagnostic Routing and applies pricing only from explicit P
     id: 'fast', name: 'Fast', vendor: 'deepseek', protocol: 'openai_compatible', endpoint: 'https://api.deepseek.com',
     model: 'deepseek-flash', input_cost_per_1m_usd: '0.15', output_cost_per_1m_usd: '0.45',
   }
-  const deep = { ...fast, id: 'deep', name: 'Deep', model: 'deepseek-v4-pro' }
+  const deep = { ...fast, id: 'deep', name: 'Deep', model: 'deepseek-flash' }
   const save = vi.fn((body: unknown) => Response.json(body))
   mockApi((path, request) => {
     if (path.endsWith('/settings/models')) return request.method === 'PUT' ? save(JSON.parse(String(request.body))) :
@@ -153,16 +154,56 @@ it('saves and clears Diagnostic Routing and applies pricing only from explicit P
   wrappers.push(wrapper)
   await flushPromises()
   await button(wrapper, 'Models').trigger('click')
-  const costs = [field(wrapper, 'Input Cost (USD per 1M tokens)'), field(wrapper, 'Output Cost (USD per 1M tokens)')]
-  const readCosts = () => costs.map(label => label.get<HTMLInputElement>('input').element.value)
+  const readCosts = () => [
+    wrapper.get<HTMLInputElement>('[data-testid=input-cost-input]').element.value,
+    wrapper.get<HTMLInputElement>('[data-testid=output-cost-input]').element.value,
+  ]
+  const readOffPeakCosts = () => [
+    wrapper.get<HTMLInputElement>('[data-testid=off-peak-input-cost-input]').element.value,
+    wrapper.get<HTMLInputElement>('[data-testid=off-peak-output-cost-input]').element.value,
+  ]
   await choose(wrapper, 'Vendor Preset', 'openai')
   expect(readCosts()).toEqual(['0.15', '0.45'])
-  await choose(wrapper, 'Pricing Preset', 'deepseek-v4-pro (off-peak)')
-  expect(readCosts()).toEqual(['0.66', '1.98'])
+  expect(wrapper.find('[data-testid=off-peak-input-cost-input]').exists()).toBe(false)
+
+  // DeepSeek CNY peak/off-peak preset switches currency to CNY, enables tiered pricing, and preserves API Model Name
+  await choose(wrapper, 'Pricing Preset', 'deepseek-flash (CNY)')
+  expect(select(wrapper, 'Billing Currency').props('modelValue')).toBe('CNY')
+  expect(readCosts()).toEqual(['2.00', '8.00'])
+  expect(readOffPeakCosts()).toEqual(['1.00', '4.00'])
+  expect(wrapper.text()).toContain('Peak Input Cost (CNY per 1M tokens)')
+  expect(wrapper.text()).toContain('Off-Peak Output Cost (CNY per 1M tokens)')
+  expect(wrapper.get<HTMLInputElement>('[data-testid=api-model-name-input]').element.value).toBe('deepseek-flash')
+
+  // Save CNY tiered profile: USD-specific legacy fields must be null
+  await choose(wrapper, 'Thinking Mode', 'disabled')
+  await wrapper.get('[data-testid=model-settings]').trigger('submit')
+  await flushPromises()
+  expect(save).toHaveBeenLastCalledWith(expect.objectContaining({
+    profiles: [
+      expect.objectContaining({
+        id: 'fast',
+        thinking_mode: 'disabled',
+        billing_currency: 'CNY',
+        input_cost_per_1m: '2.00',
+        output_cost_per_1m: '8.00',
+        tiered_pricing_enabled: true,
+        off_peak_input_cost_per_1m: '1.00',
+        off_peak_output_cost_per_1m: '4.00',
+        input_cost_per_1m_usd: null,
+        output_cost_per_1m_usd: null,
+      }),
+      expect.objectContaining({ id: 'deep' }),
+    ],
+  }))
+
+  // Single-tier presets disable tiered pricing cleanly
   await choose(wrapper, 'Pricing Preset', 'Local / Free')
+  expect(wrapper.find('[data-testid=off-peak-input-cost-input]').exists()).toBe(false)
   expect(readCosts()).toEqual(['0', '0'])
   await choose(wrapper, 'Pricing Preset', 'gpt-4.1')
-  await costs[0].get('input').setValue('0.88')
+  expect(select(wrapper, 'Billing Currency').props('modelValue')).toBe('USD')
+  await wrapper.get('[data-testid=input-cost-input]').setValue('0.88')
   await choose(wrapper, 'Vendor Preset', 'anthropic')
   expect(readCosts()).toEqual(['0.88', '8.00'])
   await choose(wrapper, 'Fast Diagnostic Profile', 'fast')
@@ -171,7 +212,20 @@ it('saves and clears Diagnostic Routing and applies pricing only from explicit P
   await flushPromises()
   expect(save).toHaveBeenLastCalledWith(expect.objectContaining({
     diagnostic_routing: { fast_profile_id: 'fast', deep_profile_id: 'deep' },
-    profiles: [expect.objectContaining({ id: 'fast', input_cost_per_1m_usd: '0.88', output_cost_per_1m_usd: '8.00' }), expect.objectContaining({ id: 'deep' })],
+    profiles: [
+      expect.objectContaining({
+        id: 'fast',
+        billing_currency: 'USD',
+        input_cost_per_1m: '0.88',
+        output_cost_per_1m: '8.00',
+        tiered_pricing_enabled: false,
+        off_peak_input_cost_per_1m: null,
+        off_peak_output_cost_per_1m: null,
+        input_cost_per_1m_usd: '0.88',
+        output_cost_per_1m_usd: '8.00',
+      }),
+      expect.objectContaining({ id: 'deep' }),
+    ],
   }))
   expect(select(wrapper, 'Fast Diagnostic Profile').props('modelValue')).toBe('fast')
   expect(select(wrapper, 'Deep Diagnostic Profile').props('modelValue')).toBe('deep')

@@ -92,6 +92,7 @@ def configured(api):
         dict(
             PROFILE,
             id=role,
+            name=f"Profile {role}",
             is_local=True,
             credential_id=credential(request, role, "llm", role + "-test-secret"),
         )

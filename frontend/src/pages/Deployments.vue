@@ -5,10 +5,13 @@ import { useRoute, useRouter } from 'vue-router'
 import { ApiError, useApi } from '../api'
 import { useAction } from '../async'
 import {
+  environmentPath,
+  isSnapshotRun,
   projectPath,
   releasePath,
   type Credential,
   type DeploymentEnvironment,
+  type EnvironmentDecommissionRequest,
   type Project,
   type Release,
   type ReleaseLineage,
@@ -35,8 +38,10 @@ const route = useRoute()
 const router = useRouter()
 const projectContext = useProjectContext()
 const project = ref(props.id ?? props.initialProject ?? ''), revision = ref(0), lineageId = ref(''), lineageRevision = ref(0)
-const environmentOpen = ref(false), releaseOpen = ref(false), drawerOpen = ref(false)
+const environmentOpen = ref(false), releaseOpen = ref(false), drawerOpen = ref(false), decommissionOpen = ref(false)
 const editingId = ref<string | null>(null), editingVersion = ref(1)
+const decommissionTarget = ref<DeploymentEnvironment | null>(null)
+const decommissionDraft = reactive({ reason: '', confirm_external_stopped: false })
 const environment = reactive({
   name: '',
   require_manual_approval: false,
@@ -60,11 +65,16 @@ const environment = reactive({
 })
 const draft = reactive({ environment_id: '', pipeline_run_id: '', image_tag: '', image_digest: '' })
 const action = useAction()
+const membership = useLatest(
+  () => '',
+  (_, signal) => api.json<{ role?: string }>('/auth/me', { signal }).catch(() => undefined),
+)
+const isAdmin = computed(() => membership.data.value?.role === 'admin')
 const projects = useLatest(() => '', (_, signal) => projectContext.loadProjects(api, { signal }))
 watch(projects.data, list => {
   if (!project.value && list?.length && route && route.path === '/deployments') {
-    const activeGit = projectContext.activeGitProjects
-    const preferred = activeGit.find(p => p.id === projectContext.resolvedId)?.id ?? activeGit[0]?.id ?? ''
+    const active = projectContext.activeProjects
+    const preferred = active.find(p => p.id === projectContext.resolvedId)?.id ?? active[0]?.id ?? ''
     if (!preferred) return
     project.value = preferred
     if (router) void router.replace(projectSectionPath(preferred, 'deployments'))
@@ -267,8 +277,45 @@ function releaseAction(release: Release, command: 'approve' | 'rollback') {
   })
 }
 
+function openDecommission(target: DeploymentEnvironment) {
+  action.error.value = undefined
+  decommissionTarget.value = target
+  decommissionDraft.reason = ''
+  decommissionDraft.confirm_external_stopped = false
+  decommissionOpen.value = true
+}
+const canSubmitDecommission = computed(
+  () =>
+    Boolean(decommissionTarget.value) &&
+    decommissionDraft.confirm_external_stopped &&
+    decommissionDraft.reason.trim().length >= 3 &&
+    !action.busy.value,
+)
+function submitDecommission() {
+  const target = decommissionTarget.value
+  const reason = decommissionDraft.reason.trim()
+  if (!target || !decommissionDraft.confirm_external_stopped || reason.length < 3) return
+  return action.run(async () => {
+    const payload: EnvironmentDecommissionRequest = {
+      version_no: target.version_no ?? 1,
+      reason,
+      confirm_external_stopped: true,
+    }
+    await api.json<DeploymentEnvironment>(environmentPath(target.id) + '/decommission', {
+      method: 'POST',
+      body: payload,
+    })
+    decommissionOpen.value = false
+    decommissionTarget.value = null
+    refreshLists()
+  })
+}
+
 const inProgress = (release: Release) =>
   ['ACQUIRING_LOCK', 'DEPLOYING', 'VERIFYING_HEALTH', 'ROLLING_BACK'].includes(release.status)
+const activeReleaseStatuses = new Set(['PENDING_APPROVAL', 'ACQUIRING_LOCK', 'DEPLOYING', 'VERIFYING_HEALTH', 'ROLLING_BACK'])
+const hasActiveRelease = (envId: string) =>
+  Boolean(releases.data.value?.some(item => item.environment_id === envId && activeReleaseStatuses.has(item.status)))
 
 let poll: ReturnType<typeof setInterval>
 onMounted(() => {
@@ -300,7 +347,7 @@ onUnmounted(() => clearInterval(poll))
         </el-button>
       </template>
     </ProjectHeader>
-    <Failure :error="projects.error.value || (!environmentOpen && !releaseOpen ? action.error.value : undefined)" />
+    <Failure :error="projects.error.value || (!environmentOpen && !releaseOpen && !decommissionOpen ? action.error.value : undefined)" />
     <ProjectChoices v-if="!project && projects.data.value?.length === 0" :projects="projects.data.value"
       hint="Choose a project to manage its deployment environments and releases." @select="project = $event" />
     <template v-if="project">
@@ -319,20 +366,31 @@ onUnmounted(() => clearInterval(poll))
               <span v-if="row.entry_service">{{ row.entry_service }} · </span>:{{ row.container_port ?? 8080 }}{{ row.probe_mode === 'TCP' ? ' (TCP)' : (row.health_path ?? '/health') }}
             </div>
           </template></DeploymentEnvironmentColumn>
-          <DeploymentEnvironmentColumn :label="t('Manual Approval')" min-width="115"><template #default="{ row }">{{ t(row.require_manual_approval ? 'Required' : 'Automatic') }}</template></DeploymentEnvironmentColumn>
-          <DeploymentEnvironmentColumn :label="t('Deployment Lock')" min-width="115"><template #default="{ row }">
+          <DeploymentEnvironmentColumn :label="t('Manual Approval')" min-width="120"><template #default="{ row }">{{ t(row.require_manual_approval ? 'Required' : 'Automatic') }}</template></DeploymentEnvironmentColumn>
+          <DeploymentEnvironmentColumn :label="t('Deployment Lock')" min-width="120"><template #default="{ row }">
             <el-button v-if="row.locked_by_release_id" link @click="showLineage(row.locked_by_release_id)">
               <el-tag type="warning" :title="row.locked_by_release_id">{{ t('Locked') }}</el-tag>
             </el-button>
             <el-tag v-else type="success">{{ t('Available') }}</el-tag>
           </template></DeploymentEnvironmentColumn>
-          <DeploymentEnvironmentColumn :label="t('Current Healthy Release')" min-width="150"><template #default="{ row }">
+          <DeploymentEnvironmentColumn :label="t('Current Healthy Release')" min-width="155"><template #default="{ row }">
             <el-button v-if="row.current_healthy_release_id" link type="primary" :title="row.current_healthy_release_id"
               @click="showLineage(row.current_healthy_release_id)">{{ row.current_healthy_release_id.slice(0, 12) }}</el-button>
             <span v-else>—</span>
           </template></DeploymentEnvironmentColumn>
-          <DeploymentEnvironmentColumn :label="t('Action')" width="110"><template #default="{ row }">
-            <el-button size="small" plain :disabled="!!row.locked_by_release_id" @click="openEnvironment(row)">{{ t('Edit') }}</el-button>
+          <DeploymentEnvironmentColumn :label="t('Action')" min-width="235"><template #default="{ row }">
+            <div class="toolbar">
+              <el-button size="small" plain :disabled="!!row.locked_by_release_id" @click="openEnvironment(row)">{{ t('Edit') }}</el-button>
+              <el-button
+                v-if="isAdmin && row.current_healthy_release_id"
+                size="small"
+                type="danger"
+                plain
+                data-testid="decommission-env-btn"
+                :disabled="!!row.locked_by_release_id || hasActiveRelease(row.id) || action.busy.value"
+                @click="openDecommission(row)"
+              >{{ t('Decommission Environment') }}</el-button>
+            </div>
           </template></DeploymentEnvironmentColumn>
         </el-table>
       </section>
@@ -342,13 +400,13 @@ onUnmounted(() => clearInterval(poll))
         </div>
         <Failure :error="releases.error.value" />
         <el-table v-loading="releases.busy.value && releases.data.value === undefined" :data="releases.data.value ?? []" :empty-text="t('No releases yet')" size="small" row-key="id">
-          <ReleaseColumn :label="t('Environment')" min-width="125"><template #default="{ row }">{{ environmentById.get(row.environment_id)?.name ?? row.environment_id }}</template></ReleaseColumn>
-          <ReleaseColumn prop="image_tag" :label="t('Image Tag')" min-width="155" show-overflow-tooltip />
-          <ReleaseColumn :label="t('Status')" min-width="150"><template #default="{ row }">
+          <ReleaseColumn :label="t('Environment')" min-width="115"><template #default="{ row }">{{ environmentById.get(row.environment_id)?.name ?? row.environment_id }}</template></ReleaseColumn>
+          <ReleaseColumn prop="image_tag" :label="t('Image Tag')" min-width="135" show-overflow-tooltip />
+          <ReleaseColumn :label="t('Status')" min-width="115"><template #default="{ row }">
             <div class="badge-row"><Status :value="row.status" /><el-tag v-if="row.is_rollback" type="warning" size="small">{{ t('Rollback') }}</el-tag></div>
           </template></ReleaseColumn>
-          <ReleaseColumn :label="t('Time')" min-width="155"><template #default="{ row }">{{ time(row.created_at) }}</template></ReleaseColumn>
-          <ReleaseColumn :label="t('Action')" min-width="240"><template #default="{ row }">
+          <ReleaseColumn :label="t('Time')" min-width="138"><template #default="{ row }">{{ time(row.created_at) }}</template></ReleaseColumn>
+          <ReleaseColumn :label="t('Action')" min-width="210"><template #default="{ row }">
             <div class="toolbar">
               <el-button size="small" type="primary" plain @click="showLineage(row.id)">{{ t('Lineage & Health') }}</el-button>
               <el-button v-if="row.status === 'PENDING_APPROVAL'" size="small" type="success" plain :disabled="action.busy.value"
@@ -453,7 +511,7 @@ onUnmounted(() => clearInterval(poll))
         </el-select></label>
         <label>{{ t('Pipeline Run') }}<el-select v-model="draft.pipeline_run_id" filterable :loading="runs.busy.value">
           <el-option v-for="item in runs.data.value" :key="item.id" :value="item.id"
-            :label="[t(item.status), item.branch, item.commit_sha?.slice(0, 8) ?? '—', time(item.created_at)].join(' · ')" />
+            :label="[t(item.status), isSnapshotRun(item) ? t('Snapshot') : item.branch, item.commit_sha?.slice(0, 8) ?? '—', time(item.created_at)].join(' · ')" />
         </el-select></label>
         <code v-if="selectedRun" class="sha">{{ selectedRun.commit_sha }}</code>
         <el-alert v-if="isRepoComposeRelease" type="info" :closable="false" :title="t('Commit-Pinned Repository Compose Bundle')" />
@@ -466,6 +524,47 @@ onUnmounted(() => clearInterval(poll))
           <el-button :disabled="action.busy.value" @click="releaseOpen = false">{{ t('Cancel') }}</el-button>
           <el-button native-type="submit" type="primary" :loading="action.busy.value"
             :disabled="!draft.environment_id || !selectedRun || (!isRepoComposeRelease && (!draft.image_tag.trim() || !draft.image_digest.trim()))">{{ t('Create') }}</el-button>
+        </div>
+      </form>
+    </el-dialog>
+
+    <el-dialog v-model="decommissionOpen" :close-on-click-modal="false"
+      @closed="decommissionTarget = null; decommissionDraft.reason = ''; decommissionDraft.confirm_external_stopped = false"
+      :title="t('Decommission Environment') + (decommissionTarget ? ` · ${decommissionTarget.name}` : '')" width="520px">
+      <form class="form-stack" @submit.prevent="submitDecommission">
+        <el-alert
+          type="warning"
+          :closable="false"
+          show-icon
+          :title="t('Decommissioning clears this environment\'s active healthy release pointer in AgentOpsFlow so the environment or project can be retired safely. Historical release records are preserved, and external containers or services are NEVER stopped automatically.')"
+        />
+        <div v-if="decommissionTarget?.current_healthy_release_id" class="meta">
+          {{ t('Current Healthy Release') }}: <code>{{ decommissionTarget.current_healthy_release_id.slice(0, 12) }}</code>
+        </div>
+        <label>{{ t('Decommission Reason') }}
+          <el-input
+            v-model="decommissionDraft.reason"
+            data-testid="decommission-reason-input"
+            type="textarea"
+            :rows="2"
+            :maxlength="256"
+            :placeholder="t('Describe how external containers/services were stopped or handed off')"
+            required
+          />
+        </label>
+        <el-checkbox v-model="decommissionDraft.confirm_external_stopped" data-testid="decommission-confirm-checkbox">
+          {{ t('I confirm that external containers/services for this environment have been stopped or safely handed off.') }}
+        </el-checkbox>
+        <Failure :error="action.error.value" />
+        <div class="toolbar dialog-footer">
+          <el-button :disabled="action.busy.value" @click="decommissionOpen = false">{{ t('Cancel') }}</el-button>
+          <el-button
+            native-type="submit"
+            type="danger"
+            data-testid="confirm-decommission-btn"
+            :loading="action.busy.value"
+            :disabled="!canSubmitDecommission"
+          >{{ t('Confirm Decommission') }}</el-button>
         </div>
       </form>
     </el-dialog>

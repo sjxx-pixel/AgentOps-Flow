@@ -246,9 +246,8 @@ def test_lifecycle_and_provider(ws):
     assert isinstance(provider, CompanionCommandRuntimeProvider)
     handle = provider.find(ws.ctx, ws.host, runtime["client_run_token"]).handle
     assert handle and provider.observe(ws.ctx, handle).status == "RUNNING"
-    with pytest.raises(ServiceError) as exc:
-        provider.logs(ws.ctx, handle, 0)
-    assert exc.value.status == 501 and exc.value.code == "LOCAL_LOGS_DISABLED"
+    chunk = provider.logs(ws.ctx, handle, 0)
+    assert chunk.content == b"" and chunk.next_cursor == 0
     stopping = ws.post(ws.path + "/stop", key="stop")
     assert stopping["status"] == "STOPPING" and stopping["port_lease"]
     (stop,) = ws.poll([ws.observation])
@@ -318,17 +317,33 @@ def test_option_c_local_runtime_logs_disabled(ws):
     (command,) = ws.poll()
     ws.result(command, observation=ws.observation)
     path = ws.path + "/logs"
-    assert ws.client.get(API + path, headers=ws.headers).status_code == 404
+    # Bounded redacted runtime logs are re-enabled via artifact-backed JSONL ring storage.
+    empty = ws.client.get(API + path, headers=ws.headers)
+    assert empty.status_code == 200
+    assert empty.headers.get("Cache-Control") == "no-store"
+    assert empty.json()["lines"] == []
     assert ws.client.get(API + path + "/stream", headers=ws.headers).status_code == 404
-    assert (
-        ws.client.post(
-            DEVICE + path,
-            headers=ws.device(),
-            json=dict(client_run_token=runtime["client_run_token"], chunks=["line\n"]),
-        ).status_code
-        == 404
+    upload = ws.client.post(
+        DEVICE + path,
+        headers=ws.device(),
+        json=dict(
+            client_run_token=runtime["client_run_token"],
+            lines=[{"stream": "stdout", "text": "hello-runtime"}],
+        ),
     )
+    assert upload.status_code == 200
+    assert upload.json()["accepted_lines"] == 1
+    fetched = ws.client.get(API + path, headers=ws.headers)
+    assert fetched.status_code == 200
+    assert fetched.headers.get("Cache-Control") == "no-store"
+    assert [line["text"] for line in fetched.json()["lines"]] == ["hello-runtime"]
     assert not (ws.state.artifacts.root / "local-runtime-logs").exists()
+    assert (
+        ws.state.artifacts.root
+        / ws.headers["X-Workspace-Id"]
+        / "local-runtime-logs"
+        / f"{runtime['id']}.jsonl"
+    ).is_file()
 
 
 def test_cancel_before_claim_and_stop_unknown(ws):

@@ -21,8 +21,6 @@ class PolicyInput(Input):
     block_warning: bool
     allow_skipped_eval: bool = False
     risk_tier: Literal["DEV_EXPLORATORY", "STANDARD_PRODUCTION", "HIGH_RISK_PRODUCTION"] | None = None
-    calibration_preset_overrides: dict[str, JsonValue] | None = None
-    reset_calibration_preset: bool = False
     human_review_timeout_minutes: Annotated[StrictInt, Field(ge=1, le=43200)] | None = None
     rules: list[Rule]
 

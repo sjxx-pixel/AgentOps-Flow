@@ -25,7 +25,9 @@ from app.core.attestation import (
 from app.core.context import AccessContext, Principal
 from app.core.eval_policy import (
     VALID_EXECUTION_MODES,
+    canonical_engine_plan_hash,
     eval_stage,
+    normalize_stage_engines,
     validate_attested_stage_policy,
 )
 from app.core.db import one, scoped
@@ -121,7 +123,8 @@ def compute_authoritative_config_sha256(
     eval_config_hash: str | None = None,
     model_config_sha256: str | None = None,
     sut_artifact_sha256: str | None = None,
-    judge_fingerprint_sha256: str | None = None,
+    engines_plan_sha256: str | None = None,
+    source_snapshot_id: str | None = None,
 ) -> str:
     payload: dict[str, object] = {
         "version": 2,
@@ -140,8 +143,10 @@ def compute_authoritative_config_sha256(
     }
     if sut_artifact_sha256 is not None:
         payload["sut_artifact_sha256"] = sut_artifact_sha256
-    if judge_fingerprint_sha256 is not None:
-        payload["judge_fingerprint_sha256"] = judge_fingerprint_sha256
+    if engines_plan_sha256 is not None:
+        payload["engines_plan_sha256"] = engines_plan_sha256
+    if source_snapshot_id is not None:
+        payload["source_snapshot_id"] = source_snapshot_id
     return digest(payload)
 
 
@@ -173,6 +178,9 @@ def authoritative_stage_config(
         raise conflict(str(exc)) from None
     if requested_mode == "PLATFORM_ATTESTED" and stage_mode != "PLATFORM_ATTESTED":
         raise conflict("Blueprint eval stage is not configured for PLATFORM_ATTESTED mode")
+    engines_plan_sha: str | None = None
+    if stage.get("engines") is not None:
+        engines_plan_sha = canonical_engine_plan_hash(normalize_stage_engines(stage))
     auth_cfg_sha = compute_authoritative_config_sha256(
         workspace_id=ctx.workspace_id,
         project_id=pipeline.project_id,
@@ -187,7 +195,8 @@ def authoritative_stage_config(
         eval_config_hash=stage.get("eval_config_hash"),
         model_config_sha256=digest(stage.get("model_config_json") or {}),
         sut_artifact_sha256=stage.get("sut_artifact_sha256"),
-        judge_fingerprint_sha256=stage.get("judge_fingerprint_sha256"),
+        engines_plan_sha256=engines_plan_sha,
+        source_snapshot_id=getattr(pipeline, "source_snapshot_id", None),
     )
     return stage, auth_cfg_sha
 

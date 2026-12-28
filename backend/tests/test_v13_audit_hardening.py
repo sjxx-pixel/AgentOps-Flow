@@ -323,20 +323,46 @@ def _import(db, ctx, report, stage, plan):
 
 
 def test_live_target_and_judge_match_model_and_profile(api, sample):
+    from app.core.errors import ServiceError
+
     app, request, run, version, *_ = api
     ctx, params, report = sample
     profiles = [
-        dict(PROFILE, id=role, model=role + "-model") for role in ("target", "judge")
+        dict(PROFILE, id=role, name=f"Profile {role}", model=role + "-model")
+        for role in ("target", "judge")
     ]
     request("PUT", "/settings/models", json={"profiles": profiles})
     params["model_config_json"] = dict(
         mode="live", target_profile_id="target", judge_profile_id="judge"
     )
+    exported = request(
+        "GET", f"/datasets/{version['dataset_id']}/versions/{version['version_tag']}/export"
+    ).json()
+
+    # Relaxing dataset config must NOT retroactively grant external LLM egress to a
+    # historical version whose publication manifest froze inherited_allow_external_llm=False.
     with app.state.sessions.begin() as db:
         dataset = db.get(EvalDataset, version["dataset_id"])
         dataset.sensitivity_level = "INTERNAL"
         dataset.allow_external_llm = True
         db.flush()
+        with pytest.raises(ServiceError) as frozen_exc:
+            plan_evaluation(
+                db, ctx, run["project_id"], run["commit_sha"], stats.config(params), []
+            )
+        assert frozen_exc.value.status == 422 and str(frozen_exc.value) == "EGRESS_DENIED"
+
+    # Publishing a new dataset version after relaxation records the new egress ceiling.
+    live_version = request(
+        "POST",
+        f"/datasets/{version['dataset_id']}/versions/import",
+        201,
+        json={"version_tag": "v-live-egress", "cases": exported["cases"]},
+    ).json()
+    params = dict(params, dataset_version_id=live_version["id"])
+    report["run"]["dataset_version_id"] = live_version["id"]
+
+    with app.state.sessions.begin() as db:
         plan = plan_evaluation(
             db, ctx, run["project_id"], run["commit_sha"], stats.config(params), []
         )
@@ -378,6 +404,17 @@ def test_live_target_and_judge_match_model_and_profile(api, sample):
             txn.rollback()
         report["run"]["model_config_json"] = dict(valid, mode="live")
         assert _import(db, ctx, report, params, plan).verified_evidence_sha256
+
+        # Tightening dataset egress live immediately blocks even a previously allowed version.
+        with db.begin_nested() as txn:
+            db.get(EvalDataset, version["dataset_id"]).allow_external_llm = False
+            db.flush()
+            with pytest.raises(ServiceError) as tightened_exc:
+                plan_evaluation(
+                    db, ctx, run["project_id"], run["commit_sha"], stats.config(params), []
+                )
+            assert tightened_exc.value.status == 422 and str(tightened_exc.value) == "EGRESS_DENIED"
+            txn.rollback()
 
 
 @pytest.mark.parametrize("indirect", [False, True])

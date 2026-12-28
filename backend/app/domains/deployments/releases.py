@@ -13,8 +13,18 @@ from app.core.idempotency import Acceptance, IdempotencyService
 from app.core.security_guards import canonical_digest
 from app.domains.audit import append
 from app.domains.evaluations.baseline import TRUST_RANK
-from app.domains.evaluations.runs import serialize_eval_run
-from app.domains.projects import load_project, require_git_binding, require_operator
+from app.domains.evaluations.runs import (
+    run_has_authoritative_verification_cases,
+    serialize_eval_run,
+)
+from app.domains.projects import (
+    load_project,
+    load_snapshot,
+    read_snapshot_file,
+    require_git_binding,
+    require_operator,
+    resolve_snapshot_artifact_ref,
+)
 from app.domains.quality_gates.policy import check_delivery_gate_eligibility
 from app.domains.workspaces.governance import credential_digest
 from app.models import (
@@ -33,6 +43,7 @@ from app.models import (
 )
 from app.models.base import new_id
 from app.schemas.deployments import ReleaseView
+from app.schemas.projects import SourceSnapshotView
 from app.schemas.runs import DecisionView, RunView, WaiverView
 from .environments import check_owner, environment, environment_view, locked, set_owner
 from .state_machine import transition
@@ -126,37 +137,45 @@ def authorization_snapshot_digest(
     automation_policy_sha256: str | None = None,
     compose_content_sha256: str | None = None,
 ) -> str:
-    _, url, _ = require_git_binding(project)
-    proj_cred_sha = (
-        credential_digest(db, ctx, project.credential_id)
-        if db is not None and ctx is not None
-        else None
-    )
-    return canonical_digest(
-        {
-            "version": 2,
-            "pipeline_run_id": run.id,
-            "commit_sha": commit_sha or run.commit_sha,
-            "blueprint_id": run.blueprint_id,
-            "policy_id": run.policy_id,
-            "decision_id": decision.id if decision else None,
-            "decision_verdict": decision.verdict if decision else None,
-            "decision_eval_run_id": decision.eval_run_id if decision else None,
-            "waiver_id": waiver.id if waiver else None,
-            "project_status": project.status,
-            "repository_url": url,
-            "project_credential_id": project.credential_id,
-            "project_credential_sha256": proj_cred_sha,
-            "deploy_mode": env.deploy_mode,
-            "environment_config_sha256": environment_config_digest(env, db=db, ctx=ctx),
-            "automation_policy_sha256": automation_policy_sha256,
-            "compose_content_sha256": compose_content_sha256,
-            "image_tag": tag,
-            "image_digest": digest,
-            "is_rollback": is_rollback,
-            "rollback_target_release_id": rollback_target_release_id,
-        }
-    )
+    snap_id = getattr(run, "source_snapshot_id", None)
+    if snap_id is not None:
+        url = None
+        proj_cred_id = None
+        proj_cred_sha = None
+    else:
+        _, url, _ = require_git_binding(project)
+        proj_cred_id = project.credential_id
+        proj_cred_sha = (
+            credential_digest(db, ctx, project.credential_id)
+            if db is not None and ctx is not None
+            else None
+        )
+    payload: dict[str, object] = {
+        "version": 2,
+        "pipeline_run_id": run.id,
+        "commit_sha": commit_sha or run.commit_sha,
+        "blueprint_id": run.blueprint_id,
+        "policy_id": run.policy_id,
+        "decision_id": decision.id if decision else None,
+        "decision_verdict": decision.verdict if decision else None,
+        "decision_eval_run_id": decision.eval_run_id if decision else None,
+        "waiver_id": waiver.id if waiver else None,
+        "project_status": project.status,
+        "repository_url": url,
+        "project_credential_id": proj_cred_id,
+        "project_credential_sha256": proj_cred_sha,
+        "deploy_mode": env.deploy_mode,
+        "environment_config_sha256": environment_config_digest(env, db=db, ctx=ctx),
+        "automation_policy_sha256": automation_policy_sha256,
+        "compose_content_sha256": compose_content_sha256,
+        "image_tag": tag,
+        "image_digest": digest,
+        "is_rollback": is_rollback,
+        "rollback_target_release_id": rollback_target_release_id,
+    }
+    if snap_id is not None:
+        payload["source_snapshot_id"] = snap_id
+    return canonical_digest(payload)
 
 
 def resolve_compose_digest(
@@ -164,21 +183,28 @@ def resolve_compose_digest(
     compose_file: str,
     entry_service: str | None,
     compose_bytes: bytes | None,
+    *,
+    source_snapshot_id: str | None = None,
 ) -> tuple[str, str | None]:
     if compose_bytes is not None:
         compose_sha = hashlib.sha256(compose_bytes).hexdigest()
+        payload: dict[str, object] = {
+            "version": 1,
+            "mode": "REPO_COMPOSE",
+            "commit_sha": commit_sha,
+            "compose_file": compose_file,
+            "entry_service": entry_service,
+            "compose_sha256": compose_sha,
+        }
+        if source_snapshot_id is not None:
+            payload["source_snapshot_id"] = source_snapshot_id
+        return canonical_digest(payload), compose_sha
+    if source_snapshot_id is not None:
         return (
-            canonical_digest(
-                {
-                    "version": 1,
-                    "mode": "REPO_COMPOSE",
-                    "commit_sha": commit_sha,
-                    "compose_file": compose_file,
-                    "entry_service": entry_service,
-                    "compose_sha256": compose_sha,
-                }
-            ),
-            compose_sha,
+            hashlib.sha256(
+                f"repo-compose:snapshot:{source_snapshot_id}:{commit_sha}:{compose_file}:{entry_service}".encode()
+            ).hexdigest(),
+            None,
         )
     return (
         hashlib.sha256(
@@ -378,6 +404,67 @@ def _check_eval_trust_and_artifact_binding(
         )
 
 
+def _check_authoritative_evidence_trust(
+    db, ctx, run, env, compiled, decision, eval_for_artifact
+) -> None:
+    """Block self-reported/unverified authoritative scores (target or baseline) from authorizing protected delivery."""
+    if env is None or env.protection_level != "PROTECTED" or eval_for_artifact is None:
+        return
+    auth_metrics = ("AuthoritativeCorrectness", "AuthoritativeSemanticCorrectness")
+    policy_uses_authoritative = compiled.enabled and any(
+        isinstance(rule, dict)
+        and rule.get("source") in ("EVAL", "BASELINE_DELTA")
+        and rule.get("metric") in auth_metrics
+        for rule in compiled.rules
+    )
+    policy_uses_authoritative_baseline = compiled.enabled and any(
+        isinstance(rule, dict)
+        and rule.get("source") == "BASELINE_DELTA"
+        and rule.get("metric") in auth_metrics
+        for rule in compiled.rules
+    )
+    requires_authoritative_trust = (
+        policy_uses_authoritative
+        or run_has_authoritative_verification_cases(db, ctx, eval_for_artifact.id)
+    )
+    if (
+        requires_authoritative_trust
+        and TRUST_RANK.get(eval_for_artifact.trust_level, 0) < TRUST_RANK["OBSERVED"]
+    ):
+        raise ServiceError(
+            409,
+            "GATE_BLOCKED",
+            "Authoritative verification for protected delivery requires OBSERVED or ATTESTED evaluation evidence",
+        )
+    if policy_uses_authoritative_baseline and compiled.has_active_baseline_delta(decision):
+        baseline_id = decision.baseline_eval_run_id if decision else None
+        baseline_row = db.scalar(
+            scoped(ctx, EvalRun).where(
+                EvalRun.id == baseline_id,
+                EvalRun.project_id == run.project_id,
+            )
+        )
+        if baseline_row is None or TRUST_RANK.get(baseline_row.trust_level, 0) < TRUST_RANK["OBSERVED"]:
+            raise ServiceError(
+                409,
+                "GATE_BLOCKED",
+                "Authoritative baseline verification for protected delivery requires OBSERVED or ATTESTED baseline evidence",
+            )
+        if baseline_row.origin == "CACHE":
+            src = db.scalar(
+                scoped(ctx, EvalRun).where(
+                    EvalRun.id == baseline_row.cache_source_eval_run_id,
+                    EvalRun.project_id == run.project_id,
+                )
+            )
+            if src is None or TRUST_RANK.get(src.trust_level, 0) < TRUST_RANK["OBSERVED"]:
+                raise ServiceError(
+                    409,
+                    "GATE_BLOCKED",
+                    "Authoritative baseline cache source for protected delivery requires OBSERVED or ATTESTED evidence",
+                )
+
+
 def recheck_delivery_gate(
     db, ctx, run, env=None, *, expected_artifact_digest: str | None = None
 ):
@@ -414,6 +501,9 @@ def recheck_delivery_gate(
     _check_baseline_env_trust(db, ctx, run, env, compiled, decision)
     _check_eval_trust_and_artifact_binding(
         env, decision, eval_for_artifact, expected_artifact_digest
+    )
+    _check_authoritative_evidence_trust(
+        db, ctx, run, env, compiled, decision, eval_for_artifact
     )
     return decision, waiver
 
@@ -557,29 +647,22 @@ def create(
     binding = None
     stored = None
     verified_stored_keys: set[tuple[str, str, str, str]] = set()
-    compose_bytes_cache: dict[tuple[str, str, str], bytes | None] = {}
+    compose_bytes_cache: dict[tuple[str, str, str, str], bytes | None] = {}
 
-    def _inspect_compose_outside_tx(
-        repo: RepoRef, commit_sha: str, compose_file: str, entry_service: str | None,
-        allowed_prefixes: list[str], protection_level: str,
+    def _validate_and_cache_compose(
+        cache_key: tuple[str, str, str, str],
+        raw: bytes | None,
+        compose_file: str,
+        entry_service: str | None,
+        allowed_prefixes: list[str],
+        protection_level: str,
     ) -> bytes | None:
-        cache_key = (repo.url, commit_sha, compose_file)
-        if cache_key in compose_bytes_cache:
-            return compose_bytes_cache[cache_key]
-        raw = None
-        if git is not None:
-            try:
-                raw = git.read_file(ctx, repo, commit_sha, compose_file)
-            except ServiceError as exc:
-                if exc.status != 404:
-                    raise
-                raw = None
         if raw is None:
             if protection_level == "PROTECTED":
                 raise ServiceError(
                     422,
                     "VALIDATION_ERROR",
-                    f"Committed Compose file '{compose_file}' not found at pinned commit",
+                    f"Committed Compose file '{compose_file}' not found at pinned revision",
                 )
             compose_bytes_cache[cache_key] = None
             return None
@@ -595,15 +678,62 @@ def create(
         compose_bytes_cache[cache_key] = raw
         return raw
 
+    def _inspect_compose_outside_tx(
+        repo: RepoRef | None,
+        snap_id: str | None,
+        snap_art_ref: ArtifactRef | None,
+        commit_sha: str,
+        compose_file: str,
+        entry_service: str | None,
+        allowed_prefixes: list[str],
+        protection_level: str,
+    ) -> bytes | None:
+        if snap_id is not None:
+            cache_key = ("SNAPSHOT", snap_id, commit_sha, compose_file)
+            if cache_key in compose_bytes_cache:
+                return compose_bytes_cache[cache_key]
+            artifact_store = getattr(manifests, "artifacts", None)
+            raw = (
+                read_snapshot_file(artifact_store, ctx, snap_art_ref, compose_file)
+                if artifact_store is not None and snap_art_ref is not None
+                else None
+            )
+            return _validate_and_cache_compose(
+                cache_key, raw, compose_file, entry_service, allowed_prefixes, protection_level
+            )
+        assert repo is not None
+        cache_key = ("GIT", repo.url, commit_sha, compose_file)
+        if cache_key in compose_bytes_cache:
+            return compose_bytes_cache[cache_key]
+        raw = None
+        if git is not None:
+            try:
+                raw = git.read_file(ctx, repo, commit_sha, compose_file)
+            except ServiceError as exc:
+                if exc.status != 404:
+                    raise
+                raw = None
+        return _validate_and_cache_compose(
+            cache_key, raw, compose_file, entry_service, allowed_prefixes, protection_level
+        )
+
     # Pre-read external inputs (stored OCI bytes or committed Compose file) outside the mutating tx.
     pre_project = load_project(db, ctx, project_id)
-    _, pre_url, _ = require_git_binding(pre_project)
     pre_env_row = environment(db, ctx, str(data.environment_id))
     pre_run = _load_pipeline_run(db, ctx, str(data.pipeline_run_id))
     if pre_env_row.project_id != project_id or pre_run.project_id != project_id:
         raise missing()
     pre_mode = pre_env_row.deploy_mode
-    pre_repo = RepoRef(pre_url, pre_project.credential_id)
+    pre_snap_id = pre_run.source_snapshot_id
+    pre_repo: RepoRef | None = None
+    pre_snap_art_ref: ArtifactRef | None = None
+    if pre_snap_id is not None:
+        _, pre_snap_art_ref = resolve_snapshot_artifact_ref(
+            db, ctx, project_id, pre_snap_id
+        )
+    else:
+        pre_provider, pre_url, _ = require_git_binding(pre_project)
+        pre_repo = RepoRef(pre_url, pre_project.credential_id, provider=pre_provider)
     pre_commit = pre_run.commit_sha
     pre_compose_file = pre_env_row.compose_file
     pre_entry = pre_env_row.entry_service
@@ -618,7 +748,14 @@ def create(
 
     if pre_mode == "REPO_COMPOSE" and pre_commit:
         _inspect_compose_outside_tx(
-            pre_repo, pre_commit, pre_compose_file, pre_entry, pre_prefixes, pre_protection
+            pre_repo,
+            pre_snap_id,
+            pre_snap_art_ref,
+            pre_commit,
+            pre_compose_file,
+            pre_entry,
+            pre_prefixes,
+            pre_protection,
         )
     elif pre_artifact_ref is not None and pre_commit and manifests is not None:
         if manifests.verify_stored(
@@ -631,20 +768,30 @@ def create(
     def execute():
         nonlocal binding
         project = load_project(db, ctx, project_id)
-        _, url, _ = require_git_binding(project)
         if project.status == "ARCHIVED":
             raise ServiceError(409, "CONFLICT", "Project is archived")
         env = environment(db, ctx, str(data.environment_id))
         run = _load_pipeline_run(db, ctx, str(data.pipeline_run_id))
         if env.project_id != project_id or run.project_id != project_id:
             raise missing()
+        if run.source_snapshot_id is not None:
+            snap, _ = resolve_snapshot_artifact_ref(
+                db, ctx, project_id, run.source_snapshot_id
+            )
+            if run.commit_sha != snap.content_sha256:
+                raise ServiceError(
+                    409, "AUTHORIZATION_DRIFT", "Snapshot digest does not match run commit_sha"
+                )
+            cache_key = ("SNAPSHOT", run.source_snapshot_id, run.commit_sha, env.compose_file)
+        else:
+            _, url, _ = require_git_binding(project)
+            cache_key = ("GIT", url, run.commit_sha, env.compose_file)
         require_delivery_run(run)
         check_owner(env, None)
         decision, waiver = recheck_delivery_gate(db, ctx, run, env)
         compose_sha: str | None = None
         if env.deploy_mode == "REPO_COMPOSE":
             resolved_tag = data.image_tag or f"repo-compose:{run.commit_sha[:12]}"
-            cache_key = (url, run.commit_sha, env.compose_file)
             compose_bytes = compose_bytes_cache.get(cache_key)
             if env.protection_level == "PROTECTED" and compose_bytes is None:
                 raise ServiceError(
@@ -653,7 +800,11 @@ def create(
                     "Protected REPO_COMPOSE release requires verified committed Compose content",
                 )
             resolved_digest, compose_sha = resolve_compose_digest(
-                run.commit_sha, env.compose_file, env.entry_service, compose_bytes
+                run.commit_sha,
+                env.compose_file,
+                env.entry_service,
+                compose_bytes,
+                source_snapshot_id=run.source_snapshot_id,
             )
             if data.image_digest and data.image_digest != resolved_digest:
                 raise ServiceError(
@@ -829,6 +980,8 @@ def approve(db, ctx, identifier, data, key, manifests=None):
                 raise unverified()
         if run.commit_sha != row.commit_sha:
             raise ServiceError(409, "GATE_BLOCKED", "Pinned run commit changed")
+        if run.source_snapshot_id is not None:
+            resolve_snapshot_artifact_ref(db, ctx, row.project_id, run.source_snapshot_id)
         if not row.environment_config_sha256 or not row.authorization_snapshot_sha256:
             raise ServiceError(
                 409,
@@ -922,6 +1075,8 @@ def prepare_rollback(
     )
     if target.commit_sha != run.commit_sha:
         raise ServiceError(409, "GATE_BLOCKED", "Recovery commit changed")
+    if run.source_snapshot_id is not None:
+        resolve_snapshot_artifact_ref(db, ctx, env.project_id, run.source_snapshot_id)
     if env.deploy_mode != "REPO_COMPOSE":
         art = image_manifest(db, ctx, run, target.image_tag, target.image_digest)
         if art is None or (
@@ -1099,8 +1254,16 @@ def run_lineage(db, ctx, identifier):
         if evaluation
         else None
     )
+    source_snapshot = (
+        SourceSnapshotView.model_validate(
+            load_snapshot(db, ctx, run.project_id, run.source_snapshot_id)
+        )
+        if run.source_snapshot_id
+        else None
+    )
     return dict(
         pipeline_run=RunView.model_validate(run),
+        source_snapshot=source_snapshot,
         gate_decision=DecisionView.model_validate(decision) if decision else None,
         gate_waiver=WaiverView.model_validate(waiver) if waiver else None,
         eval_run=serialize_eval_run(evaluation, run.eval_plan_json) if evaluation else None,

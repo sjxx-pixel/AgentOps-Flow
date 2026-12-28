@@ -22,7 +22,7 @@ Key = Annotated[str | None,Header(alias="Idempotency-Key")]
 
 
 def _service(request: Request, db: Database):
-    return Runs(db, request.app.state.git)
+    return Runs(db, request.app.state.git, artifacts=request.app.state.artifacts)
 
 
 Service = Annotated[Runs,Depends(_service)]

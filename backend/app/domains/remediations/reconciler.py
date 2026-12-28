@@ -1,13 +1,17 @@
 """Reconcile one workspace. External calls always run outside a Session."""
 
-import logging
+from __future__ import annotations
+
 from datetime import timedelta
+import logging
+from typing import Any
 
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 from starlette.datastructures import State
 
 from app.adapters.protocols import (
+    PATCH_DIFF_CONTRACT,
     DiagnosticInput,
     EgressPolicy,
     PatchProposalInput,
@@ -19,17 +23,18 @@ from app.adapters.protocols import (
 from app.core.context import AccessContext
 from app.core.errors import ServiceError
 from app.core.eval_policy import eval_stage
+from app.core.redaction import Redactor
 from app.domains.audit import append
 from app.domains.diagnostics import (
     assert_run_egress_allowed,
     resolve_profile_model_config,
 )
 from app.domains.evaluations.dispatch import FULL_SHA
-from app.domains.quality_gates.policy import evaluate_run_gate as evaluate_gate
 from app.domains.pipelines.journal import redactor_for
 from app.domains.pipelines.runs import create_run_intent, load_run, scoped
 from app.domains.pipelines.state_machine import FINISHED
 from app.domains.projects import load_project, require_git_binding
+from app.domains.quality_gates.policy import evaluate_run_gate as evaluate_gate
 from app.models import (
     EvalRun,
     GateWaiver,
@@ -41,12 +46,14 @@ from app.models import (
 )
 from app.models.base import utcnow
 
-from .patch_guard import validate_unified_diff
+from .patch_guard import source_path_missing, validate_unified_diff
 from .proposals import (
     checked_diff,
     config_hash,
     load_proposal,
     report_for,
+    resolve_proposal_allowed_roots,
+    sync_attempt_status,
     verification_inputs,
 )
 from .state_machine import transition
@@ -60,14 +67,31 @@ def _finish(
     row: RemediationProposal,
     status: str,
     code: str | None = None,
+    *,
+    failure_details: dict[str, Any] | None = None,
 ) -> None:
     transition(row, status)
     row.failure_code = code
-    append(db, ctx, f"remediation.{status.lower()}", "remediation_proposal", row.id)
+    row.failure_details_json = failure_details
+    sync_attempt_status(db, ctx, row.id, status)
+    append(
+        db,
+        ctx,
+        f"remediation.{status.lower()}",
+        "remediation_proposal",
+        row.id,
+        details=failure_details,
+    )
 
 
 def _fail(
-    state: State, ctx: AccessContext, identifier: str, phase: str, code: str
+    state: State,
+    ctx: AccessContext,
+    identifier: str,
+    phase: str,
+    code: str,
+    *,
+    failure_details: dict[str, Any] | None = None,
 ) -> None:
     with state.sessions.begin() as db:
         row = load_proposal(db, ctx, identifier)
@@ -76,55 +100,150 @@ def _fail(
         if row.cancel_requested_at:
             _finish(db, ctx, row, "CANCELLED")
         else:
-            _finish(db, ctx, row, "FAILED", code)
+            _finish(db, ctx, row, "FAILED", code, failure_details=failure_details)
 
 
-def _generate(state: State, ctx: AccessContext, identifier: str) -> None:
+def _patch_rejected_details(
+    exc: ServiceError, raw_diff: str, redactor: Redactor
+) -> dict[str, Any]:
+    raw_category = exc.details.get("category")
+    if isinstance(raw_category, str) and raw_category:
+        category = raw_category
+    elif exc.code == "SECRET_DETECTED":
+        category = "SECRET_DETECTED"
+    else:
+        category = "INVALID_DIFF_SYNTAX"
+    details: dict[str, Any] = {
+        "rejection_category": category,
+        "reason": redactor.redact(str(exc))[:240],
+        "diff_bytes": len(raw_diff.encode("utf-8", errors="replace")),
+        "max_bytes": PATCH_DIFF_CONTRACT.max_bytes,
+        "max_files": PATCH_DIFF_CONTRACT.max_files,
+        "max_changed_lines": PATCH_DIFF_CONTRACT.max_changed_lines,
+    }
+    for key in ("line_number", "file_count", "changed_lines"):
+        value = exc.details.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            details[key] = value
+    return details
+
+
+def _safe_redactor(state: State, ctx: AccessContext) -> Redactor:
+    try:
+        return redactor_for(state, ctx)
+    except Exception:
+        return Redactor()
+
+
+def _service_error_details(
+    exc: ServiceError, redactor: Redactor
+) -> dict[str, Any] | None:
+    if exc.code != "SOURCE_PATH_MISSING":
+        return None
+    raw_missing = exc.details.get("missing_paths")
+    paths = (
+        [redactor.redact(str(path))[:240] for path in raw_missing[:8]]
+        if isinstance(raw_missing, list)
+        else []
+    )
+    return {"missing_paths": paths}
+
+
+def _claim_generation_inputs(
+    state: State, ctx: AccessContext, identifier: str
+) -> tuple[RepoRef, str, tuple[str, ...], tuple[str, ...]] | None:
     with state.sessions.begin() as db:
         row = load_proposal(db, ctx, identifier)
         if row.status != "DRAFT":
-            return
+            return None
         if row.generation_started_at:
             # A lost worker may have sent a paid request. Never send it again.
             if row.generation_started_at < utcnow() - timedelta(minutes=15):
                 _finish(db, ctx, row, "FAILED", "MODEL_OUTCOME_UNKNOWN")
-            return
+            return None
         row.generation_started_at = utcnow()
         append(db, ctx, "remediation.generate", "remediation_proposal", row.id)
+        source_run = load_run(db, ctx, row.source_run_id)
+        if source_run.source_snapshot_id is not None:
+            raise ServiceError(
+                409,
+                "GIT_REPOSITORY_REQUIRED",
+                "Automated remediation is only supported for Git-bound runs, not LOCAL_ONLY source snapshots",
+            )
         project = load_project(db, ctx, row.project_id)
-        _, url, _ = require_git_binding(project)
-        repo = RepoRef(url, project.credential_id)
-        base, paths = row.base_commit_sha, tuple(row.source_paths_json)
+        provider, url, _ = require_git_binding(project)
+        allowed_roots = resolve_proposal_allowed_roots(project, row)
+        return (
+            RepoRef(url, project.credential_id, provider=provider),
+            row.base_commit_sha,
+            tuple(row.source_paths_json),
+            allowed_roots,
+        )
 
+
+def _prepare_model_call(
+    state: State,
+    ctx: AccessContext,
+    identifier: str,
+    repo: RepoRef,
+    base: str,
+    paths: tuple[str, ...],
+    allowed_roots: tuple[str, ...],
+) -> tuple[str, DiagnosticInput, tuple[Any, ...], Redactor, RemediationLLMProvider] | None:
     git: RemediationGitProvider = state.remediation_git
+    files = git.read_source_files(ctx, repo, base, paths, allowed_roots=allowed_roots)
+    returned = {f.path for f in files}
+    missing_paths = [p for p in paths if p not in returned]
+    if missing_paths:
+        raise source_path_missing(missing_paths)
+    if tuple(f.path for f in files) != paths:
+        raise ServiceError(409, "SOURCE_CHANGED", "Source file mismatch")
+    # Recheck after Git I/O, immediately before resolving model credentials.
+    with state.sessions() as db:
+        row = load_proposal(db, ctx, identifier)
+        if row.status != "DRAFT":
+            return None
+        project = load_project(db, ctx, row.project_id)
+        resolve_proposal_allowed_roots(project, row)
+        report = report_for(db, ctx, row.diagnostic_report_id)
+        assert_run_egress_allowed(db, ctx, row.source_run_id, report.eval_run_id)
+        profile, config = resolve_profile_model_config(
+            db, ctx, row.model_profile_id, secrets=state.secrets
+        )
+        if config_hash(config) != row.model_config_sha256:
+            raise ServiceError(409, "SOURCE_CHANGED", "Model configuration changed")
+        diagnostic = DiagnosticInput(
+            report.facts_json,
+            tuple(report.hypotheses_json + report.recommended_fixes_json),
+        )
+    redactor = redactor_for(state, ctx)
+    model: RemediationLLMProvider = state.llm.configured(config, redactor)
+    return profile, diagnostic, files, redactor, model
+
+
+def _generate(state: State, ctx: AccessContext, identifier: str) -> None:
     try:
-        files = git.read_source_files(ctx, repo, base, paths)
-        if tuple(f.path for f in files) != paths:
-            raise ServiceError(409, "SOURCE_CHANGED", "Source file mismatch")
-        # Recheck after Git I/O, immediately before resolving model credentials.
-        with state.sessions() as db:
-            row = load_proposal(db, ctx, identifier)
-            if row.status != "DRAFT":
-                return
-            report = report_for(db, ctx, row.diagnostic_report_id)
-            assert_run_egress_allowed(db, ctx, row.source_run_id, report.eval_run_id)
-            profile, config = resolve_profile_model_config(
-                db, ctx, row.model_profile_id, secrets=state.secrets
-            )
-            if config_hash(config) != row.model_config_sha256:
-                raise ServiceError(409, "SOURCE_CHANGED", "Model configuration changed")
-            diagnostic = DiagnosticInput(
-                report.facts_json,
-                tuple(report.hypotheses_json + report.recommended_fixes_json),
-            )
-        redactor = redactor_for(state, ctx)
-        model: RemediationLLMProvider = state.llm.configured(config, redactor)
+        claimed = _claim_generation_inputs(state, ctx, identifier)
     except ServiceError as exc:
         _fail(state, ctx, identifier, "DRAFT", exc.code)
+        return
+    if claimed is None:
+        return
+    repo, base, paths, allowed_roots = claimed
+    try:
+        prepared = _prepare_model_call(
+            state, ctx, identifier, repo, base, paths, allowed_roots
+        )
+    except ServiceError as exc:
+        details = _service_error_details(exc, _safe_redactor(state, ctx))
+        _fail(state, ctx, identifier, "DRAFT", exc.code, failure_details=details)
         return
     except (OSError, ValueError):
         _fail(state, ctx, identifier, "DRAFT", "GENERATION_INPUT_UNAVAILABLE")
         return
+    if prepared is None:
+        return
+    profile, diagnostic, files, redactor, model = prepared
     try:
         output = model.propose_patch(
             ctx,
@@ -146,9 +265,26 @@ def _generate(state: State, ctx: AccessContext, identifier: str) -> None:
             output.patch_unified_diff,
             allowed_source_paths=set(paths),
             redactor=redactor,
+            allowed_roots=allowed_roots,
         )
-    except ServiceError:
-        _fail(state, ctx, identifier, "DRAFT", "PATCH_REJECTED")
+    except ServiceError as exc:
+        details = _patch_rejected_details(exc, output.patch_unified_diff, redactor)
+        logger.warning(
+            "Remediation patch rejected: proposal_id=%s correlation_id=%s category=%s diff_bytes=%s reason=%s",
+            identifier,
+            ctx.correlation_id,
+            details["rejection_category"],
+            details["diff_bytes"],
+            details["reason"],
+        )
+        _fail(
+            state,
+            ctx,
+            identifier,
+            "DRAFT",
+            "PATCH_REJECTED",
+            failure_details=details,
+        )
         return
     with state.sessions.begin() as db:
         row = load_proposal(db, ctx, identifier)
@@ -171,7 +307,7 @@ def _link_run(
     provider, url, _ = require_git_binding(project)
     if (
         project.status == "ARCHIVED"
-        or RepoRef(url, project.credential_id) != repo
+        or RepoRef(url, project.credential_id, provider=provider) != repo
         or candidate.branch_name != row.proposal_branch
         or not FULL_SHA.fullmatch(candidate.commit_sha)
         or candidate.commit_sha == row.base_commit_sha
@@ -217,9 +353,17 @@ def _prepare(state: State, ctx: AccessContext, identifier: str) -> None:
             _finish(db, ctx, row, "CANCELLED")
             return
         verification_inputs(db, ctx, row)
+        source_run = load_run(db, ctx, row.source_run_id)
+        if source_run.source_snapshot_id is not None:
+            raise ServiceError(
+                409,
+                "GIT_REPOSITORY_REQUIRED",
+                "Automated remediation verification is only supported for Git-bound runs, not LOCAL_ONLY source snapshots",
+            )
         project = load_project(db, ctx, row.project_id)
         provider, url, _ = require_git_binding(project)
-        repo = RepoRef(url, project.credential_id)
+        allowed_roots = resolve_proposal_allowed_roots(project, row)
+        repo = RepoRef(url, project.credential_id, provider=provider)
         local = provider == "local"
         token, commit = row.preparation_token, row.candidate_commit_sha
         base, branch = row.base_commit_sha, row.proposal_branch
@@ -233,6 +377,7 @@ def _prepare(state: State, ctx: AccessContext, identifier: str) -> None:
             branch_name=branch,
             patch_unified_diff=diff,
             preparation_token=token,
+            allowed_roots=allowed_roots,
         )
     elif not local and commit:
         candidate = git.verify_remote_candidate(
@@ -242,6 +387,7 @@ def _prepare(state: State, ctx: AccessContext, identifier: str) -> None:
             branch_name=branch,
             patch_unified_diff=diff,
             commit_sha=commit,
+            allowed_roots=allowed_roots,
         )
     else:
         raise ServiceError(409, "SOURCE_CHANGED", "Missing candidate binding")
@@ -351,28 +497,24 @@ def _evaluate_dual_mode(
     return "VERIFIED_PASS", None
 
 
-def _outcome(
-    db: Session, ctx: AccessContext, row: RemediationProposal, run: PipelineRun
-) -> tuple[str, str | None]:
-    if row.cancel_requested_at is not None:
-        return "CANCELLED", None
+def _check_run_binding(row: RemediationProposal, run: PipelineRun) -> bool:
     plan = run.eval_plan_json or {}
-    if (
-        run.trigger_type != "REMEDIATION"
-        or run.project_id != row.project_id
-        or run.commit_sha != row.candidate_commit_sha
-        or run.branch != row.proposal_branch
-        or plan.get("remediation_proposal_id") != row.id
-        or plan.get("allow_cache") is not False
-    ):
-        return "FAILED", "SOURCE_CHANGED"
-    if run.status in {"ABORTED", "SYNC_ERROR"}:
-        return "FAILED", run.status
-    decision = db.scalar(
-        scoped(ctx, QualityGateDecision).where(
-            QualityGateDecision.pipeline_run_id == run.id
-        )
+    return (
+        run.trigger_type == "REMEDIATION"
+        and run.project_id == row.project_id
+        and run.commit_sha == row.candidate_commit_sha
+        and run.branch == row.proposal_branch
+        and plan.get("remediation_proposal_id") == row.id
+        and plan.get("allow_cache") is False
     )
+
+
+def _check_decision_and_tests(
+    db: Session,
+    ctx: AccessContext,
+    run: PipelineRun,
+    decision: QualityGateDecision | None,
+) -> tuple[str, str | None] | None:
     verdict = decision.verdict if decision else None
     if verdict == "ERROR":
         return "FAILED", "GATE_ERROR"
@@ -393,6 +535,27 @@ def _outcome(
         return "VERIFIED_BLOCKED", "GATE_UNPROVEN"
     if db.scalar(scoped(ctx, GateWaiver).where(GateWaiver.decision_id == decision.id)):
         return "VERIFIED_BLOCKED", "GATE_WAIVED"
+    return None
+
+
+def _outcome(
+    db: Session, ctx: AccessContext, row: RemediationProposal, run: PipelineRun
+) -> tuple[str, str | None]:
+    if row.cancel_requested_at is not None:
+        return "CANCELLED", None
+    if not _check_run_binding(row, run):
+        return "FAILED", "SOURCE_CHANGED"
+    if run.status in {"ABORTED", "SYNC_ERROR"}:
+        return "FAILED", run.status
+    decision = db.scalar(
+        scoped(ctx, QualityGateDecision).where(
+            QualityGateDecision.pipeline_run_id == run.id
+        )
+    )
+    failure = _check_decision_and_tests(db, ctx, run, decision)
+    if failure is not None:
+        return failure
+    assert decision is not None
     blueprint = db.scalar(
         scoped(ctx, PipelineBlueprint).where(
             PipelineBlueprint.id == run.blueprint_id,
@@ -449,7 +612,15 @@ def reconcile_remediations(state: State, ctx: AccessContext) -> None:
                 try:
                     _prepare(state, ctx, identifier)
                 except ServiceError as exc:
-                    _fail(state, ctx, identifier, phase, exc.code)
+                    details = _service_error_details(exc, _safe_redactor(state, ctx))
+                    _fail(
+                        state,
+                        ctx,
+                        identifier,
+                        phase,
+                        exc.code,
+                        failure_details=details,
+                    )
                 except OSError:
                     _fail(state, ctx, identifier, phase, "PREPARATION_FAILED")
         except StaleDataError:

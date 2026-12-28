@@ -1,7 +1,6 @@
 import base64
 from dataclasses import replace
 from decimal import Decimal
-import importlib.util
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,8 +13,9 @@ import pytest
 from sqlalchemy import select
 import test_phase2_eval_and_gates as phase2
 
-from app.adapters.eval import EgressDenied, normalize_deepeval_output
+from app.adapters.eval import DeepEvalProvider, EgressDenied
 from app.adapters.llm import ModelConfig, ModelProviders
+from app.adapters.protocols import EvalEngineSpec
 from app.core.redaction import Redactor
 from app.core.context import AccessContext, Principal
 from app.core.errors import ServiceError
@@ -32,14 +32,6 @@ from app.schemas.runs import TriggerRun
 
 pytest_plugins = ["test_pipeline_runs_and_jenkins"]
 api = phase2.api
-spec = importlib.util.spec_from_file_location(
-    "judge",
-    Path(__file__).resolve().parents[2]
-    / "templates/evaluations/universal_llm_judge.py",
-)
-assert spec and spec.loader
-worker = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(worker)
 PROFILE = dict(id="one", name="A", model="model-1", endpoint="http://127.0.0.1:11434")
 MODELS = "/settings/models"
 
@@ -68,6 +60,7 @@ def test_settings_compatibility(api):
     second = dict(
         PROFILE,
         id="two",
+        name="Two",
         model="new",
         credential_id=cid,
         input_cost_per_1m_usd="1.234567",
@@ -75,14 +68,67 @@ def test_settings_compatibility(api):
     settings = dict(profiles=[PROFILE, second], default_profile_id="two")
     saved = request("PUT", MODELS, json=settings).json()
     assert saved["model"] == "new" and saved["credential_id"] == cid
+    assert saved["profiles"][1]["input_cost_per_1m"] == "1.234567"
+    assert saved["profiles"][1]["input_cost_per_1m_usd"] == "1.234567"
+    assert saved["profiles"][1]["billing_currency"] == "USD"
+    assert saved["profiles"][1]["thinking_mode"] == "default"
+    assert saved["profiles"][1]["tiered_pricing_enabled"] is False
     assert saved == request("GET", MODELS).json()
+
+    # CNY + optional peak/off-peak tiered pricing + explicit thinking_mode
+    deepseek_cny = dict(
+        PROFILE,
+        id="ds-cny",
+        vendor="deepseek",
+        model="deepseek-flash",
+        thinking_mode="disabled",
+        billing_currency="CNY",
+        input_cost_per_1m="2.00",
+        output_cost_per_1m="8.00",
+        tiered_pricing_enabled=True,
+        off_peak_input_cost_per_1m="1.00",
+        off_peak_output_cost_per_1m="4.00",
+        peak_hours_window="  UTC+8 Mon-Fri 09:00-12:00, 14:00-18:00  ",
+    )
+    saved_cny = request("PUT", MODELS, json={"profiles": [deepseek_cny]}).json()
+    p_cny = saved_cny["profiles"][0]
+    assert p_cny["thinking_mode"] == "disabled"
+    assert p_cny["billing_currency"] == "CNY"
+    assert p_cny["input_cost_per_1m"] == "2.00"
+    assert p_cny["output_cost_per_1m"] == "8.00"
+    assert p_cny["input_cost_per_1m_usd"] is None
+    assert p_cny["output_cost_per_1m_usd"] is None
+    assert p_cny["tiered_pricing_enabled"] is True
+    assert p_cny["off_peak_input_cost_per_1m"] == "1.00"
+    assert p_cny["off_peak_output_cost_per_1m"] == "4.00"
+    assert p_cny["peak_hours_window"] == "UTC+8 Mon-Fri 09:00-12:00, 14:00-18:00"
+
+    # Disabling tiered_pricing_enabled clears off-peak fields cleanly
+    saved_flat = request(
+        "PUT",
+        MODELS,
+        json={"profiles": [dict(deepseek_cny, tiered_pricing_enabled=False)]},
+    ).json()
+    p_flat = saved_flat["profiles"][0]
+    assert p_flat["tiered_pricing_enabled"] is False
+    assert p_flat["off_peak_input_cost_per_1m"] is None
+    assert p_flat["off_peak_output_cost_per_1m"] is None
+    assert p_flat["peak_hours_window"] is None
+
     wrong = credential(request, "wrong", "git", "private-git-token")
     for invalid in [
         PROFILE,
+        dict(second, name=PROFILE["name"]),
+        dict(second, name=f"  {PROFILE['name'].upper()}  "),
         dict(second, credential_id=wrong),
         dict(second, endpoint="http://169.254.169.254"),
         dict(second, is_local=1),
         dict(second, input_cost_per_1m_usd="-1"),
+        dict(second, thinking_mode="auto"),
+        dict(second, billing_currency="EUR"),
+        dict(second, billing_currency="CNY", input_cost_per_1m_usd="1.00"),
+        dict(second, billing_currency="USD", input_cost_per_1m="2.00", input_cost_per_1m_usd="1.00"),
+        dict(second, tiered_pricing_enabled=True, off_peak_input_cost_per_1m="-0.5"),
     ]:
         request("PUT", MODELS, 422, json={"profiles": [PROFILE, invalid]})
     request("PUT", MODELS, 422, json=dict(settings, default_profile_id="unknown"))
@@ -115,7 +161,7 @@ def test_protocols(api, monkeypatch, protocol, path, header):
     app, request, run, *_ = api
     secret = "vendor-private-token"
     cid = credential(request, "vendor", "llm", secret)
-    profile = dict(PROFILE, id="vendor", protocol=protocol, supports_json_mode=False)
+    profile = dict(PROFILE, id="vendor", name="Vendor", protocol=protocol, supports_json_mode=False)
     request(
         "PUT",
         MODELS,
@@ -181,31 +227,7 @@ def test_protocols(api, monkeypatch, protocol, path, header):
         "POST", f"/runs/{run['id']}/diagnostics", 201, json={"use_model": True}
     ).json()
     assert report["hypotheses_json"] == ["********"]
-    config = json.dumps({"target": profile, "judge": profile}).encode()
-    monkeypatch.setenv("AOF_EVAL_LLM_CONFIG_B64", base64.b64encode(config).decode())
-    for role in ("TARGET", "JUDGE"):
-        monkeypatch.setenv(f"AOF_{role}_LLM_API_KEY", secret)
-    records = []
-    target, judge = [
-        worker.UniversalLLMClient.from_env(
-            role, transport=transport, usage_records=records
-        )
-        for role in ("target", "judge")
-    ]
-    monkeypatch.setenv("AOF_ALLOW_EXTERNAL_LLM", "false")
-    with pytest.raises(PermissionError, match="EGRESS_DENIED"):
-        target.complete("system", "user")
-    assert len(seen) == 1 and not records
-    monkeypatch.setenv("AOF_ALLOW_EXTERNAL_LLM", "true")
-    _, prompt, completion, latency = target.complete("test", "hello")
-    assert (prompt, completion) == (15, 7) and latency >= 0
-    assert worker.score_faithfulness(judge, "answer", ["context"]) == Decimal(".75")
-    assert worker.score_multiturn_consistency(judge, ["user"], "answer") == Decimal(
-        ".75"
-    )
-    assert worker.score_answer_relevancy(judge, "q", "a") == Decimal(".75")
-    assert worker.p50_latency_ms(records) == worker.p95_latency_ms(records) == latency
-    assert worker.compute_estimated_cost_usd(records) is None
+    assert len(seen) == 1
 
 
 @pytest.mark.parametrize(
@@ -227,53 +249,6 @@ def test_unexpected_anthropic_action(reason, block):
     ctx = AccessContext(Principal("p", "w"), "w", "admin", "test")
     with pytest.raises(ServiceError):
         adapter._request(ctx, [{"content": "system"}, {"content": "user"}])
-    client = worker.UniversalLLMClient(
-        dict(
-            PROFILE,
-            protocol=config.protocol,
-            endpoint=endpoint + "/messages",
-            is_local=True,
-        ),
-        transport=transport,
-    )
-    with pytest.raises(ValueError, match="Unexpected model action"):
-        client.complete("system", "user")
-
-
-def test_worker_accounting_and_sources(monkeypatch):
-    records = [
-        dict(
-            role="target",
-            prompt_tokens=100,
-            completion_tokens=200,
-            latency_ms=n,
-            input_cost_per_1m_usd="2",
-            output_cost_per_1m_usd="3",
-        )
-        for n in range(1, 21)
-    ]
-    records.append(dict(records[0], role="judge", latency_ms=90000))
-    assert worker.p50_latency_ms(records) == 10 and worker.p95_latency_ms(records) == 19
-    assert worker.compute_estimated_cost_usd(records) == "0.016800"
-    records[-1]["completion_tokens"] = None
-    assert worker.compute_estimated_cost_usd(records) is None
-    score = worker.score_source_attribution
-    assert score([], [], True, True) == 1 and score(["x"], [], True, True) == 0
-    assert (
-        score(["a"], ["a", "b"], False, False) == 0
-        and score(["a"], ["a"], False, False) == 1
-    )
-    assert score([], None, False, False) is None
-    monkeypatch.delenv("AOF_ALLOW_EXTERNAL_LLM", raising=False)
-
-    def respond(req):
-        assert "response_format" in json.loads(req.content)
-        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
-
-    local = worker.UniversalLLMClient(
-        dict(PROFILE, is_local=True), transport=httpx.MockTransport(respond)
-    )
-    assert local.complete("test", "test", json_mode=True)[:3] == ("ok", None, None)
 
 
 def test_relative():
@@ -300,21 +275,36 @@ def test_relative():
 
 
 def test_deepeval():
-    for allowed, reason in [(False, "EGRESS_DENIED"), (True, "MODEL_UNAVAILABLE")]:
-        doc = json.loads(
-            normalize_deepeval_output(
-                {}, [], judge_configured=False, allow_external_llm=allowed
-            )
+    provider = DeepEvalProvider()
+    ctx = AccessContext(Principal("p", "w"), "w", "admin", "test")
+    with pytest.raises(EgressDenied):
+        provider.validate_and_plan(
+            EvalEngineSpec(provider="deepeval", metrics=("Faithfulness",)),
+            allow_external_llm=False,
+            has_local_llm=False,
         )
-        assert doc["run"]["failure_reason"] == reason
     metrics = [
-        dict(name=name, score=1)
-        for name in ["Multi Turn Consistency", "Source Attribution Accuracy", "Other"]
+        dict(name=name, score=1, success=True)
+        for name in ["Faithfulness", "Multi Turn Consistency", "Other"]
     ]
-    case = dict(case_key="a", input_hash="a", metrics_data=metrics)
-    assert set(
-        json.loads(normalize_deepeval_output({}, [case]))["run"]["metrics_json"]
-    ) == {"MultiTurnConsistency", "SourceAttributionAccuracy", "custom.Other"}
+    raw = json.dumps(
+        {
+            "engine_version": provider.pinned_version,
+            "results": [dict(case_key="a", input_hash="a" * 64, metrics_data=metrics)],
+        }
+    ).encode()
+    normalized = provider.normalize_raw_output(
+        ctx,
+        raw,
+        expected_hashes={"a": "a" * 64},
+        expected_version=provider.pinned_version,
+    )
+    assert set(normalized.run_metrics) == {
+        "Faithfulness",
+        "MultiTurnConsistency",
+        "custom.Other",
+    }
+    assert normalized.run_metrics["Faithfulness"] == Decimal("1.000000")
 
 
 def blueprint(request, run, version, config):
@@ -460,7 +450,7 @@ def test_jenkins_scope_and_rotation(api, tmp_path):
         for kind, value in zip(("llm", "model"), secrets, strict=True)
     ]
     profiles = [
-        dict(PROFILE, id=role, is_local=True, credential_id=cid)
+        dict(PROFILE, id=role, name=f"Profile {role}", is_local=True, credential_id=cid)
         for role, cid in zip(("t", "j"), ids, strict=True)
     ]
     request("PUT", MODELS, json=dict(profiles=profiles))
@@ -611,7 +601,7 @@ def test_audit_hardening_local_endpoint_and_scheduled_live_mode(api, tmp_path):
                     "vendor": "deepseek",
                     "protocol": "openai_compatible",
                     "endpoint": "https://api.deepseek.com",
-                    "model": "deepseek-v4-pro",
+                    "model": "deepseek-flash",
                     "is_local": True,
                 }
             ]

@@ -393,4 +393,88 @@ class ProjectLocalWorkspaceView(BaseModel):
     project_id: str
     summary: ProjectLocalSummaryView
     bindings: list[LocalBindingRuntimeView] = Field(default_factory=list)
-    local_runtime_logs_enabled: Literal[False] = False
+    local_runtime_logs_enabled: bool = True
+
+
+MAX_RUNTIME_LOG_LINES = 500
+MAX_RUNTIME_LOG_BYTES = 256 * 1024
+MAX_RUNTIME_LOG_LINE_CHARS = 4096
+
+
+class CompanionRuntimeLogLineInput(Input):
+    stream: Literal["stdout", "stderr", "system"] = "stdout"
+    text: str = Field(max_length=MAX_RUNTIME_LOG_LINE_CHARS)
+    ts: AwareDatetime | None = None
+
+
+class CompanionRuntimeLogsInput(Input):
+    client_run_token: UUID
+    lines: list[CompanionRuntimeLogLineInput] = Field(
+        default_factory=list, max_length=MAX_RUNTIME_LOG_LINES
+    )
+    dropped_lines: int = Field(default=0, ge=0)
+    dropped_bytes: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def bounded_payload(self) -> Self:
+        total = sum(len(line.text.encode("utf-8")) for line in self.lines)
+        if total > MAX_RUNTIME_LOG_BYTES:
+            raise ValueError("Runtime log batch exceeds maximum byte budget")
+        return self
+
+
+class CompanionRuntimeLogsAckView(BaseModel):
+    runtime_id: str
+    accepted_lines: int
+    last_seq: int
+    truncated: bool
+
+
+class RuntimeLogLineView(BaseModel):
+    seq: int
+    ts: datetime
+    stream: Literal["stdout", "stderr", "system"]
+    text: str
+
+
+class RuntimeLogsView(BaseModel):
+    runtime_id: str
+    status: str
+    lines: list[RuntimeLogLineView] = Field(default_factory=list)
+    next_cursor: int = 0
+    first_seq: int = 0
+    total_retained_lines: int = 0
+    total_retained_bytes: int = 0
+    truncated: bool = False
+    dropped_lines: int = 0
+    dropped_bytes: int = 0
+    max_lines: int = MAX_RUNTIME_LOG_LINES
+    max_bytes: int = MAX_RUNTIME_LOG_BYTES
+
+
+class CompanionSnapshotChunkAckView(BaseModel):
+    command_id: str
+    chunk_index: int
+    received_bytes: int
+    total_staged_bytes: int
+
+
+class CompanionSnapshotCompleteRequest(Input):
+    total_chunks: int = Field(ge=0, le=128)
+    content_sha256: Digest
+    archive_sha256: Digest | None = None
+    label: str | None = Field(default=None, max_length=160)
+    file_count: int = Field(ge=1)
+    size_bytes: int = Field(ge=1)
+    excluded_counts: dict[str, int] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list, max_length=64)
+    dedup_reuse: bool = False
+
+
+class CompanionSnapshotCompleteResponse(BaseModel):
+    snapshot_id: str
+    content_sha256: str
+    size_bytes: int
+    file_count: int
+    deduplicated: bool = False
+    warnings: list[str] = Field(default_factory=list)

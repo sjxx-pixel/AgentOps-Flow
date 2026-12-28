@@ -1,9 +1,10 @@
 from datetime import datetime
+from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy.orm import Mapped, mapped_column
 
-from .base import Base, OwnedRow, UTCDateTime, Versioned
+from .base import Base, OwnedRow, UTCDateTime, Versioned, constraint_name
 
 
 class RemediationProposal(Versioned, OwnedRow, Base):
@@ -168,4 +169,76 @@ class RemediationProposal(Versioned, OwnedRow, Base):
     replay_policy_id: Mapped[str | None] = mapped_column(sa.String(36), nullable=True)
     replay_summary_json: Mapped[dict | None] = mapped_column(
         sa.JSON(none_as_null=True), nullable=True
+    )
+    allowed_source_roots_json: Mapped[list[str] | None] = mapped_column(
+        sa.JSON(none_as_null=True), nullable=True
+    )
+    failure_details_json: Mapped[dict[str, Any] | None] = mapped_column(
+        sa.JSON(none_as_null=True), nullable=True
+    )
+
+
+class RemediationAttempt(OwnedRow, Base):
+    """Durable single-repair attempt ledger enforcing unique (workspace_id, source_pipeline_run_id)."""
+
+    __tablename__ = "remediation_attempts"
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "workspace_id",
+            "id",
+            name=constraint_name("uq_remediation_attempts_workspace_id_id"),
+        ),
+        sa.UniqueConstraint(
+            "workspace_id",
+            "source_pipeline_run_id",
+            name=constraint_name("uq_remediation_attempts_ws_source_run"),
+        ),
+        sa.UniqueConstraint(
+            "workspace_id",
+            "proposal_id",
+            name=constraint_name("uq_remediation_attempts_ws_proposal"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id"],
+            ["workspaces.id"],
+            name=constraint_name("fk_remediation_attempts_workspace_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id", "project_id"],
+            ["projects.workspace_id", "projects.id"],
+            name=constraint_name("fk_remediation_attempts_project_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id", "source_pipeline_run_id"],
+            ["pipeline_runs.workspace_id", "pipeline_runs.id"],
+            name=constraint_name("fk_remediation_attempts_source_run_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id", "proposal_id"],
+            ["remediation_proposals.workspace_id", "remediation_proposals.id"],
+            name=constraint_name("fk_remediation_attempts_proposal_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id", "requested_by"],
+            ["users.workspace_id", "users.id"],
+            name=constraint_name("fk_remediation_attempts_requested_by"),
+        ),
+        sa.CheckConstraint(
+            "attempt_status IN ('CLAIMED', 'COMPLETED', 'FAILED', 'CANCELLED')",
+            name=constraint_name("ck_remediation_attempts_status"),
+        ),
+        sa.Index(
+            constraint_name("ix_remediation_attempts_project"),
+            "workspace_id",
+            "project_id",
+            "created_at",
+            "id",
+        ),
+    )
+    project_id: Mapped[str] = mapped_column(sa.String(36), nullable=False)
+    source_pipeline_run_id: Mapped[str] = mapped_column(sa.String(36), nullable=False)
+    proposal_id: Mapped[str] = mapped_column(sa.String(36), nullable=False)
+    requested_by: Mapped[str] = mapped_column(sa.String(36), nullable=False)
+    attempt_status: Mapped[str] = mapped_column(
+        sa.String(24), nullable=False, default="CLAIMED", server_default="CLAIMED"
     )

@@ -1,6 +1,6 @@
 # ADR 0015 — Risk-tiered independent auditing, quality convergence, and anti-patch-stacking
 
-**Status:** Accepted (applies immediately to all ongoing and future development waves without altering the product Roadmap).
+**Status:** Accepted (applies immediately to all ongoing and future development waves without altering the product Roadmap; amended `2026-12-25` to retire external Codex CLI dispatch in favor of direct single-agent execution by Antigravity).
 **Respects:** [ADR 0004](0004-deterministic-five-state-quality-gate.md), [ADR 0007](0007-protected-evaluation-execution-and-evidence-authority.md), [ADR 0011](0011-platform-independent-verification-and-anti-gaming.md).
 
 ## Context
@@ -27,9 +27,9 @@ Multi-pass independent Codex audits during `v1.4-A` (5 passes, `ISS-014`), Platf
 3. **Tiered Testing, Incremental Code Health, & Persistent Evidence**:
    - Reuse installed `Ruff` (`C901`, `B`, `S`, `F`), `Mypy`, `Pytest`, and `Vitest` before introducing new tools, and run tiered verification matching change scope (local -> targeted checks; fix batch -> related regression; stage -> integration; frozen RC -> full regression & required real runtime; Judge major change/release -> coordinated Platform QA Trigger Policy).
    - Persist key test outputs, audit reports, and fix records as independent local files bound to the exact candidate revision; keep main session replies to concise summaries and paths; create recoverable checkpoints and handover artifacts per independent stage rather than relying on chat context.
-4. **External Dependency Stop Boundary & Quota Discipline**:
+4. **External Dependency Stop Boundary & Direct Execution Discipline (`2026-12-25` Amendment)**:
    - When acceptance depends on unavailable external independent QA, sealed corpora, human annotations, production credentials, or real user actions, mark the gate `BLOCKED` / awaiting external acceptance and stop autonomous development—never substitute extra code, synthetic tests, defensive layers, or extra audits.
-   - Execute only user-authorized actions, match Codex model/effort dynamically to risk within budget, and report remaining Codex account quota (`codex-dispatch --status`) after every Codex invocation.
+   - Execute only user-authorized actions directly within the primary Antigravity session (external Codex CLI dispatch and `codex-dispatch --status` quota reporting are retired per `AGENTS.md` §11).
 5. **Unchanged Core Trust, Fail-Closed Gates, & External Platform QA Standards**:
    - Protected-gate Fail Closed enforcement, Platform R&D QA physical isolation, anti-gaming and anti-lexical-rule-stacking boundaries, 10-root-cause classification, coordinated 6-point generalization verification, Wave Q3 blind cross-project verification, and 6-variant ablation (`V1–V6`) (`AGENTS.md` §§7–9, `ADR-0004`, `ADR-0007`..`0014`) remain strictly enforced without relaxation.
 

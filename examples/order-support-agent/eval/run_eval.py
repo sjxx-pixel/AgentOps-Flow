@@ -30,6 +30,7 @@ CASE_KEYS = {
     "expected_tools_json",
     "expected_contexts_json",
 }
+OPTIONAL_CASE_KEYS = {"requires_authoritative_verification"}
 UNIT = Decimal("0.000001")
 MAX_BYTES = 32 * 1024 * 1024
 
@@ -94,7 +95,11 @@ def read_dataset(path: Path) -> list[dict]:
         raise ValueError("Dataset exceeds 10,000 cases")
     seen = set()
     for case in cases:
-        if not isinstance(case, dict) or case.keys() != CASE_KEYS:
+        if (
+            not isinstance(case, dict)
+            or not CASE_KEYS.issubset(case.keys())
+            or not (case.keys() <= (CASE_KEYS | OPTIONAL_CASE_KEYS))
+        ):
             raise ValueError("Invalid Eval Case fields")
         key = case["case_key"]
         if not isinstance(key, str) or not key.strip() or len(key) > 160 or key in seen:

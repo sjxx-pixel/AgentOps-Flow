@@ -1,5 +1,7 @@
 import type { Pinia } from 'pinia'
 import { createRouter, createWebHistory } from 'vue-router'
+import { refreshDesktopSession, setUnauthorizedHandler } from './api'
+import { canSilentlyRefreshDesktopSession } from './desktop'
 import { projectIdFromPath, projectSectionPath, type ProjectSectionKey } from './navigation'
 import { useProjectContext } from './projectContext'
 import { useSession } from './session'
@@ -49,6 +51,7 @@ export function makeRouter(pinia: Pinia) {
       // Legacy top-level paths preserved for bookmarks & backward compatibility.
       { path: '/quality-gates', component: () => import('./pages/QualityGates.vue') },
       { path: '/datasets', component: () => import('./pages/Datasets.vue') },
+      { path: '/knowledge', component: () => import('./pages/Knowledge.vue') },
       { path: '/evaluations', component: () => import('./pages/Evaluations.vue') },
       { path: '/evaluations/:id', component: () => import('./pages/EvaluationDetail.vue'), props: true },
       { path: '/comparison', component: () => import('./pages/Comparison.vue'),
@@ -64,9 +67,13 @@ export function makeRouter(pinia: Pinia) {
       { path: '/:pathMatch(.*)*', redirect: '/' },
     ],
   })
-  router.beforeEach(to => {
-    const signedIn = useSession(pinia).authenticated()
+  router.beforeEach(async to => {
+    const session = useSession(pinia)
+    let signedIn = session.authenticated()
     if (to.path === '/login') return signedIn ? '/' : true
+    if (!signedIn && session.token && canSilentlyRefreshDesktopSession()) {
+      signedIn = await refreshDesktopSession(session)
+    }
     if (!signedIn) return { path: '/login', query: { next: to.fullPath } }
     const ctx = useProjectContext(pinia)
     const routeProjectId = projectIdFromPath(to.path)
@@ -90,6 +97,11 @@ export function makeRouter(pinia: Pinia) {
       }
     }
     return true
+  })
+  setUnauthorizedHandler(() => {
+    const current = router.currentRoute.value
+    if (current.path === '/login') return
+    void router.replace({ path: '/login', query: { next: current.fullPath } })
   })
   return router
 }

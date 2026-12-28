@@ -20,15 +20,21 @@ from app.domains.audit import append
 from app.domains.deployments import cleanup as deploy_cleanup
 from app.domains.diagnostics import cleanup as diag_cleanup
 from app.domains.evaluations import cleanup as eval_cleanup
+from app.domains.knowledge import cleanup as knowledge_cleanup
 from app.domains.local_workspace import LocalWorkspace
 from app.domains.pipelines import cleanup as pipe_cleanup
 from app.domains.projects import (
     check_version,
     clear_project_references,
+    clear_snapshot_artifact_refs,
     delete_project_record,
     foreign_project_references,
     load_project,
+    note_ids_for_project,
+    purge_notes_for_project,
+    purge_snapshots_for_project,
     require_operator,
+    snapshot_deletion_info,
 )
 from app.domains.quality_gates import cleanup as gate_cleanup
 from app.domains.remediations import cleanup as rem_cleanup
@@ -44,12 +50,14 @@ PRESERVED_SHARED_RESOURCES = [
     "credentials",
     "development_hosts",
     "authorized_roots",
+    "workspace_knowledge_sources",
     "workspace_settings",
     "audit_entries",
     "host_source_files",
 ]
 
 BUSINESS_HISTORY_KEYS = (
+    "source_snapshots",
     "pipeline_blueprints",
     "pipeline_runs",
     "stage_executions",
@@ -61,7 +69,6 @@ BUSINESS_HISTORY_KEYS = (
     "eval_runs",
     "eval_case_results",
     "eval_call_records",
-    "judge_calibrations",
     "custom_gate_policies",
     "quality_gate_decisions",
     "gate_waivers",
@@ -70,6 +77,11 @@ BUSINESS_HISTORY_KEYS = (
     "releases",
     "diagnostic_reports",
     "remediation_proposals",
+    "knowledge_sources",
+    "knowledge_snapshots",
+    "project_context_notes",
+    "test_generation_runs",
+    "evaluation_candidates",
 )
 
 
@@ -78,6 +90,9 @@ def _gather_project_state(
 ) -> dict[str, Any]:
     lw = LocalWorkspace(db)
     local_info = lw.project_deletion_info(ctx, project_id)
+    note_ids = note_ids_for_project(db, ctx, project_id)
+    snap_info = snapshot_deletion_info(db, ctx, project_id)
+    knowledge_info = knowledge_cleanup.project_deletion_info(db, ctx, project_id)
     pipe_info = pipe_cleanup.collect_project_ids(db, ctx, project_id)
     run_ids: list[str] = pipe_info["run_ids"]
     artifact_ids: list[str] = pipe_info["artifact_ids"]
@@ -131,17 +146,24 @@ def _gather_project_state(
         *deploy_info["foreign_refs"],
         *diag_info["foreign_refs"],
         *rem_info["foreign_refs"],
+        *knowledge_info["foreign_refs"],
+        *eval_cleanup.foreign_knowledge_snapshot_references(
+            db, ctx, project_id, knowledge_info["snapshot_ids"]
+        ),
         *lw.foreign_artifact_references(ctx, project_id, artifact_ids),
     ]
 
     counts: dict[str, int] = {
         **local_info["counts"],
+        **snap_info["counts"],
         **pipe_info["counts"],
         **eval_info["counts"],
         **gate_info["counts"],
         **deploy_info["counts"],
         **diag_info["counts"],
         **rem_info["counts"],
+        **knowledge_info["counts"],
+        "project_context_notes": len(note_ids),
     }
     delete_blockers: list[dict[str, Any]] = [
         *local_info["blockers"],
@@ -172,6 +194,8 @@ def _gather_project_state(
         "development_services": sorted(local_info["service_ids"]),
         "development_runtimes": sorted(local_info["runtime_ids"]),
         "host_commands": sorted(local_info["terminal_command_ids"]),
+        "source_snapshots": sorted(snap_info["snapshot_ids"]),
+        "source_snapshot_grants": sorted(snap_info["grant_ids"]),
         "pipeline_blueprints": sorted(pipe_info["blueprint_ids"]),
         "pipeline_runs": sorted(run_ids),
         "stage_executions": sorted(pipe_info["stage_ids"]),
@@ -183,7 +207,6 @@ def _gather_project_state(
         "eval_runs": sorted(eval_run_ids),
         "eval_case_results": sorted(eval_info["case_result_ids"]),
         "eval_call_records": sorted(eval_info["call_record_ids"]),
-        "judge_calibrations": sorted(eval_info["calibration_ids"]),
         "quality_gate_policies": sorted(gate_info["policy_ids"]),
         "quality_gate_decisions": sorted(gate_info["decision_ids"]),
         "gate_waivers": sorted(gate_info["waiver_ids"]),
@@ -192,6 +215,12 @@ def _gather_project_state(
         "releases": sorted(deploy_info["release_ids"]),
         "diagnostic_reports": sorted(diag_info["diagnostic_ids"]),
         "remediation_proposals": sorted(rem_info["proposal_ids"]),
+        "knowledge_sources": sorted(knowledge_info["source_ids"]),
+        "knowledge_snapshots": sorted(knowledge_info["snapshot_ids"]),
+        "knowledge_snapshot_items": sorted(knowledge_info["item_ids"]),
+        "project_context_notes": sorted(note_ids),
+        "test_generation_runs": sorted(eval_info["generation_run_ids"]),
+        "evaluation_candidates": sorted(eval_info["candidate_ids"]),
     }
     return {
         "counts": counts,
@@ -202,7 +231,9 @@ def _gather_project_state(
         "warnings": warnings,
         "has_business_history": has_business_history,
         "run_ids": run_ids,
-        "artifact_storage_keys": pipe_info["artifact_storage_keys"],
+        "artifact_storage_keys": sorted(
+            set(pipe_info["artifact_storage_keys"]) | set(snap_info["artifact_storage_keys"])
+        ),
     }
 
 
@@ -360,16 +391,18 @@ def delete_project(
 
     storage_keys: list[str] = []
     run_ids: list[str] = []
+    local_runtime_ids: list[str] = []
     pre_commit_tokens: dict[str, Any] = {}
     deleted_counts: dict[str, int] = {}
     project_slug = ""
     project_name = ""
     has_history = False
+    artifacts_root = getattr(getattr(state, "artifacts", None), "root", None)
+    lw = LocalWorkspace(db, artifacts_root=artifacts_root)
 
     with immediate_write_transaction(db):
         project = load_project(db, ctx, project_id, lock=True)
         check_version(project, data.version_no)
-        lw = LocalWorkspace(db)
         lw.lock_project_resources(ctx, project_id)
         project_slug = project.slug
         project_name = project.name
@@ -417,6 +450,7 @@ def delete_project(
             )
 
         run_ids = list(info["run_ids"])
+        local_runtime_ids = list(info["resource_ids"]["development_runtimes"])
         storage_keys = list(info["artifact_storage_keys"])
         artifacts_store = getattr(state, "artifacts", None)
         token_fn = getattr(artifacts_store, "content_token", None)
@@ -431,6 +465,7 @@ def delete_project(
 
         # Step 1: Break circular back-references owned by this project.
         clear_project_references(db, ctx, project_id)
+        clear_snapshot_artifact_refs(db, ctx, project_id)
         pipe_cleanup.clear_back_references(db, ctx, project_id, run_ids)
         eval_cleanup.clear_back_references(db, ctx, project_id)
 
@@ -443,8 +478,13 @@ def delete_project(
         )
         deleted_counts.update(deploy_cleanup.purge_project(db, ctx, project_id))
         deleted_counts.update(eval_cleanup.purge_project(db, ctx, project_id))
+        deleted_counts.update(knowledge_cleanup.purge_project(db, ctx, project_id))
         deleted_counts.update(pipe_cleanup.purge_project(db, ctx, project_id, run_ids))
+        deleted_counts.update(purge_snapshots_for_project(db, ctx, project_id))
         deleted_counts.update(gate_cleanup.purge_project_policies(db, ctx, project_id))
+        deleted_counts["project_context_notes"] = purge_notes_for_project(
+            db, ctx, project_id
+        )
         deleted_counts["projects"] = delete_project_record(db, ctx, project_id)
 
         append(
@@ -462,6 +502,7 @@ def delete_project(
         )
         db.commit()
 
+    lw.cleanup_runtime_logs(ctx, local_runtime_ids)
     artifact_cleanup = _cleanup_artifacts_post_commit(
         state, ctx, storage_keys, run_ids, pre_commit_tokens
     )

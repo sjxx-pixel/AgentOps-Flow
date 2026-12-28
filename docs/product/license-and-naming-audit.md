@@ -62,6 +62,7 @@ The table covers the dependency closures of the backend manifest, CI tools, and 
 | pydantic_core | 2.46.4 | MIT | Backend runtime, Demo |
 | Pygments | 2.20.0 | BSD-2-Clause | Backend build and CI, Demo |
 | PyJWT | 2.13.0 | MIT | Backend runtime |
+| PyMySQL | 1.2.4 | MIT | Backend runtime (`v1.6-A` `MYSQL_VIEW` read-only connector; ADR-0005 verified) |
 | pytest | 9.0.3 | MIT | Backend build and CI, Demo |
 | python-dotenv | 1.2.1 | BSD-3-Clause | Backend runtime |
 | python-multipart | 0.0.32 | Apache-2.0 | Backend runtime |

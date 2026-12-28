@@ -18,6 +18,7 @@ from app.adapters.ci import (
 from app.adapters.protocols import (
     DeploymentSnapshot,
     ExecutionRef,
+    GitCheckoutBinding,
     ReleaseSpec,
     SealedSecret,
 )
@@ -41,6 +42,7 @@ WORKER_DRIVER_PY = r'''
 import base64
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -56,8 +58,51 @@ def run(cmd, **kwargs):
     return subprocess.run(cmd, check=True, **kwargs)
 
 
-def checkout_snapshot(cfg: dict, dest: Path) -> None:
+def _clean_directory(dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    for child in dest.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+
+
+def _write_combined_ca(pem: str, tmp_dir: Path) -> Path:
+    ca_path = tmp_dir / "ca-bundle.crt"
+    sys_ca = Path("/etc/ssl/certs/ca-certificates.crt")
+    prefix = sys_ca.read_bytes() if sys_ca.is_file() else b""
+    combined = prefix + (b"\n" if prefix and not prefix.endswith(b"\n") else b"") + pem.encode("utf-8")
+    write_secret_file(ca_path, combined)
+    return ca_path
+
+
+def checkout_snapshot(cfg: dict, dest: Path) -> Path | None:
     sha = cfg["commit_sha"]
+    if cfg.get("source_mode") == "SNAPSHOT":
+        snapshot_id = cfg.get("source_snapshot_id") or ""
+        workspace_id = cfg.get("workspace_id") or ""
+        if not snapshot_id or not workspace_id or not os.environ.get("AOF_SNAPSHOT_FETCH_TOKEN"):
+            raise RuntimeError("Missing snapshot fetch parameters or token")
+        _clean_directory(dest)
+        archive_path = dest.parent / f"{sha}.tar.gz"
+        run(
+            [
+                "python3",
+                "/opt/aof/aof_snapshot_fetch.py",
+                "--workspace-id",
+                workspace_id,
+                "--snapshot-id",
+                snapshot_id,
+                "--expected-sha256",
+                sha,
+                "--dest",
+                str(dest),
+                "--save-archive",
+                str(archive_path),
+            ]
+        )
+        return archive_path
+
     branch = cfg["branch"]
     repo_url = cfg["repository_url"]
     if (dest / ".git").is_dir():
@@ -65,20 +110,26 @@ def checkout_snapshot(cfg: dict, dest: Path) -> None:
             ["git", "rev-parse", "HEAD"], cwd=dest, text=True, capture_output=True
         )
         if head.returncode == 0 and head.stdout.strip() == sha:
-            run(["git", "reset", "--hard", sha], cwd=dest)
-            run(["git", "clean", "-fdx"], cwd=dest)
-            return
-    dest.mkdir(parents=True, exist_ok=True)
-    for child in dest.iterdir():
-        if child.is_dir():
-            subprocess.run(["rm", "-rf", str(child)], check=True)
-        else:
-            child.unlink()
+            run(["git", "-c", "core.hooksPath=/dev/null", "reset", "--hard", sha], cwd=dest)
+            run(["git", "-c", "core.hooksPath=/dev/null", "clean", "-fdx"], cwd=dest)
+            return None
+    _clean_directory(dest)
     obj_fmt = "sha256" if len(sha) == 64 else "sha1"
     run(["git", "init", f"--object-format={obj_fmt}"], cwd=dest)
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
-    askpass_path = None
+    env.pop("GIT_ASKPASS", None)
+    env.pop("GIT_SSL_CAINFO", None)
+    env.pop("GIT_SSH_COMMAND", None)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="aof-git-"))
+    os.chmod(tmp_dir, 0o700)
+    hardened_flags = [
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.symlinks=false",
+        "-c", "protocol.ext.allow=never",
+        "-c", "transfer.fsckObjects=true",
+        "-c", "fetch.fsckObjects=true",
+    ]
     try:
         if repo_url.startswith(("file:///mnt/demo-repos/", "/mnt/demo-repos/")):
             local_repo = os.path.realpath(repo_url.removeprefix("file://"))
@@ -89,6 +140,7 @@ def checkout_snapshot(cfg: dict, dest: Path) -> None:
                     "git",
                     "-c",
                     f"safe.directory={local_repo}",
+                    *hardened_flags,
                     "fetch",
                     "--no-tags",
                     "--",
@@ -98,35 +150,84 @@ def checkout_snapshot(cfg: dict, dest: Path) -> None:
                 cwd=dest,
                 env=env,
             )
-        elif repo_url.startswith("https://"):
+        elif repo_url.startswith(("https://", "http://")):
+            proto = "https" if repo_url.startswith("https://") else "http"
+            env["GIT_ALLOW_PROTOCOL"] = proto
+            git_ca_pem = cfg.get("git_ca_bundle_pem")
+            if git_ca_pem:
+                env["GIT_SSL_CAINFO"] = str(_write_combined_ca(git_ca_pem, tmp_dir))
             git_pass = os.environ.get("AOF_GIT_PASS", "")
             git_user = os.environ.get("AOF_GIT_USER", "oauth2")
             if git_pass:
-                fd, askpass_path = tempfile.mkstemp(prefix="aof-askpass-")
-                os.chmod(askpass_path, 0o700)
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(
+                askpass_path = tmp_dir / "askpass"
+                write_secret_file(
+                    askpass_path,
+                    (
                         "#!/bin/sh\n"
                         'case "$1" in\n'
                         '  *Username*|*username*) printf "%s\\n" "$AOF_GIT_USER" ;;\n'
                         '  *) printf "%s\\n" "$AOF_GIT_PASS" ;;\n'
                         "esac\n"
-                    )
-                env["GIT_ASKPASS"] = askpass_path
+                    ).encode("utf-8"),
+                )
+                os.chmod(askpass_path, 0o700)
+                env["GIT_ASKPASS"] = str(askpass_path)
                 env["AOF_GIT_USER"] = git_user
                 env["AOF_GIT_PASS"] = git_pass
             run(
-                ["git", "fetch", "--no-tags", "--", repo_url, f"refs/heads/{branch}"],
+                [
+                    "git",
+                    *hardened_flags,
+                    "-c",
+                    "http.followRedirects=false",
+                    "fetch",
+                    "--no-tags",
+                    "--",
+                    repo_url,
+                    f"refs/heads/{branch}",
+                ],
+                cwd=dest,
+                env=env,
+            )
+        elif repo_url.startswith("ssh://"):
+            known_hosts = cfg.get("git_ssh_known_hosts") or ""
+            key_b64 = os.environ.get("AOF_GIT_SSH_KEY_B64", "")
+            if not known_hosts.strip() or not key_b64:
+                raise RuntimeError("Missing Git SSH key or known_hosts")
+            key_bytes = base64.b64decode(key_b64)
+            if not key_bytes.endswith(b"\n"):
+                key_bytes += b"\n"
+            key_file = tmp_dir / "id_key"
+            kh_file = tmp_dir / "known_hosts"
+            write_secret_file(key_file, key_bytes)
+            write_secret_file(kh_file, known_hosts.encode("utf-8"))
+            env["GIT_ALLOW_PROTOCOL"] = "ssh"
+            env["GIT_SSH_COMMAND"] = (
+                f"ssh -i '{key_file}' -o BatchMode=yes -o StrictHostKeyChecking=yes "
+                f"-o UserKnownHostsFile='{kh_file}' -o IdentitiesOnly=yes "
+                "-o ForwardAgent=no -o PermitLocalCommand=no -o ProxyCommand=none "
+                "-o ConnectTimeout=15"
+            )
+            run(
+                [
+                    "git",
+                    *hardened_flags,
+                    "fetch",
+                    "--no-tags",
+                    "--",
+                    repo_url,
+                    f"refs/heads/{branch}",
+                ],
                 cwd=dest,
                 env=env,
             )
         else:
             raise RuntimeError("Unsupported repository URL")
-        run(["git", "merge-base", "--is-ancestor", sha, "FETCH_HEAD"], cwd=dest)
-        run(["git", "checkout", "--detach", sha], cwd=dest)
+        run(["git", "-c", "core.hooksPath=/dev/null", "merge-base", "--is-ancestor", sha, "FETCH_HEAD"], cwd=dest)
+        run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.symlinks=false", "checkout", "--detach", sha], cwd=dest)
     finally:
-        if askpass_path and os.path.exists(askpass_path):
-            os.unlink(askpass_path)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return None
 
 
 def build_dotenv_bytes(cfg: dict) -> bytes:
@@ -277,7 +378,12 @@ def local_external_probe(project: str, compose_path: Path, service: str, cfg: di
     raise RuntimeError(f"Entry service '{service}' failed probe: {last_err}")
 
 
-def remote_ssh_deploy(cfg: dict, snapshot_dir: Path | None, managed_json: str | None) -> None:
+def remote_ssh_deploy(
+    cfg: dict,
+    snapshot_dir: Path | None,
+    managed_json: str | None,
+    snapshot_archive: Path | None = None,
+) -> None:
     tmp_dir, ssh_cmd = ssh_context(cfg)
     try:
         rdir = f'{cfg["remote_deploy_dir"]}/releases/{cfg["commit_sha"]}'
@@ -291,19 +397,35 @@ def remote_ssh_deploy(cfg: dict, snapshot_dir: Path | None, managed_json: str | 
             run([*ssh_cmd, f"cat > '{rdir}/compose.json'"], input=managed_json.encode("utf-8"))
         else:
             assert snapshot_dir is not None
-            tar_proc = subprocess.Popen(
-                ["git", "archive", "--format=tar", cfg["commit_sha"]],
-                cwd=snapshot_dir,
-                stdout=subprocess.PIPE,
-            )
-            assert tar_proc.stdout is not None
-            run([*ssh_cmd, f"tar -xf - -C '{rdir}'"], stdin=tar_proc.stdout)
-            if tar_proc.wait() != 0:
-                raise RuntimeError("git archive failed")
+            if cfg.get("source_mode") == "SNAPSHOT":
+                if snapshot_archive is None or not snapshot_archive.is_file():
+                    raise RuntimeError("Verified snapshot archive missing for remote SSH deploy")
+                with snapshot_archive.open("rb") as arch_fh:
+                    run(
+                        [
+                            *ssh_cmd,
+                            f"tar --no-same-owner --no-same-permissions -xzf - -C '{rdir}'",
+                        ],
+                        stdin=arch_fh,
+                    )
+                cpath = (snapshot_dir / cfile).resolve()
+                if not cpath.is_relative_to(snapshot_dir.resolve()) or not cpath.is_file():
+                    raise RuntimeError(f"Compose file '{cfile}' not found in source snapshot")
+                committed_compose = cpath.read_bytes()
+            else:
+                tar_proc = subprocess.Popen(
+                    ["git", "archive", "--format=tar", cfg["commit_sha"]],
+                    cwd=snapshot_dir,
+                    stdout=subprocess.PIPE,
+                )
+                assert tar_proc.stdout is not None
+                run([*ssh_cmd, f"tar -xf - -C '{rdir}'"], stdin=tar_proc.stdout)
+                if tar_proc.wait() != 0:
+                    raise RuntimeError("git archive failed")
 
-            committed_compose = subprocess.check_output(
-                ["git", "show", f'{cfg["commit_sha"]}:{cfile}'], cwd=snapshot_dir
-            )
+                committed_compose = subprocess.check_output(
+                    ["git", "show", f'{cfg["commit_sha"]}:{cfile}'], cwd=snapshot_dir
+                )
             if cfg.get("expected_compose_sha256"):
                 import hashlib as _hl
                 if _hl.sha256(committed_compose).hexdigest() != cfg["expected_compose_sha256"]:
@@ -397,7 +519,7 @@ def remote_ssh_deploy(cfg: dict, snapshot_dir: Path | None, managed_json: str | 
         )
         run([*ssh_cmd, remote_sh])
     finally:
-        subprocess.run(["rm", "-rf", str(tmp_dir)], check=False)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def remote_ssh_probe(cfg: dict) -> str:
@@ -520,7 +642,7 @@ PYEOF"""
         )
         return res.stdout.strip()
     finally:
-        subprocess.run(["rm", "-rf", str(tmp_dir)], check=False)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def main() -> None:
@@ -533,80 +655,85 @@ def main() -> None:
         if cfg["deploy_mode"] == "MANAGED_IMAGE"
         else None
     )
-    if cfg["deploy_mode"] == "REPO_COMPOSE":
-        checkout_snapshot(cfg, snapshot_dir)
-        compose_path = (snapshot_dir / cfg["compose_file"]).resolve()
-        if not compose_path.is_relative_to(snapshot_dir.resolve()) or not compose_path.is_file():
-            raise RuntimeError(f"Compose file '{cfg['compose_file']}' not found at commit")
-        compose_bytes = compose_path.read_bytes()
-        if cfg.get("expected_compose_sha256"):
-            import hashlib as _hl
-            if _hl.sha256(compose_bytes).hexdigest() != cfg["expected_compose_sha256"]:
-                raise RuntimeError("Compose file digest does not match authorized release snapshot")
-        compose_guard.validate_repo_compose(
-            compose_bytes.decode("utf-8"),
-            cfg["entry_service"],
-            cfg["allowed_bind_prefixes"],
-            require_digest_locked=bool(cfg.get("no_build")),
-        )
-    if action == "deploy":
-        if cfg["target_type"] == "REMOTE_SSH_COMPOSE":
-            remote_ssh_deploy(cfg, snapshot_dir, managed_json)
-        elif cfg["deploy_mode"] == "REPO_COMPOSE":
-            env_path = snapshot_dir / ".aof.env"
-            write_secret_file(env_path, build_dotenv_bytes(cfg))
-            try:
-                build_opt = "--no-build" if cfg.get("no_build") else "--build"
-                run(
-                    [
-                        "docker-compose",
-                        "-p",
-                        project,
-                        "-f",
-                        cfg["compose_file"],
-                        "--env-file",
-                        ".aof.env",
-                        "up",
-                        "-d",
-                        build_opt,
-                        "--remove-orphans",
-                    ],
-                    cwd=snapshot_dir,
-                )
-            finally:
-                if env_path.exists():
-                    env_path.unlink()
-        else:
-            env_path = Path(".aof.env")
-            write_secret_file(env_path, build_dotenv_bytes(cfg))
-            try:
-                run(
-                    [
-                        "docker-compose",
-                        "-p",
-                        project,
-                        "-f",
-                        "compose.json",
-                        "--env-file",
-                        ".aof.env",
-                        "up",
-                        "-d",
-                        "app",
-                    ]
-                )
-            finally:
-                if env_path.exists():
-                    env_path.unlink()
-    elif action == "verify":
-        if cfg["target_type"] == "REMOTE_SSH_COMPOSE":
-            marker = remote_ssh_probe(cfg)
-        elif cfg["deploy_mode"] == "REPO_COMPOSE":
-            marker = local_external_probe(
-                project, snapshot_dir / cfg["compose_file"], cfg["entry_service"], cfg
+    snapshot_archive: Path | None = None
+    try:
+        if action == "deploy" and cfg["deploy_mode"] == "REPO_COMPOSE":
+            snapshot_archive = checkout_snapshot(cfg, snapshot_dir)
+            compose_path = (snapshot_dir / cfg["compose_file"]).resolve()
+            if not compose_path.is_relative_to(snapshot_dir.resolve()) or not compose_path.is_file():
+                raise RuntimeError(f"Compose file '{cfg['compose_file']}' not found at commit")
+            compose_bytes = compose_path.read_bytes()
+            if cfg.get("expected_compose_sha256"):
+                import hashlib as _hl
+                if _hl.sha256(compose_bytes).hexdigest() != cfg["expected_compose_sha256"]:
+                    raise RuntimeError("Compose file digest does not match authorized release snapshot")
+            compose_guard.validate_repo_compose(
+                compose_bytes.decode("utf-8"),
+                cfg["entry_service"],
+                cfg["allowed_bind_prefixes"],
+                require_digest_locked=bool(cfg.get("no_build")),
             )
-        else:
-            marker = local_external_probe(project, Path("compose.json").resolve(), "app", cfg)
-        Path("marker.txt").write_text(marker + "\n", encoding="utf-8")
+        if action == "deploy":
+            if cfg["target_type"] == "REMOTE_SSH_COMPOSE":
+                remote_ssh_deploy(cfg, snapshot_dir, managed_json, snapshot_archive=snapshot_archive)
+            elif cfg["deploy_mode"] == "REPO_COMPOSE":
+                env_path = snapshot_dir / ".aof.env"
+                write_secret_file(env_path, build_dotenv_bytes(cfg))
+                try:
+                    build_opt = "--no-build" if cfg.get("no_build") else "--build"
+                    run(
+                        [
+                            "docker-compose",
+                            "-p",
+                            project,
+                            "-f",
+                            cfg["compose_file"],
+                            "--env-file",
+                            ".aof.env",
+                            "up",
+                            "-d",
+                            build_opt,
+                            "--remove-orphans",
+                        ],
+                        cwd=snapshot_dir,
+                    )
+                finally:
+                    if env_path.exists():
+                        env_path.unlink()
+            else:
+                env_path = Path(".aof.env")
+                write_secret_file(env_path, build_dotenv_bytes(cfg))
+                try:
+                    run(
+                        [
+                            "docker-compose",
+                            "-p",
+                            project,
+                            "-f",
+                            "compose.json",
+                            "--env-file",
+                            ".aof.env",
+                            "up",
+                            "-d",
+                            "app",
+                        ]
+                    )
+                finally:
+                    if env_path.exists():
+                        env_path.unlink()
+        elif action == "verify":
+            if cfg["target_type"] == "REMOTE_SSH_COMPOSE":
+                marker = remote_ssh_probe(cfg)
+            elif cfg["deploy_mode"] == "REPO_COMPOSE":
+                marker = local_external_probe(
+                    project, snapshot_dir / cfg["compose_file"], cfg["entry_service"], cfg
+                )
+            else:
+                marker = local_external_probe(project, Path("compose.json").resolve(), "app", cfg)
+            Path("marker.txt").write_text(marker + "\n", encoding="utf-8")
+    finally:
+        if snapshot_archive is not None and snapshot_archive.exists():
+            snapshot_archive.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
@@ -734,9 +861,11 @@ class JenkinsComposeDeploymentAdapter(JenkinsAdapter):
     def _render_extended_script(
         self,
         spec: ComposeReleaseSpec,
-        git_jcred: str | None,
+        git_binding: GitCheckoutBinding,
         env_jcred: str | None,
         ssh_jcred: str | None,
+        *,
+        workspace_id: str,
     ) -> str:
         guard_b64 = base64.b64encode(
             inspect.getsource(compose_guard).encode("utf-8")
@@ -744,6 +873,7 @@ class JenkinsComposeDeploymentAdapter(JenkinsAdapter):
         driver_b64 = base64.b64encode(WORKER_DRIVER_PY.encode("utf-8")).decode("ascii")
         cfg_payload = {
             "release_id": spec.release_id,
+            "workspace_id": workspace_id,
             "compose_project_name": spec.compose_project_name,
             "commit_sha": spec.commit_sha,
             "deploy_mode": spec.deploy_mode,
@@ -754,8 +884,13 @@ class JenkinsComposeDeploymentAdapter(JenkinsAdapter):
             "probe_mode": spec.probe_mode,
             "health_path": spec.health_path,
             "ready_path": spec.ready_path,
+            "source_mode": spec.source_mode,
+            "source_snapshot_id": spec.source_snapshot_id,
             "repository_url": spec.repository_url,
             "branch": spec.branch,
+            "git_auth_mode": git_binding.auth_mode,
+            "git_ssh_known_hosts": git_binding.ssh_known_hosts,
+            "git_ca_bundle_pem": git_binding.ca_bundle_pem,
             "allowed_bind_prefixes": list(spec.allowed_bind_prefixes),
             "ssh_host": spec.ssh_host,
             "ssh_port": int(spec.ssh_port),
@@ -775,9 +910,13 @@ class JenkinsComposeDeploymentAdapter(JenkinsAdapter):
                 f"writeFile file: 'compose.json', text: '{m_b64}', encoding: 'Base64'\n                "
             )
         bindings: list[str] = []
-        if git_jcred:
+        if git_binding.auth_mode == "HTTP_ASKPASS" and git_binding.jcred_id:
             bindings.append(
-                f"usernamePassword(credentialsId: '{git_jcred}', usernameVariable: 'AOF_GIT_USER', passwordVariable: 'AOF_GIT_PASS')"
+                f"usernamePassword(credentialsId: '{git_binding.jcred_id}', usernameVariable: 'AOF_GIT_USER', passwordVariable: 'AOF_GIT_PASS')"
+            )
+        elif git_binding.auth_mode == "SSH_KEY" and git_binding.jcred_id:
+            bindings.append(
+                f"string(credentialsId: '{git_binding.jcred_id}', variable: 'AOF_GIT_SSH_KEY_B64')"
             )
         if env_jcred:
             bindings.append(
@@ -795,6 +934,11 @@ class JenkinsComposeDeploymentAdapter(JenkinsAdapter):
         if ssh_jcred:
             ssh_only = f"usernamePassword(credentialsId: '{ssh_jcred}', usernameVariable: 'AOF_SSH_U', passwordVariable: 'AOF_SSH_KEY_B64')"
             verify_step = f"withCredentials([{ssh_only}]) {{\n                    {verify_step}\n                }}"
+        extra_params = (
+            "\n        password(name: 'AOF_SNAPSHOT_FETCH_TOKEN', defaultValue: '', description: 'One-time source snapshot fetch token')"
+            if spec.source_mode == "SNAPSHOT"
+            else ""
+        )
         return f"""pipeline {{
     agent {{ label 'trusted-cd' }}
     options {{
@@ -802,7 +946,7 @@ class JenkinsComposeDeploymentAdapter(JenkinsAdapter):
         timeout(time: 30, unit: 'MINUTES')
     }}
     parameters {{
-        string(name: 'CLIENT_RUN_TOKEN', defaultValue: '', trim: true)
+        string(name: 'CLIENT_RUN_TOKEN', defaultValue: '', trim: true){extra_params}
     }}
     stages {{
         stage('deploy') {{
@@ -827,6 +971,54 @@ class JenkinsComposeDeploymentAdapter(JenkinsAdapter):
         }}
     }}
 }}"""
+
+    def _prepare_extended_script(
+        self, ctx, client, spec: ComposeReleaseSpec
+    ) -> tuple[str, list[str], dict[str, str]]:
+        if spec.deploy_mode == "REPO_COMPOSE" and spec.source_mode == "SNAPSHOT":
+            if not spec.source_snapshot_id or not spec.snapshot_fetch_token:
+                raise DispatchRejected("Snapshot deployment missing snapshot grant token")
+            git_binding = GitCheckoutBinding()
+        elif spec.deploy_mode == "REPO_COMPOSE" and spec.project_id:
+            git_binding = self.sync_git_checkout_binding(ctx, client, spec.project_id)
+        else:
+            git_binding = GitCheckoutBinding()
+
+        def _parse_env_bundle(raw: bytes) -> bytes:
+            parsed = json.loads(raw.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError("env_bundle must be a JSON object")
+            return format_dotenv(parsed).encode("utf-8")
+
+        env_jcred = self._sync_secret_b64(
+            ctx,
+            client,
+            spec.env_credential_id,
+            "env_bundle",
+            "env",
+            transform=_parse_env_bundle,
+        )
+        ssh_jcred = (
+            self._sync_secret_b64(
+                ctx, client, spec.ssh_credential_id, "ssh", "ssh"
+            )
+            if spec.target_type == "REMOTE_SSH_COMPOSE"
+            else None
+        )
+        script = self._render_extended_script(
+            spec,
+            git_binding,
+            env_jcred,
+            ssh_jcred,
+            workspace_id=ctx.workspace_id,
+        )
+        param_names = ["CLIENT_RUN_TOKEN"]
+        extra_build_params: dict[str, str] = {}
+        if spec.source_mode == "SNAPSHOT":
+            assert spec.snapshot_fetch_token is not None
+            param_names.append("AOF_SNAPSHOT_FETCH_TOKEN")
+            extra_build_params["AOF_SNAPSHOT_FETCH_TOKEN"] = spec.snapshot_fetch_token
+        return script, param_names, extra_build_params
 
     def start(self, ctx, spec: ReleaseSpec, client_run_token: str) -> ExecutionRef:
         if not isinstance(spec, ComposeReleaseSpec):
@@ -853,37 +1045,17 @@ class JenkinsComposeDeploymentAdapter(JenkinsAdapter):
                     )
                 if use_standard:
                     script = self._render_standard_managed_script(spec)
+                    param_names = ["CLIENT_RUN_TOKEN"]
+                    build_params = {"CLIENT_RUN_TOKEN": client_run_token}
                 else:
-                    git_jcred = (
-                        self.sync_git_credential(ctx, client, spec.project_id)
-                        if spec.deploy_mode == "REPO_COMPOSE" and spec.project_id
-                        else None
+                    script, param_names, extra_build_params = (
+                        self._prepare_extended_script(ctx, client, spec)
                     )
-                    def _parse_env_bundle(raw: bytes) -> bytes:
-                        parsed = json.loads(raw.decode("utf-8"))
-                        if not isinstance(parsed, dict):
-                            raise ValueError("env_bundle must be a JSON object")
-                        return format_dotenv(parsed).encode("utf-8")
-
-                    env_jcred = self._sync_secret_b64(
-                        ctx,
-                        client,
-                        spec.env_credential_id,
-                        "env_bundle",
-                        "env",
-                        transform=_parse_env_bundle,
-                    )
-                    ssh_jcred = (
-                        self._sync_secret_b64(
-                            ctx, client, spec.ssh_credential_id, "ssh", "ssh"
-                        )
-                        if spec.target_type == "REMOTE_SSH_COMPOSE"
-                        else None
-                    )
-                    script = self._render_extended_script(
-                        spec, git_jcred, env_jcred, ssh_jcred
-                    )
-                xml = ET.fromstring(job_xml(script, ["CLIENT_RUN_TOKEN"]))
+                    build_params = {
+                        "CLIENT_RUN_TOKEN": client_run_token,
+                        **extra_build_params,
+                    }
+                xml = ET.fromstring(job_xml(script, param_names))
                 node = xml.find("assignedNode")
                 assert node is not None
                 node.text = "trusted-cd"
@@ -901,7 +1073,7 @@ class JenkinsComposeDeploymentAdapter(JenkinsAdapter):
                 submitting = True
                 response = client.post(
                     f"job/{job}/buildWithParameters",
-                    data={"CLIENT_RUN_TOKEN": client_run_token},
+                    data=build_params,
                 )
                 if 400 <= response.status_code < 500:
                     raise DispatchRejected("Deployment rejected")

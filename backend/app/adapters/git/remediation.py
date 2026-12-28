@@ -19,18 +19,23 @@ from app.domains.remediations.patch_guard import (
     ValidatedPatch,
     apply_patch,
     candidate_patch,
+    resolve_allowed_source_roots,
+    source_path_missing,
     validate_source_path,
 )
 
-from .files import MAX_FILE_BYTES, Blob, invalid_repository, unavailable, validate_sha
+from .files import (
+    MAX_FILE_BYTES,
+    invalid_repository,
+    source_changed,
+    unavailable,
+    validate_sha,
+)
 from .local import LocalGitRepository
-from .remote import RemoteGitRepository
 
 
 def _changed() -> ServiceError:
-    return ServiceError(
-        409, "SOURCE_CHANGED", "Candidate does not match the pinned source"
-    )
+    return source_changed()
 
 
 def _git(
@@ -63,6 +68,11 @@ def _git(
     if date:
         env.update(GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
     try:
+        creationflags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            if os.name == "nt"
+            else 0
+        )
         result = subprocess.run(
             [
                 "git",
@@ -84,6 +94,7 @@ def _git(
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=60,
+            creationflags=creationflags,
         )
     except (OSError, subprocess.TimeoutExpired):
         raise unavailable() from None
@@ -209,47 +220,6 @@ def _create_ref(
     return tree, commit
 
 
-def _remote_tree(
-    repository: RemoteGitRepository, sha: str, *, expected_direct_parent: str | None = None
-) -> tuple[str, dict[str, tuple[str, Blob]]]:
-    # The public manifest scan discards file modes and non-manifest paths.
-    commit = repository._get("/commits/" + validate_sha(sha))
-    entries = {}
-    try:
-        if commit["sha"] != sha:
-            raise _changed()
-        if expected_direct_parent is not None:
-            raw_parents = commit.get("parents")
-            if not isinstance(raw_parents, list):
-                raise _changed()
-            parent_shas = [
-                p.get("sha")
-                for p in raw_parents
-                if isinstance(p, dict) and isinstance(p.get("sha"), str)
-            ]
-            if parent_shas != [expected_direct_parent]:
-                raise _changed()
-        tree = validate_sha(commit["commit"]["tree"]["sha"])
-        payload = repository._get("/git/trees/" + tree, params={"recursive": 1})
-        if payload["sha"] != tree or payload.get("truncated"):
-            raise _changed()
-        for item in payload["tree"]:
-            if item["type"] == "tree":
-                continue
-            path = item["path"]
-            size = item.get("size")
-            if path in entries or (
-                size is not None and (type(size) is not int or size < 0)
-            ):
-                raise _changed()
-            if item["mode"] == "100644" and item["type"] != "blob":
-                raise _changed()
-            entries[path] = (item["mode"], Blob(path, validate_sha(item["sha"]), size))
-        return tree, entries
-    except (KeyError, ValueError, TypeError, AttributeError):
-        raise unavailable() from None
-
-
 def _file(path: str, content: bytes | None) -> SourceFile:
     if content is None or len(content) > MAX_FILE_BYTES or b"\0" in content:
         raise _changed()
@@ -266,24 +236,33 @@ class RemediationGitAdapter:
         self.root = remediation_repos_root.resolve()
 
     def read_source_files(
-        self, ctx: AccessContext, repo: RepoRef, commit_sha: str, paths: tuple[str, ...]
+        self,
+        ctx: AccessContext,
+        repo: RepoRef,
+        commit_sha: str,
+        paths: tuple[str, ...],
+        *,
+        allowed_roots: tuple[str, ...] | None = None,
     ) -> tuple[SourceFile, ...]:
         validate_sha(commit_sha)
         if not 1 <= len(paths) <= 8 or len(set(paths)) != len(paths):
             raise invalid_repository()
+        roots = resolve_allowed_source_roots(allowed_roots)
         for path in paths:
-            validate_source_path(path)
+            validate_source_path(path, allowed_roots=roots)
         with self.git._repository(ctx, repo) as repository:
-            if isinstance(repository, LocalGitRepository):
-                blobs = {b.path: b for b in repository._tree(commit_sha, *paths)}
-            else:
-                _, entries = _remote_tree(repository, commit_sha)
-                blobs = {
-                    p: blob for p, (mode, blob) in entries.items() if mode == "100644"
-                }
+            snapshot = repository.tree_snapshot(commit_sha)
+            missing_paths = [p for p in paths if p not in snapshot.entries]
+            if missing_paths:
+                raise source_path_missing(missing_paths)
+            blobs = {
+                p: blob
+                for p, (mode, blob) in snapshot.entries.items()
+                if mode == "100644"
+            }
             if not set(paths) <= blobs.keys():
                 raise _changed()
-            return tuple(_file(p, repository._read(blobs[p])) for p in paths)
+            return tuple(_file(p, repository.read_blob(blobs[p])) for p in paths)
 
     def prepare_local_candidate(
         self,
@@ -294,9 +273,11 @@ class RemediationGitAdapter:
         branch_name: str,
         patch_unified_diff: str,
         preparation_token: str,
+        allowed_roots: tuple[str, ...] | None = None,
     ) -> PreparedCandidate:
         base = validate_sha(base_commit_sha)
-        patch = candidate_patch(patch_unified_diff)
+        roots = resolve_allowed_source_roots(allowed_roots)
+        patch = candidate_patch(patch_unified_diff, allowed_roots=roots)
         if not re.fullmatch(r"aof-remediation/[A-Za-z0-9_-]+", branch_name):
             raise invalid_repository()
         if not all(
@@ -317,8 +298,12 @@ class RemediationGitAdapter:
             or source.path.is_relative_to(target)
         ):
             raise invalid_repository()
-        files = self.read_source_files(ctx, repo, base, patch.touched_files)
-        expected = apply_patch(patch, {f.path: f.content for f in files})
+        files = self.read_source_files(
+            ctx, repo, base, patch.touched_files, allowed_roots=roots
+        )
+        expected = apply_patch(
+            patch, {f.path: f.content for f in files}, allowed_roots=roots
+        )
         target.parent.mkdir(parents=True, exist_ok=True)
         with _staging(target.parent) as work:
             bare = work / "candidate"
@@ -349,40 +334,54 @@ class RemediationGitAdapter:
         branch_name: str,
         commit_sha: str,
         patch_unified_diff: str,
+        allowed_roots: tuple[str, ...] | None = None,
     ) -> PreparedCandidate:
-        patch = candidate_patch(patch_unified_diff)
+        roots = resolve_allowed_source_roots(allowed_roots)
+        patch = candidate_patch(patch_unified_diff, allowed_roots=roots)
         try:
             if self.git.branch_head(ctx, repo, branch_name) != validate_sha(commit_sha):
                 raise _changed()
             with self.git._repository(ctx, repo) as repository:
-                if not isinstance(repository, RemoteGitRepository):
+                if isinstance(repository, LocalGitRepository):
                     raise _changed()
-                _, base = _remote_tree(repository, base_commit_sha)
-                tree, candidate = _remote_tree(
-                    repository, commit_sha, expected_direct_parent=base_commit_sha
+                base_snapshot = repository.tree_snapshot(base_commit_sha)
+                base = base_snapshot.entries
+                missing_base = [p for p in patch.touched_files if p not in base]
+                if missing_base:
+                    raise source_path_missing(missing_base)
+                candidate_snapshot = repository.tree_snapshot(
+                    commit_sha, expected_direct_parent=base_commit_sha
                 )
+                tree = candidate_snapshot.tree_sha
+                candidate = candidate_snapshot.entries
                 changed = {
                     p
                     for p in base.keys() | candidate.keys()
-                    if base.get(p) != candidate.get(p)
+                    if (
+                        (base[p][0], base[p][1].oid) if p in base else None
+                    )
+                    != (
+                        (candidate[p][0], candidate[p][1].oid)
+                        if p in candidate
+                        else None
+                    )
                 }
                 if changed != set(patch.touched_files):
                     raise _changed()
                 before, after = {}, {}
                 for p in patch.touched_files:
                     if (
-                        p not in base
-                        or p not in candidate
+                        p not in candidate
                         or base[p][0] != candidate[p][0]
                         or base[p][0] != "100644"
                     ):
                         raise _changed()
-                    before[p] = _file(p, repository._read(base[p][1])).content
-                    after[p] = _file(p, repository._read(candidate[p][1])).content
-                if apply_patch(patch, before) != after:
+                    before[p] = _file(p, repository.read_blob(base[p][1])).content
+                    after[p] = _file(p, repository.read_blob(candidate[p][1])).content
+                if apply_patch(patch, before, allowed_roots=roots) != after:
                     raise _changed()
         except ServiceError as exc:
-            if exc.status >= 500:
+            if exc.status >= 500 or exc.code == "SOURCE_PATH_MISSING":
                 raise
             raise _changed() from None
         return PreparedCandidate(

@@ -7,6 +7,7 @@ import logging
 from typing import Any
 from uuid import UUID
 
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm.exc import StaleDataError
 
@@ -20,11 +21,20 @@ from app.adapters.ci import (
 )
 from app.adapters.protocols import ExecutionRef, ExecutionSpec, RepoRef
 from app.core.errors import ServiceError
-from app.core.eval_policy import validate_attested_stage_policy
+from app.core.eval_policy import (
+    EvalIngestionError,
+    validate_attested_stage_policy,
+)
 from app.core.security_guards import controller_identity
 from app.domains.deployments import releases as delivery_releases
 from app.domains.deployments.releases import resolve_effective_automation_policy
-from app.domains.evaluations.dispatch import eval_stage, parameters, plan_evaluation
+from app.domains.evaluations.dispatch import (
+    encode_repo_engines_plan_b64,
+    eval_stage,
+    parameters,
+    plan_evaluation,
+)
+from app.domains.evaluations.metric_registry import validate_metric_ownership
 from app.domains.evaluations.executions import (
     persist_issued_execution,
     prepare_execution_inputs,
@@ -38,7 +48,13 @@ from app.domains.pipelines.authority import (
     authority_input_for,
     validate_execution_authority,
 )
-from app.domains.projects import load_project, require_git_binding, stack_profile
+from app.domains.projects import (
+    issue_grant,
+    load_project,
+    require_git_binding,
+    resolve_snapshot_artifact_ref,
+    stack_profile,
+)
 from app.domains.quality_gates.policy import evaluate_run_gate
 from app.domains.quality_gates.reviews import (
     ensure_pending_review,
@@ -54,6 +70,7 @@ from app.models import (
     Workspace,
 )
 from app.models.base import utcnow
+from app.schemas.blueprints import EvalStageConfig
 from app.schemas.deployments import ReleaseCreate
 from app.schemas.runs import StageView
 from .journal import Journal, redactor_for
@@ -143,6 +160,56 @@ def _upstream_stage_failed(stage_rows, observed_stages) -> bool:
     )
 
 
+def _validate_eval_stage_engines(config: dict[str, Any]) -> None:
+    raw_eval_stage = eval_stage(config)
+    if raw_eval_stage is None:
+        return
+    try:
+        eval_cfg = EvalStageConfig.model_validate(raw_eval_stage)
+        ownership: dict[str, list[str]] = {
+            str(e.provider): e.metrics for e in eval_cfg.effective_engines() if e.metrics
+        }
+        if ownership:
+            validate_metric_ownership(ownership)
+    except (ValidationError, EvalIngestionError, ValueError) as exc:
+        raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
+
+
+def _repo_dataset_eval_params(stage: dict[str, Any] | None) -> dict[str, str]:
+    if stage is None:
+        return {}
+    params = {
+        "AOF_EVAL_CONCURRENCY": str(stage["eval_concurrency"]),
+        "AOF_EVAL_TRIALS": str(stage["total_trials"]),
+        "AOF_EVAL_CACHE_ENABLED": "false",
+        "AOF_EVAL_CACHE_HIT": "false",
+        "AOF_EVAL_AGGREGATION_POLICY": stage["aggregation_policy"],
+    }
+    encoded = encode_repo_engines_plan_b64(stage)
+    if encoded:
+        params["AOF_EVAL_ENGINES_PLAN_B64"] = encoded
+    return params
+
+
+def _snapshot_dispatch_params(db, ctx, run: PipelineRun) -> dict[str, str]:
+    if not run.source_snapshot_id:
+        return {}
+    issued = issue_grant(
+        db,
+        ctx,
+        project_id=run.project_id,
+        snapshot_id=run.source_snapshot_id,
+        target_kind="PIPELINE_RUN",
+        target_id=run.id,
+    )
+    return {
+        "AOF_SOURCE_MODE": "SNAPSHOT",
+        "AOF_SOURCE_SNAPSHOT_ID": run.source_snapshot_id,
+        "AOF_WORKSPACE_ID": ctx.workspace_id,
+        "AOF_SNAPSHOT_FETCH_TOKEN": issued.token,
+    }
+
+
 def _dispatch_spec(
     db, ctx, run, blueprint, *, state=None, prepared_exec=None, stored_exec_artifact=None
 ) -> ExecutionSpec:
@@ -154,6 +221,7 @@ def _dispatch_spec(
     ).one()
     config = blueprint.stage_config_json
     verification = run.trigger_type == "REMEDIATION"
+    snapshot_params = _snapshot_dispatch_params(db, ctx, run)
     if not verification and (run.eval_plan_json or {}).get("eval_enabled") is False:
         run.eval_plan_json = {"eval_enabled": False}
         stage = eval_stage(config)
@@ -169,7 +237,12 @@ def _dispatch_spec(
             if stage is not None and blueprint.existing_jenkinsfile_mode == "GENERATED"
             else {}
         )
-        params = {**run.parameters_json, **evaluation_params, "AOF_PIPELINE_RUN_ID": run.id}
+        params = {
+            **run.parameters_json,
+            **snapshot_params,
+            **evaluation_params,
+            "AOF_PIPELINE_RUN_ID": run.id,
+        }
         return ExecutionSpec(run.project_id, run.commit_sha, blueprint.revision, params)
     if verification:
         # Disable lookup and worker caching without changing the pinned Blueprint.
@@ -178,6 +251,7 @@ def _dispatch_spec(
         for stage in config["stages"]:
             if stage["key"] == "eval":
                 stage["parameters"]["allow_cache"] = False
+    _validate_eval_stage_engines(config)
     plan = plan_evaluation(
         db,
         ctx,
@@ -186,6 +260,9 @@ def _dispatch_spec(
         config,
         policy.rules_json,
         parameters_json=run.parameters_json,
+        blueprint_revision=blueprint.revision,
+        gate_policy_revision=policy.revision,
+        source_snapshot_id=run.source_snapshot_id,
     )
     if verification:
         plan.update(allow_cache=False, cache_decision="DISABLED")
@@ -243,16 +320,13 @@ def _dispatch_spec(
     if not evaluation_params and blueprint.existing_jenkinsfile_mode == "GENERATED":
         # Repository-supplied datasets have no cache binding. Numeric worker
         # options must still be populated instead of Jenkins' empty strings.
-        stage = eval_stage(config)
-        if stage is not None:
-            evaluation_params = {
-                "AOF_EVAL_CONCURRENCY": str(stage["eval_concurrency"]),
-                "AOF_EVAL_TRIALS": str(stage["total_trials"]),
-                "AOF_EVAL_CACHE_ENABLED": "false",
-                "AOF_EVAL_CACHE_HIT": "false",
-                "AOF_EVAL_AGGREGATION_POLICY": stage["aggregation_policy"],
-            }
-    params = {**run.parameters_json, **evaluation_params, "AOF_PIPELINE_RUN_ID": run.id}
+        evaluation_params = _repo_dataset_eval_params(eval_stage(config))
+    params = {
+        **run.parameters_json,
+        **snapshot_params,
+        **evaluation_params,
+        "AOF_PIPELINE_RUN_ID": run.id,
+    }
     if verification:
         project = load_project(db, ctx, run.project_id)
         provider, url, _ = require_git_binding(project)
@@ -273,7 +347,15 @@ def _dispatch_spec(
 
 def _prepare_pre_dispatch(state, ctx, identifier) -> _PreDispatchPrep:
     """Inspect EXISTING authority and prepare PLATFORM_ATTESTED inputs outside DB write tx."""
-    existing_check = None
+    existing_check: tuple[
+        RepoRef | None,
+        Any,
+        str | None,
+        str,
+        int,
+        str | None,
+        Any,
+    ] | None = None
     prepared_exec = None
     stored_exec_artifact = None
     pre_ver = None
@@ -281,22 +363,42 @@ def _prepare_pre_dispatch(state, ctx, identifier) -> _PreDispatchPrep:
         pre_run = load_run(db, ctx, identifier)
         if pre_run.status == "CREATED" and pre_run.cancel_requested_at is None:
             pre_project = load_project(db, ctx, pre_run.project_id)
-            _, url, _ = require_git_binding(pre_project)
             pre_ver = pre_run.version_no
             pre_bp = db.scalars(
                 scoped(ctx, PipelineBlueprint).where(
                     PipelineBlueprint.id == pre_run.blueprint_id
                 )
             ).one()
-            if pre_bp.existing_jenkinsfile_mode == "EXISTING":
-                existing_check = (
-                    RepoRef(url, pre_project.credential_id),
-                    authority_input_for(pre_bp),
-                    pre_run.commit_sha,
-                    pre_run.trigger_type,
-                    pre_run.version_no,
-                )
+            if pre_run.source_snapshot_id is not None:
+                if pre_bp.existing_jenkinsfile_mode == "EXISTING":
+                    try:
+                        _, snap_art_ref = resolve_snapshot_artifact_ref(
+                            db, ctx, pre_run.project_id, pre_run.source_snapshot_id
+                        )
+                    except ServiceError:
+                        snap_art_ref = None
+                    existing_check = (
+                        None,
+                        authority_input_for(pre_bp),
+                        pre_run.commit_sha,
+                        pre_run.trigger_type,
+                        pre_run.version_no,
+                        pre_run.source_snapshot_id,
+                        snap_art_ref,
+                    )
             else:
+                provider, url, _ = require_git_binding(pre_project)
+                if pre_bp.existing_jenkinsfile_mode == "EXISTING":
+                    existing_check = (
+                        RepoRef(url, pre_project.credential_id, provider=provider),
+                        authority_input_for(pre_bp),
+                        pre_run.commit_sha,
+                        pre_run.trigger_type,
+                        pre_run.version_no,
+                        None,
+                        None,
+                    )
+            if pre_bp.existing_jenkinsfile_mode != "EXISTING":
                 pre_stage = eval_stage(pre_bp.stage_config_json)
                 if (
                     pre_stage is not None
@@ -320,7 +422,15 @@ def _prepare_pre_dispatch(state, ctx, identifier) -> _PreDispatchPrep:
             ctx, prepared_exec, getattr(state, "artifacts", None)
         )
     if existing_check is not None:
-        repo_ref, auth_input, commit_sha, trigger_type, expected_ver = existing_check
+        (
+            repo_ref,
+            auth_input,
+            commit_sha,
+            trigger_type,
+            expected_ver,
+            snap_id,
+            snap_art_ref,
+        ) = existing_check
         try:
             validate_execution_authority(
                 getattr(state, "git", None),
@@ -329,6 +439,9 @@ def _prepare_pre_dispatch(state, ctx, identifier) -> _PreDispatchPrep:
                 auth_input,
                 commit_sha or "",
                 allow_existing=trigger_type != "REMEDIATION",
+                source_snapshot_id=snap_id,
+                snapshot_artifact_ref=snap_art_ref,
+                artifact_store=getattr(state, "artifacts", None),
             )
         except ServiceError as exc:
             if exc.status >= 500:
@@ -356,8 +469,14 @@ def _claim_created_run(
     if prep.existing_expected_ver is not None and run.version_no != prep.existing_expected_ver:
         return None
     if blueprint.existing_jenkinsfile_mode == "EXISTING":
-        pinned_sha = (blueprint.stage_config_json or {}).get("commit_sha")
-        if run.trigger_type == "REMEDIATION" or run.commit_sha != pinned_sha:
+        bp_cfg = blueprint.stage_config_json or {}
+        pinned_sha = bp_cfg.get("commit_sha")
+        pinned_snap = bp_cfg.get("source_snapshot_id")
+        if (
+            run.trigger_type == "REMEDIATION"
+            or run.commit_sha != pinned_sha
+            or pinned_snap != run.source_snapshot_id
+        ):
             advance(db, ctx, run, "ABORTED", "untrusted_execution_authority")
             return None
     if prep.pre_ver is not None and run.version_no != prep.pre_ver:
@@ -373,9 +492,9 @@ def _claim_created_run(
             stored_exec_artifact=prep.stored_exec_artifact,
         )
     except ServiceError as exc:
-        if exc.status not in (403, 404, 422):
+        if exc.status not in (403, 404, 409, 422):
             raise
-        # Workspace profiles can be removed or become external after acceptance.
+        # Workspace profiles or source snapshots can become unavailable after acceptance.
         advance(db, ctx, run, "ABORTED", "evaluation_binding_rejected")
         return None
     ws_settings = (
@@ -632,6 +751,7 @@ def _settle_terminal_run(
             verifier_keys=getattr(state, "eval_verifier_keys", None),
             artifact_store=getattr(state, "artifacts", None),
             pre_stored_artifacts=artifacts.pre_stored_obs,
+            observability=getattr(state, "observability", None),
         )
         advance(db, ctx, run, "GATE_EVALUATING", observed)
         policy = db.scalars(

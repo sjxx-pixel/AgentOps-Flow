@@ -1,5 +1,7 @@
 """Outbound command loop. Persist ownership before acknowledging a launch."""
 
+import os
+import sys
 import time
 from collections import OrderedDict
 from dataclasses import asdict
@@ -10,7 +12,9 @@ from .client import Client, RequestError
 from .config import Config
 from .discovery import directory_identity, discover
 from .health import probe
+from .knowledge_files import read_knowledge_files
 from .process import ManagedProcessIdentity, ProcessManager
+from .process_linux import LinuxProcessManager
 from .process_win32 import Win32ProcessManager
 from .project_discovery import (
     browse_directory,
@@ -18,6 +22,7 @@ from .project_discovery import (
     discover_projects,
     inspect_project,
 )
+from .snapshot import capture_and_upload_snapshot
 from .win32_ports import recommend_available_port
 
 MAX_PENDING_RESULTS = 64
@@ -26,6 +31,14 @@ MAX_EXECUTED_COMMANDS = 256
 MAX_PENDING_FORGETS = 64
 PORT_MISMATCH_GRACE_SECONDS = 8.0
 STARTUP_PORT_TIMEOUT_SECONDS = 25.0
+
+
+def default_process_manager() -> ProcessManager:
+    if os.name == "nt":
+        return Win32ProcessManager()
+    if sys.platform.startswith("linux"):
+        return LinuxProcessManager()
+    raise NotImplementedError("Host companion is supported on Windows and Linux")
 
 
 def _identity(row) -> ManagedProcessIdentity:
@@ -80,13 +93,21 @@ class HostAgent:
         client: Client | None = None,
     ):
         self.config = config
-        self.process = manager or Win32ProcessManager()
+        self.process = manager or default_process_manager()
         self.client = client or Client(config)
         self.active = config.data["active_runtimes"]
-        self.due = {}
+        self.due: dict[str, float] = {}
         self.pending_results: OrderedDict[str, tuple[dict, str, bool, int]] = OrderedDict()
         self._pending_forgets: OrderedDict[str, None] = OrderedDict()
         self._executed_commands: OrderedDict[str, None] = OrderedDict()
+
+    def _refresh_roots(self) -> None:
+        reload_fn = getattr(self.config, "reload_roots", None)
+        if callable(reload_fn):
+            try:
+                reload_fn()
+            except OSError:
+                pass
 
     def _inspect_safe(self, row: dict) -> str:
         try:
@@ -155,9 +176,48 @@ class HostAgent:
             observations.append(_report(identifier, row, status))
         return observations
 
+    def _flush_logs(
+        self, identifier: str, row: dict, *, max_batches: int = 1
+    ) -> None:
+        peek_fn = getattr(self.process, "peek_logs", None)
+        ack_fn = getattr(self.process, "ack_logs", None)
+        if not callable(peek_fn) or not callable(ack_fn) or not row.get("pid"):
+            return
+        ident = _identity(row)
+        for _ in range(max_batches):
+            lines, dropped_lines, dropped_bytes, high_seq = peek_fn(ident)
+            if not lines and dropped_lines == 0 and dropped_bytes == 0:
+                return
+            payload = {
+                "client_run_token": row["client_run_token"],
+                "lines": lines,
+                "dropped_lines": dropped_lines,
+                "dropped_bytes": dropped_bytes,
+            }
+            try:
+                self.client.request(f"/runtimes/{identifier}/logs", payload)
+            except RequestError as exc:
+                if exc.status in {401, 403}:
+                    raise
+                if exc.status in {404, 409}:
+                    ack_fn(ident, high_seq, dropped_lines, dropped_bytes)
+                return
+            except (HTTPException, OSError):
+                return
+            ack_fn(ident, high_seq, dropped_lines, dropped_bytes)
+
     def _forget(self, identifier):
         saved = self.active.pop(identifier, None)
         saved_due = self.due.pop(identifier, None)
+        if saved is not None and saved.get("pid"):
+            try:
+                self._flush_logs(identifier, saved, max_batches=3)
+            except RequestError as exc:
+                if exc.status in {401, 403}:
+                    raise
+            discard_fn = getattr(self.process, "discard_logs", None)
+            if callable(discard_fn):
+                discard_fn(_identity(saved))
         try:
             self.config.save()
         except OSError:
@@ -276,6 +336,7 @@ class HostAgent:
         return _compute
 
     def _execute_discover(self, payload: dict) -> dict:
+        self._refresh_roots()
         root_path = self.config.root(payload["opaque_root_key"])
         mode = payload.get("mode", "legacy")
         rel = payload.get("relative_path", ".")
@@ -284,6 +345,23 @@ class HostAgent:
         identity_fn = self._make_identity_fn(root_path)
         if mode == "check_ports":
             return self._check_ports_command(payload)
+        if mode == "knowledge_read":
+            return {
+                "result_json": read_knowledge_files(
+                    root_path,
+                    payload["opaque_root_key"],
+                    relative_path=rel,
+                    allowed_extensions=payload.get("allowed_extensions") or (".md", ".txt"),
+                    max_depth=int(payload.get("max_depth", 3)),
+                    query=payload.get("query"),
+                    item_ids=payload.get("item_ids"),
+                    offset=int(payload.get("offset", 0)),
+                    max_items=int(payload.get("max_items", 50)),
+                    max_bytes=int(payload.get("max_bytes", 512 * 1024)),
+                    max_item_bytes=int(payload.get("max_item_bytes", 32 * 1024)),
+                    test_only=bool(payload.get("test_only", False)),
+                )
+            }
         if mode == "browse":
             return {
                 "result_json": browse_directory(
@@ -330,6 +408,28 @@ class HostAgent:
         if not actual_ident or actual_ident.get("self") != expected_dir_self:
             raise ValueError("DIRECTORY_IDENTITY_MISMATCH")
 
+    def _execute_snapshot(self, command: dict) -> dict:
+        payload = command["payload_json"]
+        self._refresh_roots()
+        root_path = self.config.root(payload["opaque_root_key"])
+        self._verify_start_directory(root_path, payload)
+        rel = payload.get("relative_path", ".")
+        kwargs: dict = {
+            "command_id": command["id"],
+            "client": self.client,
+            "label": payload.get("label"),
+        }
+        for key in (
+            "max_compressed_bytes",
+            "max_uncompressed_bytes",
+            "max_files",
+            "max_file_bytes",
+            "chunk_size_bytes",
+        ):
+            if isinstance(payload.get(key), int) and payload[key] > 0:
+                kwargs[key] = payload[key]
+        return {"result_json": capture_and_upload_snapshot(root_path, rel, **kwargs)}
+
     def _execute(self, command):
         identifier = command["target_id"]
         kind = command["command_type"]
@@ -341,6 +441,8 @@ class HostAgent:
             raise ValueError("COMMAND_EXPIRED")
         if kind == "DISCOVER":
             return self._execute_discover(payload)
+        if kind == "SNAPSHOT":
+            return self._execute_snapshot(command)
         if kind not in {"START", "STOP", "OBSERVE"}:
             raise ValueError("UNSUPPORTED_COMMAND")
         row = self.active.get(identifier)
@@ -355,6 +457,7 @@ class HostAgent:
                 or payload["service_version"] < 1
             ):
                 raise ValueError("INVALID_PROFILE")
+            self._refresh_roots()
             root = self.config.root(payload["opaque_root_key"])
             self._verify_start_directory(root, payload)
             identity = self.process.spawn(root, payload)
@@ -485,6 +588,14 @@ class HostAgent:
                 "PORT_NOT_LISTENING",
                 "PORT_OVERRIDE_UNSUPPORTED",
                 "DIRECTORY_IDENTITY_MISMATCH",
+                "SNAPSHOT_EMPTY",
+                "SNAPSHOT_TOO_MANY_FILES",
+                "SNAPSHOT_FILE_TOO_LARGE",
+                "SNAPSHOT_UNCOMPRESSED_TOO_LARGE",
+                "SNAPSHOT_ARCHIVE_TOO_LARGE",
+                "SNAPSHOT_CASE_COLLISION",
+                "SNAPSHOT_UPLOAD_FAILED",
+                "SECRET_FILE_DETECTED",
             }:
                 code = "COMMAND_FAILED"
             result = {"status": "FAILED", "error_code": code}
@@ -649,6 +760,7 @@ class HostAgent:
         )
 
     def run_once(self):
+        self._refresh_roots()
         self._drain_pending_forgets()
         for cmd_id, (res, ident, term, attempts) in list(self.pending_results.items()):
             self._deliver_result(cmd_id, res, ident, term, attempts)
@@ -664,6 +776,7 @@ class HostAgent:
         for identifier, row in list(self.active.items()):
             if row.get("terminal_confirmed") or row.get("pending_terminal"):
                 continue
+            self._flush_logs(identifier, row)
             self._observe_runtime(identifier, row)
 
     def run_forever(self, poll_interval: float = 1.0):
@@ -673,6 +786,14 @@ class HostAgent:
             except RequestError as exc:
                 if exc.status in {401, 403}:
                     raise
+            except ValueError as exc:
+                if str(exc) == "PAIR_FIRST":
+                    raise
+                print(
+                    f"[aof-hostd] transient poll error ({type(exc).__name__}): {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             except (HTTPException, OSError):
                 pass
             time.sleep(max(0.1, poll_interval))

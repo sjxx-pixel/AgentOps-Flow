@@ -13,6 +13,9 @@ def platform(tmp_path):
         bootstrap_admin_password=None,
         jwt_secret_key=None,
         agentopsflow_master_key=None,
+        # Default unit/integration tests drive reconciliation deterministically via reconcile_once();
+        # live background reconciler concurrency is verified in test_sqlite_reconciler_concurrency.py.
+        enable_background_reconciler=False,
     )
     app = create_app(settings)
     with TestClient(app) as client:

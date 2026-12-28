@@ -28,6 +28,9 @@ CONDA_ENV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SCRIPT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:._/@-]{0,79}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 SHELL_META_RE = re.compile(r"[&|;<>`]")
+VENV_PYTHON_NAME_RE = re.compile(
+    r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE
+)
 
 
 @dataclass(frozen=True)
@@ -112,12 +115,69 @@ def _extract_python_env(spec: dict[str, Any]) -> tuple[str, str | None]:
     return "host_default", None
 
 
+def _same_executable(candidate: str, current: str) -> bool:
+    try:
+        if os.path.normcase(os.path.abspath(candidate)) == os.path.normcase(
+            os.path.abspath(current)
+        ):
+            return True
+        return os.path.normcase(os.path.realpath(candidate)) == os.path.normcase(
+            os.path.realpath(current)
+        )
+    except OSError:
+        return os.path.normcase(candidate) == os.path.normcase(current)
+
+
+def _resolve_host_default_python() -> str:
+    if not getattr(sys, "frozen", False):
+        return sys.executable
+    names = ("python.exe", "python") if os.name == "nt" else ("python3", "python")
+    for name in names:
+        found = shutil.which(name)
+        if not found or not os.path.isabs(found):
+            continue
+        if _same_executable(found, sys.executable):
+            continue
+        return found
+    raise ValueError("PYTHON_ENV_UNAVAILABLE")
+
+
+def _resolve_venv_python(venv_dir: Path) -> Path | None:
+    bin_sub = "Scripts" if os.name == "nt" else "bin"
+    exe_name = "python.exe" if os.name == "nt" else "python"
+    try:
+        bin_dir = jailed(venv_dir, bin_sub, True)
+    except (ValueError, OSError):
+        return None
+    py_path = bin_dir / exe_name
+    try:
+        info = os.lstat(py_path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            target = Path(os.path.realpath(py_path, strict=True))
+            tinfo = os.stat(target)
+        except OSError:
+            return None
+        if not stat.S_ISREG(tinfo.st_mode) or not VENV_PYTHON_NAME_RE.fullmatch(
+            target.name
+        ):
+            return None
+        return py_path
+    if getattr(info, "st_file_attributes", 0) & 0x0400 or not stat.S_ISREG(
+        info.st_mode
+    ):
+        return None
+    return py_path
+
+
 def _resolve_python_prefix(
     project: Path, cwd: Path, spec: dict[str, Any], env: dict[str, str]
 ) -> list[str]:
     env_kind, env_target = _extract_python_env(spec)
     if env_kind == "host_default":
-        return [sys.executable]
+        return [_resolve_host_default_python()]
     if env_kind == "uv":
         uv_exe = shutil.which("uv.exe" if os.name == "nt" else "uv")
         if not uv_exe or not os.path.isabs(uv_exe):
@@ -126,22 +186,24 @@ def _resolve_python_prefix(
     if env_kind == "project_venv":
         if not isinstance(env_target, str) or not env_target or env_target == ".":
             raise ValueError("INVALID_LAUNCH_PROFILE")
-        py_rel = "Scripts/python.exe" if os.name == "nt" else "bin/python"
         bases = (
             (project,)
             if ("/" in env_target or cwd == project)
             else (project, cwd)
         )
         venv_dir = None
+        py_path: Path | None = None
         for base in bases:
             try:
                 cand_dir = jailed(base, env_target)
-                py_path = jailed(cand_dir, py_rel, False)
-                venv_dir = cand_dir
-                break
             except (ValueError, OSError):
                 continue
-        if venv_dir is None:
+            resolved_py = _resolve_venv_python(cand_dir)
+            if resolved_py is not None:
+                venv_dir = cand_dir
+                py_path = resolved_py
+                break
+        if venv_dir is None or py_path is None:
             raise ValueError("PYTHON_ENV_UNAVAILABLE")
         env["VIRTUAL_ENV"] = str(venv_dir)
         _prepend_path(env, [venv_dir / ("Scripts" if os.name == "nt" else "bin")])
@@ -165,61 +227,48 @@ def _resolve_python_prefix(
     raise ValueError("INVALID_LAUNCH_PROFILE")
 
 
+def _pm_search_dirs(node_dir: Path) -> list[Path]:
+    if os.name == "nt":
+        dirs = [node_dir / "node_modules"]
+        if os.environ.get("APPDATA"):
+            dirs.append(Path(os.environ["APPDATA"]) / "npm" / "node_modules")
+        return dirs
+    return [
+        node_dir / "node_modules",
+        node_dir.parent / "lib" / "node_modules",
+        Path("/usr/lib/node_modules"),
+        Path("/usr/local/lib/node_modules"),
+        Path("/usr/share/nodejs"),
+    ]
+
+
 def _locate_pm_command(pm: str) -> list[str]:
     node_exe = shutil.which("node.exe" if os.name == "nt" else "node")
     if not node_exe or not os.path.isabs(node_exe):
         raise ValueError("EXECUTABLE_UNAVAILABLE")
-    node_dir = Path(node_exe).resolve().parent
-    appdata_npm = (
-        Path(os.environ["APPDATA"]) / "npm"
-        if os.name == "nt" and os.environ.get("APPDATA")
-        else None
-    )
-    if pm == "npm":
-        candidates = [
-            node_dir / "node_modules" / "npm" / "bin" / "npm-cli.js",
-            *(
-                [appdata_npm / "node_modules" / "npm" / "bin" / "npm-cli.js"]
-                if appdata_npm
-                else []
-            ),
-        ]
-        for cli in candidates:
-            if cli.is_file():
-                return [node_exe, str(cli)]
-        raise ValueError("PACKAGE_MANAGER_UNAVAILABLE")
+    if pm not in {"npm", "pnpm", "yarn"}:
+        raise ValueError("INVALID_LAUNCH_PROFILE")
     if pm == "pnpm":
         native = shutil.which("pnpm.exe" if os.name == "nt" else "pnpm")
-        if native and os.path.isabs(native) and (os.name != "nt" or native.lower().endswith(".exe")):
+        if native and os.path.isabs(native) and (
+            os.name != "nt" or native.lower().endswith(".exe")
+        ):
             return [native]
-        candidates = [
-            *(
-                [appdata_npm / "node_modules" / "pnpm" / "bin" / "pnpm.cjs"]
-                if appdata_npm
-                else []
-            ),
-            node_dir / "node_modules" / "pnpm" / "bin" / "pnpm.cjs",
-            node_dir / "node_modules" / "corepack" / "dist" / "pnpm.js",
-        ]
-        for cli in candidates:
+    rel_scripts = {
+        "npm": (Path("npm/bin/npm-cli.js"),),
+        "pnpm": (Path("pnpm/bin/pnpm.cjs"), Path("corepack/dist/pnpm.js")),
+        "yarn": (Path("yarn/bin/yarn.js"), Path("corepack/dist/yarn.js")),
+    }[pm]
+    for base in _pm_search_dirs(Path(node_exe).resolve().parent):
+        for rel in rel_scripts:
+            cli = base / rel
             if cli.is_file():
                 return [node_exe, str(cli)]
-        raise ValueError("PACKAGE_MANAGER_UNAVAILABLE")
-    if pm == "yarn":
-        candidates = [
-            *(
-                [appdata_npm / "node_modules" / "yarn" / "bin" / "yarn.js"]
-                if appdata_npm
-                else []
-            ),
-            node_dir / "node_modules" / "yarn" / "bin" / "yarn.js",
-            node_dir / "node_modules" / "corepack" / "dist" / "yarn.js",
-        ]
-        for cli in candidates:
-            if cli.is_file():
-                return [node_exe, str(cli)]
-        raise ValueError("PACKAGE_MANAGER_UNAVAILABLE")
-    raise ValueError("INVALID_LAUNCH_PROFILE")
+    if os.name != "nt":
+        native_posix = shutil.which(pm)
+        if native_posix and os.path.isabs(native_posix):
+            return [native_posix]
+    raise ValueError("PACKAGE_MANAGER_UNAVAILABLE")
 
 
 def _extract_flag_port(tokens: list[str], start_idx: int = 1) -> int | None:
@@ -370,6 +419,8 @@ def launch(root: Path, spec: dict[str, Any]) -> tuple[Path, list[str], dict[str,
     cwd = jailed(project, spec["relative_root"])
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("AOF_")}
     env.update(PORT=str(port), HOST=address, PYTHONUNBUFFERED="1")
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
 
     if spec.get("kind") == "package_script":
         argv = _resolve_package_script(cwd, spec, address, port, env)

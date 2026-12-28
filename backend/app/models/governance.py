@@ -19,6 +19,12 @@ class Workspace(Row, Base):
     model_settings_json: Mapped[Any] = mapped_column(
         sa.JSON(none_as_null=True), nullable=False, default=dict
     )
+    observability_settings_json: Mapped[dict[str, Any] | None] = mapped_column(
+        sa.JSON(none_as_null=True), nullable=True
+    )
+    git_settings_json: Mapped[dict[str, Any] | None] = mapped_column(
+        sa.JSON(none_as_null=True), nullable=True
+    )
 
 
 class User(OwnedRow, Base):
@@ -174,3 +180,48 @@ class IdempotencyRecord(OwnedRow, Base):
     response_json: Mapped[Any] = mapped_column(
         sa.JSON(none_as_null=True), nullable=False
     )
+
+
+class AgentApiToken(OwnedRow, Base):
+    """Workspace-scoped, revocable machine token restricted to the Scoped Operation Catalog (/mcp)."""
+
+    __tablename__ = "agent_api_tokens"
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "workspace_id",
+            "id",
+            name=constraint_name("uq_agent_api_tokens_workspace_id_id"),
+        ),
+        sa.UniqueConstraint(
+            "token_hash",
+            name=constraint_name("uq_agent_api_tokens_token_hash"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id"],
+            ["workspaces.id"],
+            name=constraint_name("fk_agent_api_tokens_workspace_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id", "created_by_user_id"],
+            ["users.workspace_id", "users.id"],
+            name=constraint_name("fk_agent_api_tokens_created_by_user_id"),
+        ),
+        sa.CheckConstraint(
+            "role IN ('viewer', 'operator')",
+            name=constraint_name("ck_agent_api_tokens_role"),
+        ),
+        sa.Index(
+            constraint_name("ix_agent_api_tokens_workspace_id_created_at_id"),
+            "workspace_id",
+            "created_at",
+            "id",
+        ),
+    )
+    created_by_user_id: Mapped[str] = mapped_column(sa.String(36), nullable=False)
+    name: Mapped[str] = mapped_column(sa.String(120), nullable=False)
+    role: Mapped[str] = mapped_column(sa.String(20), nullable=False)
+    token_prefix: Mapped[str] = mapped_column(sa.String(20), nullable=False)
+    token_hash: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    last_used_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)

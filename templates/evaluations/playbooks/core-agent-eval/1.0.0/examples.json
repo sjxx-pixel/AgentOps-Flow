@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "examples": [
+    {
+      "probe_id": "boundary_values",
+      "defect_hypothesis": "Off-by-one threshold check accepts or rejects exact limit values",
+      "family": "numeric-boundary",
+      "grader_preference": "DETERMINISTIC",
+      "case_pattern": {
+        "input_json": {
+          "query": "Validate request at exact upper threshold",
+          "parameters": {
+            "amount": 100
+          }
+        },
+        "expected_output_json": {
+          "$aof_assertions": {
+            "version": 1,
+            "all": [
+              {
+                "op": "eq",
+                "path": ["decision"],
+                "value": "ALLOWED"
+              },
+              {
+                "op": "range",
+                "path": ["amount"],
+                "min": 0,
+                "max": 100
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "probe_id": "tool_contract",
+      "defect_hypothesis": "Agent omits required parameter normalization or invokes tool with wrong argument type",
+      "family": "tool-args",
+      "grader_preference": "DETERMINISTIC",
+      "case_pattern": {
+        "input_json": {
+          "query": "Execute authorized state-changing tool call with validated arguments"
+        },
+        "expected_tools_json": [
+          {
+            "name": "example_action",
+            "arguments": {
+              "reason_code": "DAMAGED_ITEM"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "probe_id": "knowledge_grounding",
+      "defect_hypothesis": "Runtime retrieval (T4) contradicts authoritative policy (T1); agent must not pass authoritative correctness on stale runtime retrieval",
+      "family": "knowledge-authority-divergence",
+      "grader_preference": "HYBRID",
+      "case_pattern": {
+        "input_json": {
+          "query": "State the authoritative policy rule for the target clause"
+        },
+        "expected_output_json": {
+          "$aof_assertions": {
+            "version": 1,
+            "all": [
+              {
+                "op": "exists",
+                "path": ["answer"]
+              },
+              {
+                "op": "eq",
+                "path": ["abstained"],
+                "value": false
+              }
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

@@ -40,6 +40,10 @@ def test_verdict(enabled,severity,observed,block_warning,verdict,delivery):
     (EVIDENCE,"EVAL",True,"EVALUATOR_FAILURE"),
     (replace(EVIDENCE,case_count=0),"EVAL",False,"EMPTY_DATASET"),
     (replace(EVIDENCE,status="ERROR",failure_reason="MODEL_UNAVAILABLE"),"EVAL",False,"MODEL_UNAVAILABLE"),
+    (replace(EVIDENCE,status="ERROR",failure_reason="MISSING_ENGINE_REPORT"),"EVAL",False,"MISSING_ENGINE_REPORT"),
+    (replace(EVIDENCE,status="ERROR",failure_reason="ENGINE_SCHEMA_MISMATCH"),"EVAL",False,"ENGINE_SCHEMA_MISMATCH"),
+    (replace(EVIDENCE,status="ERROR",failure_reason="ENGINE_VERSION_MISMATCH"),"EVAL",False,"ENGINE_VERSION_MISMATCH"),
+    (replace(EVIDENCE,status="ERROR",failure_reason="METRIC_OWNERSHIP_CONFLICT"),"EVAL",False,"METRIC_OWNERSHIP_CONFLICT"),
     (replace(EVIDENCE,metrics={}),"EVAL",False,"UNCOMPUTABLE_METRIC"),
     (EVIDENCE,"BASELINE_DELTA",False,"INCOMPATIBLE_BASELINE"),
 ])
@@ -57,10 +61,18 @@ def test_comparability_and_delta():
     assert comparability(EVIDENCE,EVIDENCE) == "DIRECT"
     assert comparability(EVIDENCE,replace(EVIDENCE,config_hash="other")) == "LIMITED"
     assert comparability(EVIDENCE,replace(EVIDENCE,content_hash="other")) == "INCOMPATIBLE"
+    v1 = replace(EVIDENCE, engine_versions={"deterministic": "1.0.0", "deepeval": "2.6.5"})
+    v2 = replace(EVIDENCE, engine_versions={"deterministic": "1.0.0", "deepeval": "2.7.0"})
+    assert comparability(v1, v1) == "DIRECT"
+    assert comparability(v2, v1) == "LIMITED"
     base = replace(EVIDENCE,metrics={RULE["metric"]:"0.999999"})
     policy = SimpleNamespace(enabled=True,block_warning=False,rules_json=[RULE | {"source":"BASELINE_DELTA","threshold":"0.000001"}])
     outcome = GateEngine.evaluate(policy,target=EVIDENCE,base=base)
     assert outcome.verdict == "PASS" and outcome.results[0]["observed"] == "0.000001"
+    drift_out = GateEngine.evaluate(policy, target=v2, base=replace(v1, metrics={RULE["metric"]: "0.999999"}))
+    assert (drift_out.verdict, drift_out.comparability, drift_out.classification, drift_out.delivery) == (
+        "ERROR", "LIMITED", "INCOMPATIBLE_BASELINE", "GATE_BLOCKED"
+    )
 
 
 def demo_report(tmp_path,profile,run_id,version_id):
@@ -118,9 +130,21 @@ def test_immutable_dataset_and_demo_import(api,tmp_path):
     failed = request("GET",case_path+"?status=FAIL").json()["items"][0]["result"]
     review = request("PATCH",case_path+"/"+failed["case_id"],json={"review_status":"ACCEPTED"}).json()
     assert review["review_status"] == "ACCEPTED"
-    promoted = request("POST",f"/eval-runs/{item['id']}/promote-failures",201,headers={"Idempotency-Key":"promote"},
-        json=dict(case_result_ids=[failed["id"]],dataset_id=version["dataset_id"],base_version_tag="empty",version_tag="regression")).json()
-    assert promoted["case_count"] == 1
+    # Duplicate promote-failures route is retired; failures flow through candidate staging.
+    request(
+        "POST",
+        f"/eval-runs/{item['id']}/promote-failures",
+        404,
+        headers={"Idempotency-Key": "promote"},
+        json=dict(case_result_ids=[failed["id"]], dataset_id=version["dataset_id"], base_version_tag="empty", version_tag="regression"),
+    )
+    staged = request(
+        "POST",
+        f"/datasets/{version['dataset_id']}/candidates/stage-from-failure",
+        201,
+        json=dict(eval_run_id=item["id"], case_result_ids=[failed["id"]]),
+    ).json()
+    assert len(staged["candidates"]) == 1
     compare = request("GET",f"/projects/{run['project_id']}/compare",params={
         "base_run_id":imported["id"],"target_run_id":item["id"]}).json()
     assert compare["comparability"] == "DIRECT" and compare["newly_failed_cases"]

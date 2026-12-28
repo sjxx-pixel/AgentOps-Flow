@@ -161,6 +161,12 @@ class ReleaseRecover(Input):
     confirm_quiescent: bool = False
 
 
+class EnvironmentDecommission(Input):
+    version_no: Version
+    reason: str = Field(min_length=3, max_length=256)
+    confirm_external_stopped: bool = False
+
+
 class EnvironmentView(Resource):
     workspace_id: str
     project_id: str

@@ -9,7 +9,9 @@ export function useAction() {
     busy.value = true
     error.value = undefined
     try { return await action() } catch (cause) {
-      error.value = cause instanceof ApiError ? cause : new ApiError(0, 'CLIENT_ERROR', '')
+      error.value = cause instanceof ApiError
+        ? cause
+        : new ApiError(0, 'CLIENT_ERROR', cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : '')
     } finally { busy.value = false }
   }
   return { busy, error, run }

@@ -184,9 +184,9 @@ def test_env_bundle_redaction_avoids_over_masking_plain_config(authenticated):
     opaque_secret = "Xy9$kL2mP8qR4tV7wZ1n"
     bundle = {
         "LLM_PROVIDER": "deepseek",
-        "DEEPSEEK_MODEL": "deepseek-v4-pro",
+        "DEEPSEEK_MODEL": "deepseek-flash",
         "DEEPSEEK_BASE_URL": "https://api.deepseek.com",
-        "BGE_M3_MODEL_PATH": "/opt/mbz/models/bge-m3",
+        "BGE_M3_MODEL_PATH": "/opt/demo-agent/models/bge-m3",
         "ENABLE_AUTH": "true",
         "DEEPSEEK_API_KEY": ds_key,
         "MYSQL_PASSWORD": db_pass,
@@ -203,13 +203,13 @@ def test_env_bundle_redaction_avoids_over_masking_plain_config(authenticated):
 
     redactor = redactor_for(app.state, ctx)
     sample = (
-        f"provider=deepseek model=deepseek-v4-pro url=https://api.deepseek.com "
-        f"path=/opt/mbz/models/bge-m3 auth=true key={ds_key} "
+        f"provider=deepseek model=deepseek-flash url=https://api.deepseek.com "
+        f"path=/opt/demo-agent/models/bge-m3 auth=true key={ds_key} "
         f"db={db_pass} redis={redis_dsn} opaque={opaque_secret}"
     )
     assert redactor.redact(sample) == (
-        "provider=deepseek model=deepseek-v4-pro url=https://api.deepseek.com "
-        "path=/opt/mbz/models/bge-m3 auth=true key=******** "
+        "provider=deepseek model=deepseek-flash url=https://api.deepseek.com "
+        "path=/opt/demo-agent/models/bge-m3 auth=true key=******** "
         "db=******** redis=******** opaque=********"
     )
 

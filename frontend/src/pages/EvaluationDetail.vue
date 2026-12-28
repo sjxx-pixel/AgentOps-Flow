@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { ElTable, ElTableColumn } from 'element-plus'
-import { ArrowLeft, ArrowRightLeft, ListChecks } from 'lucide-vue-next'
+import { ArrowLeft, ArrowRightLeft, ExternalLink, ListChecks } from 'lucide-vue-next'
 import { computed, ref, watch } from 'vue'
 import { useApi } from '../api'
 import { useAction } from '../async'
-import { caseStatuses, reviewStatuses, runPath, type CaseResult, type Dataset, type DatasetVersion, type EvalCaseRow, type EvalRun, type MetricStats, type Page, type TrialStats } from '../contracts'
-import { caseCanBePromoted, datasetPath, evalRunPath, evaluationPath, metricSummary, useIdempotencyKey, useLatest } from '../evaluation'
+import { caseStatuses, reviewStatuses, runPath, type CaseResult, type Dataset, type EngineCaseResult, type EvalCaseRow, type EvalRun, type MetricStats, type Page, type TrialStats } from '../contracts'
+import { caseCanBePromoted, datasetPath, evalEngineChips, evalRunPath, evaluationPath, metricSummary, safeExternalUrl, useLatest } from '../evaluation'
 import { number, t } from '../i18n'
 import { projectSectionPath } from '../navigation'
 import { useProjectContext } from '../projectContext'
@@ -30,17 +30,17 @@ const cases = useLatest(() => [filter.value, page.value] as const, ([status, cur
   if (status) query.set('status', status)
   return api.json<Page<EvalCaseRow>>(path + '/cases?' + query, { signal })
 }, { keepPrevious: true })
-const review = useAction(), promotion = useAction(), idempotency = useIdempotencyKey()
+const review = useAction(), staging = useAction()
 const reviewed = ref<Record<string, CaseResult>>({})
 const detail = ref<EvalCaseRow>(), selected = ref(new Set<string>())
-const dialog = ref(false), dataset = ref(''), base = ref(''), tag = ref(''), promoted = ref('')
+const stageDialog = ref(false), dataset = ref(''), stagedNotice = ref('')
 const rows = computed(() => (cases.data.value?.items ?? []).map(row => ({
   ...row, result: reviewed.value[row.result.id] ?? row.result,
 })))
-const datasets = useLatest(() => dialog.value ? run.data.value?.project_id : undefined,
+const runEngineChips = computed(() => evalEngineChips(run.data.value))
+const detailTraceUrl = computed(() => safeExternalUrl(detail.value?.result.external_trace_url))
+const datasets = useLatest(() => stageDialog.value ? run.data.value?.project_id : undefined,
   (project, signal) => project ? api.all<Dataset>('/datasets?' + new URLSearchParams({ project_id: project }), signal) : Promise.resolve([]))
-const versions = useLatest(() => dialog.value ? dataset.value : '',
-  (id, signal) => id ? api.all<DatasetVersion>(datasetPath(id) + '/versions', signal) : Promise.resolve([]))
 const statColumns = [
   ['mean', 'Mean'], ['min', 'Min'], ['max', 'Max'], ['stddev', 'Stddev'], ['count', 'Trials'],
 ] as const
@@ -59,6 +59,18 @@ const caseTrials = computed(() => {
   }[]
 })
 
+function caseEngineResults(result?: CaseResult): [string, EngineCaseResult][] {
+  const direct = result?.engine_results_json
+  if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
+    return Object.entries(direct)
+  }
+  const fallback = result?.evidence_json?.engine_results ?? result?.evidence_json?.engines
+  if (fallback && typeof fallback === 'object' && !Array.isArray(fallback)) {
+    return Object.entries(fallback as Record<string, EngineCaseResult>)
+  }
+  return []
+}
+
 function statValue(stats: MetricStats, key: typeof statColumns[number][0]) {
   return number(stats[key] ?? null)
 }
@@ -73,20 +85,68 @@ function toggle(id: string, checked: boolean) {
   if (checked) selected.value.add(id)
   else selected.value.delete(id)
 }
-function promote() {
-  return promotion.run(async () => {
-    if (!dataset.value || !base.value || !tag.value.trim() || !selected.value.size) return
-    const body = {
-      case_result_ids: [...selected.value].sort(), dataset_id: dataset.value,
-      base_version_tag: base.value, version_tag: tag.value.trim(),
-    }
-    const result = await api.json<DatasetVersion>(path + '/promote-failures', {
-      method: 'POST', body, idempotencyKey: idempotency.forBody(body),
-    })
-    idempotency.clear()
-    promoted.value = result.version_tag
+function knowledgeEvalMeta(result?: CaseResult) {
+  const raw = result?.evidence_json?.aof_knowledge_evaluation
+  return raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? raw as {
+        limitation_badges?: string[]
+        t1_vs_t4_divergence?: boolean
+        reference_authority_tier?: string | null
+        runtime_authority_tier?: string | null
+        authoritative_verification_status?: string
+      }
+    : undefined
+}
+
+function structuredAssertionMeta(result?: CaseResult) {
+  const raw = result?.evidence_json?.aof_assertions_result
+  return raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? raw as {
+        passed?: boolean
+        total_predicates?: number
+        passed_predicates?: number
+        failed_predicates?: { index: number; op: string; path: (string | number)[]; reason: string }[]
+        factual_claim?: boolean
+      }
+    : undefined
+}
+
+function verificationStagesMeta(result?: CaseResult) {
+  const raw = result?.evidence_json?.aof_verification_stages
+  return raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? raw as {
+        evaluation_mode?: string
+        semantic_verifier?: string
+        coverage_scope?: string | null
+        deterministic?: string
+        semantic?: string
+        final_case_status?: string
+      }
+    : undefined
+}
+
+function derivedReasons(result?: CaseResult): string[] {
+  const raw = result?.evidence_json?.aof_derived_reasons
+  return Array.isArray(raw) ? raw.filter((item): item is string => typeof item === 'string') : []
+}
+
+function stageAsCandidates() {
+  return staging.run(async () => {
+    if (!dataset.value || !selected.value.size) return
+    const res = await api.json<{ candidates: unknown[]; rejected: { case_key: string; reason: string }[] }>(
+      datasetPath(dataset.value) + '/candidates/stage-from-failure',
+      {
+        method: 'POST',
+        body: {
+          eval_run_id: props.id,
+          case_result_ids: [...selected.value].sort(),
+        },
+      },
+    )
+    const rejText = res.rejected?.length ? ` · ${t('Rejected')}: ${res.rejected.length}` : ''
+    stagedNotice.value = `${t('Candidates Staged')} · ${res.candidates.length}${rejText}`
     selected.value.clear()
-    dialog.value = false
+    stageDialog.value = false
   })
 }
 </script>
@@ -126,6 +186,18 @@ function promote() {
         </div>
       </div>
       <template v-if="run.data.value">
+        <div v-if="runEngineChips.length" class="badge-row engine-chips" data-testid="eval-engine-chips">
+          <span class="meta">{{ t('Evaluation Engines') }}</span>
+          <el-tag
+            v-for="chip in runEngineChips"
+            :key="chip.provider + '@' + (chip.version ?? '')"
+            size="small"
+            effect="plain"
+            :type="chip.status === 'ERROR' ? 'danger' : chip.status === 'SKIPPED' ? 'info' : 'primary'"
+          >
+            {{ chip.label }}<template v-if="chip.versionSource === 'user_override'"> · {{ t('override') }}</template>
+          </el-tag>
+        </div>
         <el-alert v-if="run.data.value.failure_reason" type="error" :closable="false" :title="run.data.value.failure_reason" />
         <EvalMetricsChart :metrics="run.data.value.metrics_json" />
         <div class="metrics-summary">
@@ -137,15 +209,6 @@ function promote() {
           <p v-if="run.data.value.sut_artifact_sha256" class="meta" data-testid="sut-artifact-digest">
             {{ t('Executable Artifact Digest') }} · <code>{{ run.data.value.sut_artifact_sha256.slice(0, 16) }}</code>
           </p>
-          <p v-if="run.data.value.raw_llm_metrics_json" class="meta" data-testid="raw-vs-hybrid">
-            {{ t('Raw LLM vs Hybrid') }} · {{ run.data.value.raw_llm_metrics_json.raw_llm_pass_rate }} / {{ run.data.value.raw_llm_metrics_json.hybrid_pass_rate }}
-          </p>
-          <div v-if="run.data.value.citation_summary_json" class="badge-row" data-testid="citation-triplet-summary">
-            <span class="meta">{{ t('Citation Verification Triplet') }}</span>
-            <el-tag size="small" effect="plain">{{ t('Citation Existence') }}: {{ run.data.value.citation_summary_json.CitationExistenceRate }}</el-tag>
-            <el-tag size="small" effect="plain">{{ t('Citation Integrity') }}: {{ run.data.value.citation_summary_json.CitationIntegrityRate }}</el-tag>
-            <el-tag size="small" effect="plain" :type="run.data.value.citation_summary_json.all_passed ? 'success' : 'danger'">{{ t('Citation Support') }}: {{ run.data.value.citation_summary_json.CitationSupportRate }}</el-tag>
-          </div>
         </div>
         <section v-if="trialStats.length" class="section-gap trial-stats">
           <h3>{{ t('Trial Statistics') }}</h3>
@@ -163,19 +226,32 @@ function promote() {
         <el-select v-model="filter" clearable :placeholder="t('All statuses')" :aria-label="t('Status')" @change="page = 1">
           <el-option v-for="item in caseStatuses" :key="item" :label="t(item)" :value="item" />
         </el-select>
-        <el-button type="primary" :disabled="!selected.size || !run.data.value" @click="promotion.error.value = undefined; dialog = true">{{ t('Promote Selected Failures to Regression Dataset') }} ({{ selected.size }})</el-button>
+        <el-button type="primary" :disabled="!selected.size || !run.data.value" data-testid="stage-failures-btn" @click="staging.error.value = undefined; stageDialog = true">{{ t('Stage as Regression Candidate') }} ({{ selected.size }})</el-button>
       </div></div>
       <Failure :error="cases.error.value || review.error.value" />
-      <el-alert v-if="promoted" type="success" :title="t('Version Created') + ' · ' + promoted" @close="promoted = ''" />
+      <el-alert v-if="stagedNotice" type="success" :title="stagedNotice" @close="stagedNotice = ''" />
       <el-table v-loading="cases.busy.value" :data="rows" row-key="case_key" size="small">
         <EvalCaseRowColumn width="50"><template #default="{ row }"><el-checkbox v-if="caseCanBePromoted(row.result.derived_status ?? row.result.status)" :model-value="selected.has(row.result.id)" :aria-label="t('Select Case') + ' ' + row.case_key" @change="toggle(row.result.id, $event === true)" /></template></EvalCaseRowColumn>
-        <EvalCaseRowColumn :label="t('Case')" min-width="130"><template #default="{ row }">{{ row.case_key }} <el-tag v-if="row.is_critical ?? row.result.is_critical" type="danger" effect="plain">{{ t('Critical') }}</el-tag></template></EvalCaseRowColumn>
-        <EvalCaseRowColumn :label="t('Status')" min-width="140"><template #default="{ row }">
+        <EvalCaseRowColumn :label="t('Case')" min-width="170"><template #default="{ row }"><div class="badge-row"><span>{{ row.case_key }}</span>
+          <el-tag v-if="row.is_critical ?? row.result.is_critical" type="danger" effect="plain">{{ t('Critical') }}</el-tag>
+          <el-tag v-if="row.evaluation_mode" size="small" :type="row.evaluation_mode === 'DETERMINISTIC_COMPONENT' ? 'info' : 'primary'" effect="plain" :data-testid="'case-eval-mode-' + row.case_key">
+            {{ t(row.evaluation_mode) }}
+          </el-tag>
+        </div></template></EvalCaseRowColumn>
+        <EvalCaseRowColumn :label="t('Status')" min-width="190"><template #default="{ row }"><div class="badge-row">
           <Status :value="row.result.status" />
           <el-tag v-if="row.result.derived_status && row.result.derived_status !== row.result.status" size="small" type="warning" effect="plain" data-testid="derived-status-tag">
             {{ t('Derived Status') }}: {{ t(row.result.derived_status) }}
           </el-tag>
-        </template></EvalCaseRowColumn>
+          <el-tag
+            v-for="badge in knowledgeEvalMeta(row.result)?.limitation_badges ?? []"
+            :key="badge"
+            size="small"
+            :type="badge === 'T1_VS_T4_DIVERGENCE' ? 'danger' : 'warning'"
+            effect="plain"
+            :data-testid="badge === 'T1_VS_T4_DIVERGENCE' ? 't1-t4-divergence-badge' : 'knowledge-eval-badge'"
+          >{{ t(badge) }}</el-tag>
+        </div></template></EvalCaseRowColumn>
         <EvalCaseRowColumn :label="t('Metrics')" min-width="195" show-overflow-tooltip><template #default="{ row }">{{ metricSummary(row.result.metric_scores_json) }}</template></EvalCaseRowColumn>
         <EvalCaseRowColumn :label="t('Human Review')" min-width="150"><template #default="{ row }">
           <el-select :model-value="row.result.review_status" :aria-label="t('Human Review') + ' ' + row.case_key" :disabled="review.busy.value" @change="reviewCase(row.result, $event)">
@@ -188,6 +264,11 @@ function promote() {
     </section>
     <el-drawer :model-value="!!detail" :title="detail?.case_key" size="min(580px, 94vw)" @close="detail = undefined">
       <div class="case-detail">
+        <div v-if="detailTraceUrl" class="toolbar trace-bar">
+          <a :href="detailTraceUrl" target="_blank" rel="noopener noreferrer" class="nav-btn nav-btn--subtle nav-btn--sm" data-testid="open-trace-link">
+            <ExternalLink :size="14" />{{ t('Open Trace') }}
+          </a>
+        </div>
         <h3>{{ t('Metrics') }}</h3>
         <p v-if="!Object.keys(detail?.result.metric_scores_json ?? {}).length" class="meta">—</p>
         <dl v-else class="metric-list">
@@ -195,6 +276,21 @@ function promote() {
             <dt>{{ key }}</dt><dd>{{ number(value) }}</dd>
           </div>
         </dl>
+        <section v-if="caseEngineResults(detail?.result).length" data-testid="engine-results-breakdown">
+          <h3>{{ t('Per-Engine Breakdown') }}</h3>
+          <dl class="metric-list">
+            <div v-for="[provider, engineResult] in caseEngineResults(detail?.result)" :key="provider" class="engine-breakdown-row">
+              <dt><strong>{{ provider }}</strong> <Status :value="engineResult.status" /></dt>
+              <dd>
+                <span>{{ metricSummary(engineResult.metrics ?? null) }}</span>
+                <p v-if="engineResult.failure_reason" class="meta">{{ engineResult.failure_reason }}</p>
+                <ul v-if="engineResult.findings?.length" class="findings-list">
+                  <li v-for="(finding, idx) in engineResult.findings" :key="idx" class="meta">{{ JSON.stringify(finding) }}</li>
+                </ul>
+              </dd>
+            </div>
+          </dl>
+        </section>
         <section v-if="detail?.result.trial_stats_json">
           <h3>{{ t('Trial Statistics') }} · {{ detail.result.trial_stats_json.total_trials }} {{ t('trials') }}</h3>
           <el-table v-if="caseStats.length" :data="caseStats" size="small">
@@ -215,19 +311,74 @@ function promote() {
             </div>
           </dl>
         </section>
+        <section v-if="verificationStagesMeta(detail?.result) || derivedReasons(detail?.result).length" data-testid="verification-stages-section">
+          <h3>{{ t('Verification Stages') }}</h3>
+          <dl v-if="verificationStagesMeta(detail?.result)" class="metric-list">
+            <div>
+              <dt>{{ t('Verification Scope') }}</dt>
+              <dd>{{ t(verificationStagesMeta(detail?.result)?.evaluation_mode ?? '—') }}</dd>
+            </div>
+            <div v-if="verificationStagesMeta(detail?.result)?.coverage_scope">
+              <dt>{{ t('Coverage Scope') }}</dt>
+              <dd>{{ t(verificationStagesMeta(detail?.result)?.coverage_scope ?? '—') }}</dd>
+            </div>
+            <div>
+              <dt>{{ t('Deterministic Check') }}</dt>
+              <dd>{{ t(verificationStagesMeta(detail?.result)?.deterministic ?? '—') }}</dd>
+            </div>
+            <div>
+              <dt>{{ t('Semantic Verification') }}</dt>
+              <dd>{{ t(verificationStagesMeta(detail?.result)?.semantic ?? '—') }}</dd>
+            </div>
+            <div>
+              <dt>{{ t('Final Case Status') }}</dt>
+              <dd>{{ t(verificationStagesMeta(detail?.result)?.final_case_status ?? detail?.result.derived_status ?? detail?.result.status ?? '—') }}</dd>
+            </div>
+          </dl>
+          <p v-if="typeof detail?.case_verification_spec_json?.rule_statement === 'string'" class="meta">
+            <strong>Rule:</strong> {{ detail.case_verification_spec_json.rule_statement }}
+          </p>
+          <div v-if="derivedReasons(detail?.result).length" class="badge-row" data-testid="derived-reasons-row">
+            <span class="meta">{{ t('Derived Reasons') }}:</span>
+            <el-tag v-for="reason in derivedReasons(detail?.result)" :key="reason" size="small" type="warning" effect="plain">
+              {{ t(reason) }}
+            </el-tag>
+          </div>
+        </section>
+        <section v-if="knowledgeEvalMeta(detail?.result)">
+          <h3>{{ t('Knowledge Evaluation') }}</h3>
+          <div class="badge-row">
+            <el-tag v-if="knowledgeEvalMeta(detail?.result)?.reference_authority_tier" size="small" type="success" effect="plain">
+              Ref: {{ knowledgeEvalMeta(detail?.result)?.reference_authority_tier }}
+            </el-tag>
+            <el-tag v-if="knowledgeEvalMeta(detail?.result)?.runtime_authority_tier" size="small" type="info" effect="plain">
+              Runtime: {{ knowledgeEvalMeta(detail?.result)?.runtime_authority_tier }}
+            </el-tag>
+            <el-tag
+              v-for="badge in knowledgeEvalMeta(detail?.result)?.limitation_badges ?? []"
+              :key="badge"
+              size="small"
+              :type="badge === 'T1_VS_T4_DIVERGENCE' ? 'danger' : 'warning'"
+            >
+              {{ t(badge) }}
+            </el-tag>
+          </div>
+        </section>
+        <section v-if="structuredAssertionMeta(detail?.result)">
+          <h3>{{ t('Structured Assertions') }}</h3>
+          <pre class="code-block">{{ JSON.stringify(structuredAssertionMeta(detail?.result), null, 2) }}</pre>
+        </section>
         <h3>{{ t('Failure Reason') }}</h3><p>{{ detail?.result.failure_reason ?? '—' }}</p>
         <h3>{{ t('Tool Calls') }}</h3><pre class="code-block">{{ detail?.result.actual_tools_json == null ? '—' : JSON.stringify(detail.result.actual_tools_json, null, 2) }}</pre>
       </div>
     </el-drawer>
-    <el-dialog v-model="dialog" :title="t('Promote Selected Failures to Regression Dataset')" width="min(560px, 94vw)">
-      <Failure :error="promotion.error.value || datasets.error.value || versions.error.value" />
-      <form class="form-stack" @submit.prevent="promote">
-        <label>{{ t('Regression Dataset') }}<el-select v-model="dataset" filterable :disabled="promotion.busy.value" @change="base = ''"><el-option v-for="item in datasets.data.value" :key="item.id" :value="item.id" :label="item.name" /></el-select></label>
-        <label>{{ t('Base Version') }}<el-select v-model="base" :disabled="!dataset || promotion.busy.value"><el-option v-for="item in versions.data.value" :key="item.id" :value="item.version_tag" :label="item.version_tag" /></el-select></label>
-        <label>{{ t('Version Tag') }}<el-input v-model="tag" maxlength="80" required :disabled="promotion.busy.value" /></label>
+    <el-dialog v-model="stageDialog" :title="t('Stage as Regression Candidate')" width="min(520px, 94vw)">
+      <Failure :error="staging.error.value || datasets.error.value" />
+      <form class="form-stack" @submit.prevent="stageAsCandidates">
+        <label>{{ t('Regression Dataset') }}<el-select v-model="dataset" filterable :disabled="staging.busy.value"><el-option v-for="item in datasets.data.value" :key="item.id" :value="item.id" :label="item.name" /></el-select></label>
         <div class="toolbar dialog-footer">
-          <el-button :disabled="promotion.busy.value" @click="dialog = false">{{ t('Cancel') }}</el-button>
-          <el-button native-type="submit" type="primary" :loading="promotion.busy.value" :disabled="!dataset || !base || !tag.trim() || !selected.size">{{ t('Promote Failures') }}</el-button>
+          <el-button :disabled="staging.busy.value" @click="stageDialog = false">{{ t('Cancel') }}</el-button>
+          <el-button native-type="submit" type="primary" :loading="staging.busy.value" :disabled="!dataset || !selected.size">{{ t('Stage as Regression Candidate') }}</el-button>
         </div>
       </form>
     </el-dialog>
@@ -235,11 +386,15 @@ function promote() {
 </template>
 
 <style scoped>
+.engine-chips { margin-bottom: 12px; }
 .metrics-summary { margin-top: 14px; display: grid; gap: 6px; }
+.trace-bar { margin-bottom: 12px; }
 .case-detail > section, .case-detail > h3:not(:first-child) { margin-top: 18px; }
 .case-detail h3, .trial-stats h3 { margin-bottom: 8px; }
 .metric-list { margin: 0; }
 .metric-list div { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid var(--border); gap: 8px; }
-.metric-list dt { overflow-wrap: anywhere; }
-.metric-list dd { margin: 0; font-variant-numeric: tabular-nums; }
+.metric-list dt { overflow-wrap: break-word; }
+.metric-list dd { margin: 0; font-variant-numeric: tabular-nums; text-align: right; }
+.engine-breakdown-row { align-items: start; }
+.findings-list { margin: 6px 0 0; padding-inline-start: 16px; text-align: left; }
 </style>

@@ -101,7 +101,12 @@ it('applies one-click CI and AI CI blueprint presets while preserving custom sta
     expect(aiPreview?.existing_jenkinsfile_mode).toBe('GENERATED')
     const aiEnabled = aiPreview?.stages.filter(s => s.enabled).map(s => s.key)
     expect(aiEnabled).toEqual(['checkout', 'dependency_setup', 'lint', 'unit_tests', 'eval', 'gate'])
-    expect(aiPreview?.stages.find(s => s.key === 'eval')?.parameters.dataset_version_id).toBe('dv-1')
+    const aiEval = aiPreview?.stages.find(s => s.key === 'eval')
+    expect(aiEval?.parameters.dataset_version_id).toBe('dv-1')
+    expect(aiEval?.parameters.model_config_json).toBeUndefined()
+    expect(aiEval?.parameters.engines).toEqual([
+      { provider: 'deterministic', enabled: true, version: null, metrics: [], config: {} },
+    ])
   } finally {
     wrapper.unmount()
   }

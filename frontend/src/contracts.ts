@@ -6,8 +6,46 @@ export interface AuditEntry {
   id: string; created_at: string; operation: string; resource_type: string
   resource_id: string | null; correlation_id: string; actor_id: string
 }
-export type Provider = 'github' | 'gitee' | 'local'
+export type Provider = 'github' | 'gitee' | 'gitlab' | 'gitea' | 'generic_git' | 'local'
 export type SourceKind = 'LOCAL_ONLY' | 'GIT_BOUND'
+export const gitHttpCredentialKinds = ['git', 'github', 'gitee', 'gitlab', 'gitea'] as const
+export const gitSshCredentialKinds = ['git_ssh'] as const
+export function isSshGitUrl(url?: string | null): boolean {
+  const raw = (url ?? '').trim()
+  if (!raw) return false
+  return raw.toLowerCase().startsWith('ssh://') || /^[^/\s:@]+@[^/\s:]+:.+/.test(raw)
+}
+export type SourceSnapshotOrigin = 'HOSTD_LOCAL' | 'ARCHIVE_UPLOAD'
+export interface SourceSnapshot {
+  id: string
+  workspace_id?: string
+  project_id: string
+  artifact_id?: string | null
+  origin: SourceSnapshotOrigin
+  content_sha256: string
+  size_bytes: number
+  file_count: number
+  label: string | null
+  metadata_json?: Record<string, unknown>
+  archive_purged_at?: string | null
+  created_by?: string | null
+  created_at: string
+}
+export interface CaptureLocalSnapshotResponse {
+  command_id: string
+  project_id: string
+  binding_id: string
+  host_id: string
+  client_run_token: string
+  status: string
+  expires_at: string
+}
+export interface GitSettings {
+  allowed_hosts: string[]
+  allow_insecure_http_hosts: string[]
+  ssh_known_hosts: string | null
+  ca_bundle_pem: string | null
+}
 export interface Project {
   id: string; slug: string; name: string; provider: Provider | null; repository_url: string | null
   default_branch: string | null; credential_id: string | null; version_no: number; status: 'ACTIVE' | 'ARCHIVED'
@@ -75,9 +113,10 @@ export interface BlueprintInput {
   poll_scm_cron?: string | null
   commit_sha?: string | null
   branch?: string
+  source_snapshot_id?: string | null
 }
 export interface Preview {
-  rendered_jenkinsfile: string; template_version: string; existing_jenkinsfile_detected?: boolean; commit_sha?: string | null
+  rendered_jenkinsfile: string; template_version: string; existing_jenkinsfile_detected?: boolean; commit_sha?: string | null; source_snapshot_id?: string | null
 }
 export interface Blueprint extends Preview {
   id: string; revision: number; stage_config_json: StageInput[] | { stages: StageInput[]; commit_sha?: string }
@@ -92,6 +131,8 @@ export interface Run {
   branch: string; commit_sha: string | null; trigger_type: string; created_at: string
   started_at: string | null; finished_at: string | null; cancel_requested_at: string | null
   external_build_number?: number | null
+  source_snapshot_id?: string | null
+  source_kind?: 'GIT' | 'SNAPSHOT'
 }
 export interface Stage {
   stage_key: string; status: string; started_at: string | null; finished_at: string | null
@@ -104,6 +145,7 @@ export interface Dataset {
 }
 export interface DatasetVersion {
   id: string; version_tag: string; content_sha256: string; case_count: number; critical_case_count: number
+  approval_manifest_json?: Record<string, unknown> | null
 }
 export type Measurements = Record<string, string | number | null>
 export interface MetricStats {
@@ -111,18 +153,32 @@ export interface MetricStats {
   stddev?: string | number | null; min?: string | number | null; max?: string | number | null
 }
 export interface TrialStats { total_trials: number; metrics: Record<string, MetricStats> }
-export interface CitationSummary {
-  cases_with_citations: number
-  total_citations: number
-  CitationExistenceRate: string
-  CitationIntegrityRate: string
-  CitationSupportRate: string
-  all_passed: boolean
+export const evalProviderIds = ['deterministic', 'deepeval', 'promptfoo'] as const
+export type EvalProviderId = typeof evalProviderIds[number]
+export type EngineVersionSource = 'pinned_default' | 'user_override'
+export const promptfooSuites = ['blackbox_e2e', 'redteam_prompt_injection', 'redteam_pii', 'redteam_jailbreak'] as const
+export type PromptfooSuite = typeof promptfooSuites[number]
+export const SEMVER_PATTERN = /^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$/
+export interface EvalEngineConfig {
+  provider: EvalProviderId
+  enabled: boolean
+  version?: string | null
+  metrics?: string[]
+  config?: Record<string, unknown>
 }
-export interface RawLlmMetrics {
-  evaluated_cases: number
-  raw_llm_pass_rate: string
-  hybrid_pass_rate: string
+export interface EngineExecutionBlock {
+  provider: EvalProviderId
+  version: string
+  version_source: EngineVersionSource
+  status: 'COMPLETED' | 'ERROR' | 'SKIPPED'
+  config_sha256: string
+  failure_reason?: string | null
+}
+export interface EngineCaseResult {
+  status: 'PASS' | 'FAIL' | 'ERROR' | 'SKIPPED'
+  metrics?: Measurements | null
+  findings?: Record<string, unknown>[]
+  failure_reason?: string | null
 }
 export interface EvalRun {
   id: string; project_id: string; pipeline_run_id: string; commit_sha: string | null
@@ -136,28 +192,32 @@ export interface EvalRun {
   integrity_status?: 'UNKNOWN' | 'VERIFIED' | 'FAILED'
   metric_registry_version?: string | null
   sut_artifact_sha256?: string | null
-  judge_calibration_id?: string | null
-  judge_fingerprint_sha256?: string | null
-  raw_llm_metrics_json?: RawLlmMetrics | null
-  citation_summary_json?: CitationSummary | null
+  engines_json?: EngineExecutionBlock[] | null
+  engine_versions_json?: Record<string, string> | null
 }
 export const caseStatuses = ['PASS', 'FAIL', 'ERROR', 'SKIPPED'] as const
 export const reviewStatuses = ['UNREVIEWED', 'ACCEPTED', 'DISMISSED'] as const
-export interface CitationVerification {
-  existence_passed: boolean; integrity_passed: boolean; support_passed: boolean; all_passed: boolean
-  total_citations: number; failure_reasons?: string[]
-}
 export interface CaseResult {
   id: string; case_id: string; status: typeof caseStatuses[number]; is_critical?: boolean
   derived_status?: 'PASS' | 'FAIL' | 'ERROR' | 'SKIPPED' | 'UNKNOWN' | null
-  judge_assessment_status?: 'PASS' | 'FAIL' | 'UNKNOWN' | 'ERROR' | null
-  citation_verification_json?: CitationVerification | null
-  raw_evidence_artifact_id?: string | null
   metric_scores_json: Measurements | null; actual_tools_json: unknown; failure_reason: string | null
   review_status: typeof reviewStatuses[number]
   trial_stats_json?: TrialStats | null; evidence_json?: Record<string, unknown> | null
+  engine_results_json?: Record<string, EngineCaseResult> | null
+  external_trace_id?: string | null
+  external_trace_url?: string | null
 }
-export interface EvalCaseRow { case_key: string; is_critical?: boolean; result: CaseResult }
+export type EvaluationMode = 'DETERMINISTIC_COMPONENT' | 'HYBRID' | 'SEMANTIC_OR_HUMAN'
+export type SemanticVerifier = 'NONE' | 'JUDGE' | 'HUMAN_REVIEW'
+export interface EvalCaseRow {
+  case_key: string
+  category?: string
+  is_critical?: boolean
+  requires_authoritative_verification?: boolean
+  evaluation_mode?: EvaluationMode | null
+  case_verification_spec_json?: Record<string, unknown> | null
+  result: CaseResult
+}
 export const ruleSources = ['TEST', 'EVAL', 'BASELINE_DELTA'] as const
 export const riskTiers = ['DEV_EXPLORATORY', 'STANDARD_PRODUCTION', 'HIGH_RISK_PRODUCTION'] as const
 export type RiskTier = typeof riskTiers[number]
@@ -169,16 +229,7 @@ export interface GateRule {
 export interface GatePolicy {
   revision: number; enabled: boolean; block_warning: boolean; allow_skipped_eval?: boolean
   risk_tier?: RiskTier; human_review_timeout_minutes?: number
-  calibration_preset_json?: Record<string, unknown> | null
   rules_json: GateRule[]
-}
-export interface JudgeCalibration {
-  id: string; project_id: string; version_no: number; risk_tier: RiskTier; status: string
-  judge_model: string; resolved_model_revision: string; fingerprint_sha256: string
-  independent_family_count: number; human_fail_count: number; false_pass_count: number
-  raw_llm_agreement: string | null; hybrid_agreement: string | null
-  fpr_ci95_upper: string | null; critical_fpr_ci95_upper: string | null
-  created_at: string
 }
 export interface GateHumanReview {
   id: string; pipeline_run_id: string; version_no: number
@@ -206,6 +257,8 @@ export interface EvalComparison {
   base_run_id: string; target_run_id: string
   comparability: 'DIRECT' | 'LIMITED' | 'INCOMPATIBLE'
   reason: string | null; metrics: ComparisonMetric[]
+  base_engine_versions?: Record<string, string>
+  target_engine_versions?: Record<string, string>
   newly_failed_cases?: string[]
   fixed_cases?: string[]
 }
@@ -228,7 +281,7 @@ export interface Release {
   rollback_of_release_id: string | null; health_check_json: unknown
 }
 export interface ReleaseLineage {
-  release: Release; commit?: Commit | string | null; pipeline_run: Run | null
+  release: Release; commit?: Commit | string | null; source_snapshot?: SourceSnapshot | null; pipeline_run: Run | null
   gate_decision: GateDecision | null; eval_run: EvalRun | null; dataset_version: (DatasetVersion & { dataset_id: string }) | null
 }
 export interface DiagnosticReport {
@@ -238,6 +291,8 @@ export interface DiagnosticReport {
 }
 export interface JenkinsSettings { url: string | null; credential_id: string | null }
 export type ModelProtocol = 'openai_compatible' | 'anthropic_messages' | 'gemini_generate_content'
+export type ThinkingMode = 'default' | 'enabled' | 'disabled'
+export type BillingCurrency = 'USD' | 'CNY'
 export interface ModelProfile {
   id: string
   name: string
@@ -248,6 +303,14 @@ export interface ModelProfile {
   credential_id?: string | null
   is_local?: boolean
   supports_json_mode?: boolean
+  thinking_mode?: ThinkingMode
+  billing_currency?: BillingCurrency
+  input_cost_per_1m?: string | null
+  output_cost_per_1m?: string | null
+  tiered_pricing_enabled?: boolean
+  off_peak_input_cost_per_1m?: string | null
+  off_peak_output_cost_per_1m?: string | null
+  peak_hours_window?: string | null
   input_cost_per_1m_usd?: string | null
   output_cost_per_1m_usd?: string | null
 }
@@ -259,6 +322,28 @@ export interface ModelSettings {
   default_profile_id?: string | null
   profiles?: ModelProfile[]
   diagnostic_routing?: DiagnosticRouting | null
+}
+export type ObservabilityProviderId = 'none' | 'langfuse'
+export interface ObservabilitySettings {
+  provider: ObservabilityProviderId
+  enabled: boolean
+  base_url: string | null
+  credential_id: string | null
+  project_slug: string | null
+  emit_eval_scores: boolean
+  enable_trace_import: boolean
+}
+export interface ObservabilityConnectionView {
+  connected: boolean
+  provider: ObservabilityProviderId
+  checked_at: string
+  detail: string | null
+}
+export interface ImportLangfuseTracesRequest {
+  limit?: number
+  since?: string | null
+  tag?: string | null
+  max_score?: string | number | null
 }
 export type RemediationStatus = 'DRAFT' | 'PROPOSED' | 'VERIFYING' | 'VERIFIED_PASS' | 'VERIFIED_BLOCKED' | 'APPROVED' | 'REJECTED' | 'FAILED' | 'CANCELLED'
 export interface RemediationProposal {
@@ -490,16 +575,191 @@ export interface ProjectLocalSummary {
 }
 export interface ProjectLocalWorkspace {
   project_id: string; summary: ProjectLocalSummary; bindings: LocalBindingRuntime[]
-  local_runtime_logs_enabled: false
+  local_runtime_logs_enabled: boolean
+}
+export interface ProjectContextNote {
+  id: string
+  created_at: string
+  workspace_id: string
+  project_id: string
+  version_no: number
+  kind: 'SPEC' | 'RULE' | 'LESSON' | 'CONSTRAINT' | 'TOOL_CONTRACT' | 'STATE_MACHINE' | 'IO_CONTRACT'
+  title: string
+  body_json: Record<string, unknown>
+  source_refs_json: Record<string, unknown>[]
+  sensitivity_level: 'PUBLIC' | 'INTERNAL' | 'RESTRICTED'
+  allow_external_llm: boolean
+  content_sha256: string
+  review_status: 'DRAFT' | 'APPROVED' | 'REJECTED'
+  reviewed_content_sha256?: string | null
+  reviewed_by?: string | null
+  reviewed_at?: string | null
+}
+export interface PlaybookProbeView {
+  probe_id: string
+  title: string
+  methodology_tags: string[]
+  required_inputs: string[]
+  preferred_grader: string
+  defect_strategy: string
+}
+export interface PlaybookView {
+  playbook_id: string
+  version: string
+  name: string
+  description: string
+  schema_version: number
+  version_sha256: string
+  source_attribution: Record<string, string>[]
+  methodology_tags: string[]
+  required_inputs: string[]
+  allowed_operations: string[]
+  grader_selection_rules: Record<string, unknown>
+  anti_circularity_checks: string[]
+  probes: PlaybookProbeView[]
+  bundled_files: Record<string, string>
+}
+export interface TestGenerationRun {
+  id: string
+  created_at: string
+  workspace_id: string
+  project_id: string
+  dataset_id: string
+  version_no: number
+  requested_by: string
+  producer: 'HUMAN' | 'NATIVE_TEMPLATE' | 'NATIVE_LLM'
+  status: 'RUNNING' | 'SUCCEEDED' | 'FAILED'
+  playbook_id: string | null
+  playbook_version: string | null
+  playbook_sha256: string | null
+  context_sha256: string
+  generation_config_json: Record<string, unknown>
+  source_manifest_json: Record<string, unknown>
+  probe_applicability_json: {
+    probe_id: string
+    status: string
+    reason: string
+    missing_inputs?: string[]
+  }[]
+  egress_json: Record<string, unknown>
+  request_sha256: string
+  candidate_count: number
+  rejected_draft_count: number
+  rejected_drafts?: { case_key: string; reason: string }[]
+  cost_usd: string | null
+  error_message: string | null
+  finished_at: string | null
+}
+export interface EvaluationCandidate {
+  id: string
+  created_at: string
+  workspace_id: string
+  project_id: string
+  dataset_id: string
+  generation_run_id: string | null
+  version_no: number
+  case_key: string
+  case_json: {
+    case_key: string
+    category: string
+    tags_json: string[]
+    is_critical: boolean
+    requires_authoritative_verification?: boolean
+    evaluation_mode?: EvaluationMode | null
+    case_verification_spec_json?: Record<string, unknown> | null
+    input_json: unknown
+    expected_output_json: unknown
+    expected_tools_json: { name: string; arguments: Record<string, unknown> }[] | null
+    expected_contexts_json: string[] | null
+  }
+  provenance_json: {
+    producer?: {
+      kind?: string
+      actor?: string
+      generator_version?: string
+    }
+    methodology?: {
+      playbook_id?: string | null
+      playbook_version?: string | null
+      playbook_sha256?: string | null
+      probe_id?: string
+    }
+    oracle?: {
+      authority_kind?: string
+      ref_integrity?: string
+      source_authority_tier?: string
+      oracle_support_status?: string
+      spans?: {
+        snapshot_id: string
+        item_id: string
+        authority_tier: string
+        byte_start: number
+        byte_end: number
+        quote: string
+      }[]
+      note_refs?: {
+        note_id: string
+        kind: string
+        title?: string
+        content_sha256?: string
+        quote?: string | null
+      }[]
+      human_adjudication_note?: string | null
+      support_confirmed_by?: string | null
+      support_confirmed_at?: string | null
+      downgrade_reason?: string | null
+    }
+    test_design?: {
+      rule_statement?: string
+      design_rationale?: string
+      defect_hypothesis?: string
+      family?: string
+      grader_preference?: string
+      recommended_evaluation_mode?: EvaluationMode
+      recommended_semantic_verifier?: SemanticVerifier
+      coverage_warnings?: string[]
+      control_signal_only?: boolean
+      unverified_answer_body?: boolean
+      requires_scope_decision?: boolean
+      uses_declarative_assertions?: boolean
+    }
+    approval?: {
+      status?: string
+      evaluation_mode?: EvaluationMode | null
+      semantic_verifier?: SemanticVerifier | null
+    }
+    governance?: {
+      sensitivity_level?: string
+      allow_external_llm?: boolean
+    }
+    [key: string]: unknown
+  }
+  content_sha256: string
+  approval_status: 'DRAFT' | 'APPROVED' | 'REJECTED' | 'SUPERSEDED'
+  approved_content_sha256: string | null
+  approved_by: string | null
+  reviewed_at: string | null
+  review_reason: string | null
+  published_dataset_version_id: string | null
 }
 export interface ProjectContextView {
   schema_version: 1
-  consumer_role: 'local_dev_workspace'
+  consumer_role: 'local_dev_workspace' | 'test_design' | 'judge' | 'diagnostics'
   projection: {
     identity: {
       project_id: string; slug: string; name: string; status: string; source_kind: SourceKind
       provider: string | null; repository_url: string | null; default_branch: string | null
       has_git_credential: boolean
+      latest_source_snapshot?: {
+        snapshot_id: string
+        content_sha256: string
+        origin: SourceSnapshotOrigin
+        file_count: number
+        size_bytes: number
+        label: string | null
+        has_jenkinsfile: boolean
+        created_at: string
+      } | null
     }
     stack: {
       commit_sha: string | null; languages: string[]; frameworks: string[]
@@ -527,17 +787,229 @@ export interface ProjectContextView {
       }[]
     }[]
     capabilities: Record<string, string>
+    approved_notes?: {
+      note_id: string; kind: string; title: string; body_json: Record<string, unknown>
+      sensitivity_level: string; allow_external_llm: boolean; content_sha256: string
+      reviewed_by?: string | null
+    }[]
+    knowledge_snapshots?: {
+      snapshot_id: string; source_id: string; authority_tier: string; sensitivity_level: string
+      allow_external_llm: boolean; version_strength: string; coverage_status: string
+      captured_item_count: number; content_sha256: string; limitation_badges: string[]
+    }[]
+    failure_categories?: { category: string; failed_count: number }[]
   }
   provenance: {
     digest_sha256: string; project_version_no: number; stack_commit_sha: string | null
-    binding_digests: string[]; generated_at: string
+    binding_digests: string[]; note_digests?: string[]; knowledge_snapshot_digests?: string[]
+    generated_at: string
   }
   effective_egress: {
     external_llm_allowed: boolean; reason: string; dataset_count: number; restricted_dataset_count: number
+    restricted_knowledge_count?: number; restricted_note_count?: number
   }
 }
+export type KnowledgeConnectorKind = 'LOCAL_FILE' | 'HTTP_API' | 'MYSQL_VIEW' | 'MILVUS_REST'
+export type KnowledgeAuthorityTier = 'T1' | 'T2' | 'T3' | 'T4' | 'T5'
+export type KnowledgeSensitivityLevel = 'PUBLIC' | 'INTERNAL' | 'RESTRICTED'
+export type KnowledgeVersionStrength = 'IMMUTABLE' | 'CONSISTENT_SNAPSHOT' | 'OBSERVED_HASH' | 'WEAK' | 'UNKNOWN'
+export type KnowledgeCoverageStatus = 'COMPLETE' | 'SAMPLED' | 'UNKNOWN'
+export type KnowledgeOwnershipScope = 'WORKSPACE_SHARED' | 'PROJECT_EXCLUSIVE'
+
+export interface KnowledgeSource {
+  id: string
+  created_at: string
+  workspace_id: string
+  project_id: string | null
+  ownership_scope: KnowledgeOwnershipScope
+  version_no: number
+  name: string
+  connector_kind: KnowledgeConnectorKind
+  authority_tier: KnowledgeAuthorityTier
+  sensitivity_level: KnowledgeSensitivityLevel
+  allow_external_llm: boolean
+  credential_id: string | null
+  config_json: Record<string, unknown>
+  enabled_capabilities_json: string[]
+  effective_capabilities: string[]
+  read_budget_json: {
+    max_items: number
+    max_bytes: number
+    max_item_bytes: number
+    timeout_seconds: number
+  }
+  status: 'ACTIVE' | 'DISABLED'
+}
+
+export interface KnowledgeConnectionTestResult {
+  source_id: string
+  ok: boolean
+  version_strength: KnowledgeVersionStrength
+  source_version_label: string | null
+  observed_total_items: number | null
+  detail: string | null
+  provenance_json: Record<string, unknown>
+}
+
+export interface KnowledgeSnapshotItem {
+  id: string
+  created_at: string
+  snapshot_id: string
+  item_index: number
+  external_id: string
+  title: string | null
+  locator: string
+  content_text: string
+  content_sha256: string
+  byte_size: number
+  metadata_json: Record<string, unknown>
+}
+
+export interface KnowledgeSnapshot {
+  id: string
+  created_at: string
+  workspace_id: string
+  source_id: string
+  project_id: string | null
+  ownership_scope: KnowledgeOwnershipScope
+  connector_kind: KnowledgeConnectorKind
+  authority_tier: KnowledgeAuthorityTier
+  sensitivity_level: KnowledgeSensitivityLevel
+  allow_external_llm: boolean
+  version_strength: KnowledgeVersionStrength
+  coverage_status: KnowledgeCoverageStatus
+  observed_total_items: number | null
+  captured_item_count: number
+  captured_bytes: number
+  truncated: boolean
+  source_version_label: string | null
+  retrieval_config_json: Record<string, unknown>
+  retrieval_config_sha256: string
+  content_sha256: string
+  limitation_badges_json: string[]
+  provenance_json: Record<string, unknown>
+}
+
+export interface KnowledgeSnapshotDetail extends KnowledgeSnapshot {
+  items: KnowledgeSnapshotItem[]
+}
+
+export interface AuthorityConflictFinding {
+  code: string
+  severity: 'BLOCKING' | 'WARNING' | 'INFO'
+  external_id: string | null
+  authoritative_tier: KnowledgeAuthorityTier
+  comparison_tier: KnowledgeAuthorityTier
+  authoritative_sha256: string | null
+  comparison_sha256: string | null
+  message: string
+}
+
+export interface AuthorityConflictReport {
+  reference_snapshot_id: string
+  comparison_snapshot_id: string
+  reference_authority_tier: KnowledgeAuthorityTier
+  comparison_authority_tier: KnowledgeAuthorityTier
+  authoritative_winner: 'REFERENCE' | 'UNRESOLVED_CONFLICT'
+  has_blocking_conflict: boolean
+  limitation_badges: string[]
+  findings: AuthorityConflictFinding[]
+}
+
+export interface AgentApiToken {
+  id: string
+  created_at: string
+  workspace_id: string
+  created_by_user_id: string
+  name: string
+  role: 'viewer' | 'operator'
+  token_prefix: string
+  expires_at: string | null
+  last_used_at: string | null
+  revoked_at: string | null
+}
+
+export interface AgentApiTokenIssued extends AgentApiToken {
+  token: string
+}
+
+export type ReadinessTarget = 'ci_only' | 'cd_local_compose' | 'cd_remote_ssh'
+export type ReadinessActionOwner = 'NONE' | 'AGENT_AUTO_FIX' | 'USER_INPUT_IN_CHAT' | 'USER_ACTION_IN_UI'
+
+export interface ReadinessCheckItem {
+  id: string
+  category: 'ci' | 'cd' | 'security' | 'eval' | 'repair'
+  title: string
+  status: 'PASS' | 'WARNING' | 'BLOCKED'
+  action_owner: ReadinessActionOwner
+  sensitive: boolean
+  summary: string
+  details: Record<string, unknown>
+  console_path: string | null
+  console_action: string | null
+}
+
+export interface MissingSensitiveItem {
+  id: string
+  kind: string
+  title: string
+  missing_keys: string[]
+  console_path: string
+  instruction: string
+}
+
+export interface StarterTemplate {
+  path: string
+  reason: string
+  content: string
+}
+
+export interface ProjectReadinessView {
+  schema_version: number
+  checked_at: string
+  project_id: string
+  project_slug: string
+  project_name: string
+  source_kind: 'LOCAL_ONLY' | 'GIT_BOUND'
+  target: ReadinessTarget
+  enable_eval: boolean
+  enable_repair: boolean
+  overall_status: 'READY' | 'NEEDS_ATTENTION' | 'BLOCKED'
+  commit_sha: string | null
+  source_snapshot_id?: string | null
+  repo_scan_status: 'SCANNED' | 'SNAPSHOT_SCANNED' | 'LOCAL_ONLY' | 'UNREACHABLE' | 'AUTH_REQUIRED' | 'HOST_NOT_ALLOWED'
+  selected_environment_id: string | null
+  selected_environment_name: string | null
+  summary: {
+    total: number
+    passed: number
+    warnings: number
+    blocked: number
+    agent_auto_fix_count: number
+    user_input_count: number
+    user_ui_action_count: number
+  }
+  checks: ReadinessCheckItem[]
+  action_groups: {
+    agent_auto_fix: ReadinessCheckItem[]
+    user_input_in_chat: ReadinessCheckItem[]
+    user_action_in_ui: ReadinessCheckItem[]
+  }
+  missing_sensitive_items: MissingSensitiveItem[]
+  recommended_templates: StarterTemplate[]
+  next_steps: string[]
+}
+
 export const isLocalOnlyProject = (project?: Project | null) =>
   !!project && (project.source_kind === 'LOCAL_ONLY' || project.provider === null)
+export const isSnapshotRun = (run?: Pick<Run, 'source_snapshot_id' | 'source_kind' | 'branch'> | null) =>
+  !!run && (Boolean(run.source_snapshot_id) || run.source_kind === 'SNAPSHOT')
+export function formatBytes(bytes?: number | null): string {
+  if (bytes == null || !Number.isFinite(bytes)) return '—'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
 export const projectPath = (id: string) => '/projects/' + encodeURIComponent(id)
 export const runPath = (id: string) => '/runs/' + encodeURIComponent(id)
 export const releasePath = (id: string) => '/releases/' + encodeURIComponent(id)
@@ -545,4 +1017,47 @@ export const remediationPath = (id: string) => '/remediations/' + encodeURICompo
 export const canDiagnose = (status: RunStatus) => status === 'FAILED' || status === 'GATE_BLOCKED'
 export function duration(start: string | null, end: string | null) {
   return start && end ? Math.round((Date.parse(end) - Date.parse(start)) / 100) / 10 : null
+}
+
+export interface EnvironmentDecommissionRequest {
+  version_no: number
+  reason: string
+  confirm_external_stopped: boolean
+}
+export const environmentPath = (id: string) => '/environments/' + encodeURIComponent(id)
+
+export interface RuntimeLogLine {
+  seq: number
+  ts: string
+  stream: 'stdout' | 'stderr' | 'system'
+  text: string
+}
+export interface RuntimeLogsResponse {
+  runtime_id: string
+  status: string
+  lines: RuntimeLogLine[]
+  next_cursor: number
+  first_seq: number
+  total_retained_lines: number
+  total_retained_bytes: number
+  truncated: boolean
+  dropped_lines: number
+  dropped_bytes: number
+  max_lines: number
+  max_bytes: number
+}
+
+export interface GenerateCandidatesPayload {
+  producer: 'NATIVE_TEMPLATE' | 'NATIVE_LLM'
+  playbook_id: string
+  playbook_version: string
+  probe_ids: string[] | null
+  knowledge_snapshot_ids: string[]
+  runtime_knowledge_snapshot_id: string | null
+  model_profile_id: string | null
+  thinking_mode: 'enabled' | 'disabled' | null
+  max_candidates: number
+  max_tokens?: number | null
+  timeout_seconds?: number | null
+  focus_notes: string | null
 }

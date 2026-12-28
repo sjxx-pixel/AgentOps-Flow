@@ -5,17 +5,22 @@ import os
 import re
 import socket
 import subprocess
+from collections import OrderedDict
 from ctypes import wintypes as w
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
+from .log_buffer import PipeCollector
 from .process import ManagedProcessIdentity, launch
 from .win32_ports import (
     inspect_port_owner as _win32_inspect_port_owner,
     list_tcp_listeners as _win32_list_tcp_listeners,
     query_job_pids as _win32_query_job_pids,
 )
+
+MAX_RETAINED_BUFFERS = 64
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
@@ -92,49 +97,67 @@ def _started(process) -> str:
 def _suspended(cwd, argv, env):
     # CPython's CreateProcess primitive retains the primary thread handle, which
     # Popen closes. Explicit application name, no command interpreter or shell.
-    # Local runtime log capture is disabled (Option C): redirect stdio to devnull.
-    with open(os.devnull, "rb") as null_in, open(os.devnull, "wb") as null_out:
-        stdin = msvcrt.get_osfhandle(null_in.fileno())
-        out = msvcrt.get_osfhandle(null_out.fileno())
-        os.set_handle_inheritable(stdin, True)
-        os.set_handle_inheritable(out, True)
-        info = subprocess.STARTUPINFO(
-            dwFlags=subprocess.STARTF_USESTDHANDLES,
-            hStdInput=stdin,
-            hStdOutput=out,
-            hStdError=out,
-            lpAttributeList={"handle_list": [stdin, out]},
-        )
-        flags = (
-            CREATE_SUSPENDED
-            | subprocess.CREATE_NEW_PROCESS_GROUP
-            | subprocess.CREATE_NO_WINDOW
-        )
-        process, primary, pid, _ = _winapi.CreateProcess(
-            argv[0],
-            subprocess.list2cmdline(argv),
-            None,
-            None,
-            True,
-            flags,
-            env,
-            str(cwd),
-            info,
-        )
-        return process, primary, pid
+    # Capture stdout/stderr via OS pipes into a bounded, non-blocking ring buffer.
+    out_r, out_w = os.pipe()
+    err_r, err_w = os.pipe()
+    try:
+        with open(os.devnull, "rb") as null_in:
+            stdin = msvcrt.get_osfhandle(null_in.fileno())
+            h_out = msvcrt.get_osfhandle(out_w)
+            h_err = msvcrt.get_osfhandle(err_w)
+            os.set_handle_inheritable(stdin, True)
+            os.set_handle_inheritable(h_out, True)
+            os.set_handle_inheritable(h_err, True)
+            info = subprocess.STARTUPINFO(
+                dwFlags=subprocess.STARTF_USESTDHANDLES,
+                hStdInput=stdin,
+                hStdOutput=h_out,
+                hStdError=h_err,
+                lpAttributeList={"handle_list": [stdin, h_out, h_err]},
+            )
+            flags = (
+                CREATE_SUSPENDED
+                | subprocess.CREATE_NEW_PROCESS_GROUP
+                | subprocess.CREATE_NO_WINDOW
+            )
+            process, primary, pid, _ = _winapi.CreateProcess(
+                argv[0],
+                subprocess.list2cmdline(argv),
+                None,
+                None,
+                True,
+                flags,
+                env,
+                str(cwd),
+                info,
+            )
+            return process, primary, pid, out_r, err_r
+    except BaseException:
+        os.close(out_r)
+        os.close(err_r)
+        raise
+    finally:
+        os.close(out_w)
+        os.close(err_w)
 
 
 class Win32ProcessManager:
     def __init__(self):
         if os.name != "nt":
-            raise NotImplementedError("Non-Windows process management is P10-D")
+            raise NotImplementedError("Win32ProcessManager requires Windows")
         self.owned = {}
+        self._collectors: OrderedDict[ManagedProcessIdentity, PipeCollector] = OrderedDict()
 
     def check_port_available(self, bind_address: str, port: int) -> bool:
         if (
             bind_address not in {"127.0.0.1", "::1"}
             or type(port) is not int
             or not 1 <= port <= 65535
+        ):
+            return False
+        listeners = _win32_list_tcp_listeners(bind_address)
+        if listeners is not None and any(
+            listen_port == port for listen_port, _pid in listeners
         ):
             return False
         with socket.socket(
@@ -160,16 +183,25 @@ class Win32ProcessManager:
             limits = _Extended()
             limits.basic.flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             _check(configure(job, 9, c.byref(limits), c.sizeof(limits)))
-            process, primary, pid = _suspended(cwd, argv, env)
+            process, primary, pid, out_r, err_r = _suspended(cwd, argv, env)
+            collector_started = False
             try:
                 _check(assign(job, process))
                 identity = ManagedProcessIdentity(pid, _started(process), name)
                 _check(resume(primary) != 0xFFFFFFFF)
+                collector = PipeCollector(out_r, err_r)
+                collector_started = True
                 self.owned[identity] = (job, process)
+                self._collectors[identity] = collector
+                while len(self._collectors) > MAX_RETAINED_BUFFERS:
+                    self._collectors.popitem(last=False)
                 return identity
             except BaseException:
                 _winapi.TerminateProcess(process, 1)
                 close(process)
+                if not collector_started:
+                    os.close(out_r)
+                    os.close(err_r)
                 raise
             finally:
                 close(primary)
@@ -217,6 +249,9 @@ class Win32ProcessManager:
             close(job)
             _winapi.WaitForSingleObject(process, 2000)
             close(process)
+            collector = self._collectors.get(identity)
+            if collector is not None:
+                collector.join(timeout=0.3)
         return status
 
     def inspect(self, identity: ManagedProcessIdentity) -> str:
@@ -246,3 +281,27 @@ class Win32ProcessManager:
             return []
         ports = {port for port, owner_pid in listeners if owner_pid in pids}
         return sorted(ports)
+
+    def peek_logs(
+        self, identity: ManagedProcessIdentity
+    ) -> tuple[list[dict[str, Any]], int, int, int]:
+        collector = self._collectors.get(identity)
+        if collector is None:
+            return [], 0, 0, 0
+        return collector.buffer.peek_batch()
+
+    def ack_logs(
+        self,
+        identity: ManagedProcessIdentity,
+        high_seq: int,
+        dropped_lines: int = 0,
+        dropped_bytes: int = 0,
+    ) -> None:
+        collector = self._collectors.get(identity)
+        if collector is not None:
+            collector.buffer.ack(high_seq, dropped_lines, dropped_bytes)
+
+    def discard_logs(self, identity: ManagedProcessIdentity) -> None:
+        collector = self._collectors.pop(identity, None)
+        if collector is not None:
+            collector.join(timeout=0.1)

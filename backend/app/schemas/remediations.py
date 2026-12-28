@@ -79,3 +79,5 @@ class RemediationView(Resource):
     ] = "DUAL_MODE"
     replay_policy_id: str | None = None
     replay_summary_json: dict[str, JsonValue] | None = None
+    allowed_source_roots_json: list[str] | None = None
+    failure_details_json: dict[str, JsonValue] | None = None

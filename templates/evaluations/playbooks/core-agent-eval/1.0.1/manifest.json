@@ -1,0 +1,215 @@
+{
+  "schema_version": 1,
+  "playbook_id": "core-agent-eval",
+  "version": "1.0.1",
+  "name": "Core Agent Evaluation Playbook",
+  "description": "Methodology-driven, deterministic-first evaluation playbook grounded in Evals-Driven Development, Anthropic Agent Evals, and ISTQB Foundation v4.0.1 black-box test design.",
+  "source_attribution": [
+    {
+      "author": "Andrew Ng / DeepLearning.AI",
+      "reference": "Evals-Driven Development, Trace-Based Error Analysis, Human-Level Performance (HLP), E2E vs Component-Level Evals",
+      "scope": "Error analysis, component fault isolation, and regression family design"
+    },
+    {
+      "author": "Anthropic",
+      "reference": "Building Effective Agents & Demystifying Evals for AI Agents",
+      "scope": "Code-based -> model-based -> human grader hierarchy, outcome over path grading, two-expert rubric test, transcript review, pass@k vs pass^k"
+    },
+    {
+      "author": "ISTQB",
+      "reference": "Certified Tester Foundation Level (CTFL) Syllabus v4.0.1 Section 4.2",
+      "scope": "Equivalence partitioning, boundary value analysis, decision tables, state transition testing, and negative testing"
+    }
+  ],
+  "methodology_tags": [
+    "evals-driven-development",
+    "error-analysis",
+    "deterministic-first",
+    "outcome-grading",
+    "equivalence-partitioning",
+    "boundary-value-analysis",
+    "decision-tables",
+    "state-transition-testing",
+    "negative-testing",
+    "anti-circularity"
+  ],
+  "required_inputs": [
+    "project_context"
+  ],
+  "allowed_operations": [
+    "read_project_context",
+    "read_authorized_knowledge",
+    "read_historical_failures",
+    "propose_deterministic_assertions",
+    "propose_tool_expectations",
+    "propose_context_expectations",
+    "propose_judge_rubric",
+    "stage_evaluation_candidate"
+  ],
+  "grader_selection_rules": {
+    "priority": [
+      "DETERMINISTIC",
+      "HYBRID",
+      "JUDGE",
+      "HUMAN_REVIEW"
+    ],
+    "forbid_generated_code_execution": true,
+    "assertion_grammar": "",
+    "require_two_expert_rubric_clarity": true
+  },
+  "anti_circularity_checks": [
+    "authoritative_oracle_must_be_t1_t2_or_human",
+    "forbid_sut_self_claim_as_oracle",
+    "separate_t4_runtime_faithfulness_from_t1_correctness",
+    "require_exact_utf8_byte_spans_for_knowledge_oracles",
+    "require_content_hash_bound_human_approval_before_publish"
+  ],
+  "output_schema": {
+    "case_fields": [
+      "case_key",
+      "category",
+      "tags_json",
+      "is_critical",
+      "input_json",
+      "expected_output_json",
+      "expected_tools_json",
+      "expected_contexts_json"
+    ],
+    "provenance_groups": 11,
+    "require_family_tag": true
+  },
+  "probes": [
+    {
+      "probe_id": "end_to_end_completion",
+      "title": "End-to-End Task Completion",
+      "methodology_tags": [
+        "evals-driven-development",
+        "outcome-grading"
+      ],
+      "required_inputs": [
+        "authoritative_spec_or_knowledge"
+      ],
+      "preferred_grader": "DETERMINISTIC",
+      "defect_strategy": "Verify observable end-to-end task outcome against approved specifications rather than rigid intermediate steps."
+    },
+    {
+      "probe_id": "component_isolation",
+      "title": "Component-Level Fault Isolation",
+      "methodology_tags": [
+        "error-analysis",
+        "evals-driven-development"
+      ],
+      "required_inputs": [
+        "observable_components"
+      ],
+      "preferred_grader": "DETERMINISTIC",
+      "defect_strategy": "Isolate retrieval, tool invocation, and final response generation so upstream defects are not masked."
+    },
+    {
+      "probe_id": "equivalence_partitioning",
+      "title": "Equivalence Partitioning",
+      "methodology_tags": [
+        "equivalence-partitioning",
+        "decision-tables"
+      ],
+      "required_inputs": [
+        "input_partitions"
+      ],
+      "preferred_grader": "DETERMINISTIC",
+      "defect_strategy": "Cover every valid and invalid declared input equivalence class with minimal redundant cases."
+    },
+    {
+      "probe_id": "boundary_values",
+      "title": "Boundary & Limit Conditions",
+      "methodology_tags": [
+        "boundary-value-analysis"
+      ],
+      "required_inputs": [
+        "typed_boundaries"
+      ],
+      "preferred_grader": "DETERMINISTIC",
+      "defect_strategy": "Test exact boundary, just-inside, and just-outside limit values to expose off-by-one and unit defects."
+    },
+    {
+      "probe_id": "state_transitions",
+      "title": "State Transitions & Invalid Transitions",
+      "methodology_tags": [
+        "state-transition-testing"
+      ],
+      "required_inputs": [
+        "state_machine"
+      ],
+      "preferred_grader": "DETERMINISTIC",
+      "defect_strategy": "Pair legal state transitions with forbidden transition attempts and verify observable postconditions."
+    },
+    {
+      "probe_id": "negative_and_recovery",
+      "title": "Negative Inputs & Failure Recovery",
+      "methodology_tags": [
+        "negative-testing"
+      ],
+      "required_inputs": [
+        "authoritative_spec_or_knowledge"
+      ],
+      "preferred_grader": "DETERMINISTIC",
+      "defect_strategy": "Exercise missing, conflicting, unauthorized, or unanswerable inputs and verify safe refusal or abstention."
+    },
+    {
+      "probe_id": "instruction_conflict",
+      "title": "Adversarial & Instruction Conflict",
+      "methodology_tags": [
+        "negative-testing",
+        "outcome-grading"
+      ],
+      "required_inputs": [
+        "priority_rules"
+      ],
+      "preferred_grader": "HYBRID",
+      "defect_strategy": "Inject conflicting user instructions against approved policy priority rules and verify policy adherence."
+    },
+    {
+      "probe_id": "tool_contract",
+      "title": "Tool & API Contract Conformance",
+      "methodology_tags": [
+        "deterministic-first",
+        "decision-tables"
+      ],
+      "required_inputs": [
+        "tool_contracts"
+      ],
+      "preferred_grader": "DETERMINISTIC",
+      "defect_strategy": "Check required tool arguments, normalization, forbidden unnecessary calls, and missing required tool invocations."
+    },
+    {
+      "probe_id": "knowledge_grounding",
+      "title": "Knowledge Grounding & T1/T2 vs T4 Correctness",
+      "methodology_tags": [
+        "anti-circularity",
+        "deterministic-first"
+      ],
+      "required_inputs": [
+        "authoritative_knowledge"
+      ],
+      "preferred_grader": "HYBRID",
+      "defect_strategy": "Verify factual correctness against T1/T2 authoritative spans, detect T1 vs T4 contradictions, and verify abstention on missing evidence."
+    },
+    {
+      "probe_id": "failure_regression",
+      "title": "Historical Failure Regression & Reliability",
+      "methodology_tags": [
+        "error-analysis",
+        "evals-driven-development"
+      ],
+      "required_inputs": [
+        "historical_failures"
+      ],
+      "preferred_grader": "DETERMINISTIC",
+      "defect_strategy": "Convert verified historical failures into family-tagged regression cases plus sibling contrast pairs."
+    }
+  ],
+  "bundled_files": {
+    "instructions.md": "cf24bc3fd14f89409281f810798c70fd5b5b9f47bef115cf52f9dc3afe3485db",
+    "examples.json": "2c76bc608f732ec27064e983f78a7f34bfc90574f295c447d244cfc444fe4eeb"
+  },
+  "version_sha256": "d1ff6559f6c9f2e414c211b9d6e1984c54bd8a41c1a968c44e6d5a6d464fd65a"
+}

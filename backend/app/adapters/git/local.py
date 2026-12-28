@@ -1,4 +1,3 @@
-from datetime import datetime
 import os
 from pathlib import Path
 import subprocess
@@ -6,18 +5,25 @@ from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
 from app.adapters.protocols import Branch, Commit, ConnectionStatus, Page, PageRequest
-from app.core.errors import missing
+from app.core.errors import ServiceError, missing
 
 from .files import (
     Blob,
     JenkinsfileSnapshot,
     ManifestScan,
+    MAX_FILE_BYTES,
+    TreeSnapshot,
     invalid_repository,
+    normalize_relpath,
     paginate,
+    parse_commit_object,
+    parse_git_log,
+    parse_ls_tree_blobs,
+    parse_ls_tree_entries,
     scan_files,
+    source_changed,
     unavailable,
     validate_sha,
-    MAX_FILE_BYTES,
 )
 
 
@@ -97,6 +103,11 @@ class LocalGitRepository:
             GIT_ALLOW_PROTOCOL="",
         )
         try:
+            creationflags = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                if os.name == "nt"
+                else 0
+            )
             result = subprocess.run(
                 [
                     "git",
@@ -116,6 +127,7 @@ class LocalGitRepository:
                 stderr=subprocess.DEVNULL,
                 timeout=15,
                 check=False,
+                creationflags=creationflags,
             )
         except (OSError, subprocess.TimeoutExpired):
             raise unavailable() from None
@@ -160,58 +172,53 @@ class LocalGitRepository:
         rows = self._git(
             "log", "--no-show-signature", "-z", "--format=%H%x00%cI%x00%s", head, "--"
         )
-        fields = rows.decode(errors="replace").split("\0")
-        commits = [
-            Commit(sha, subject, datetime.fromisoformat(date))
-            for sha, date, subject in zip(
-                fields[0::3], fields[1::3], fields[2::3], strict=False
-            )
-        ]
-        commits.sort(key=lambda item: (-item.time.timestamp(), item.sha))
-        return paginate(commits, page)
+        return paginate(parse_git_log(rows), page)
 
     def _tree(self, sha: str, *path: str) -> list[Blob]:
         commit = validate_sha(sha)
         if self._git("cat-file", "-t", commit, absent=True).strip() != b"commit":
             raise missing()
         result = self._git("ls-tree", "-rlz", commit, "--", *path, absent=True)
-        blobs = []
-        for entry in result.split(b"\0"):
-            if not entry:
-                continue
-            header, filename = entry.split(b"\t", 1)
-            mode, kind, oid, size = header.split()
-            if mode in {b"100644", b"100755"} and kind == b"blob":
-                blobs.append(
-                    Blob(filename.decode(errors="replace"), oid.decode(), int(size))
-                )
-        return blobs
+        return parse_ls_tree_blobs(result)
 
-    def _read(self, blob: Blob) -> bytes | None:
+    def read_blob(self, blob: Blob) -> bytes | None:
         if blob.size is None or blob.size > MAX_FILE_BYTES:
             return None
         return self._git("cat-file", "blob", blob.oid)
 
+    def _read(self, blob: Blob) -> bytes | None:
+        return self.read_blob(blob)
+
+    def tree_snapshot(
+        self, sha: str, *, expected_direct_parent: str | None = None
+    ) -> TreeSnapshot:
+        commit = validate_sha(sha)
+        if self._git("cat-file", "-t", commit, absent=True).strip() != b"commit":
+            raise missing()
+        raw_commit = self._git("cat-file", "commit", commit, absent=True)
+        tree_sha, parents = parse_commit_object(raw_commit)
+        if expected_direct_parent is not None and parents != [
+            validate_sha(expected_direct_parent)
+        ]:
+            raise source_changed()
+        raw_tree = self._git("ls-tree", "-rlz", commit, "--", absent=True)
+        return TreeSnapshot(tree_sha, parse_ls_tree_entries(raw_tree))
+
     def scan(self, sha: str) -> ManifestScan:
-        return scan_files(self._tree(sha), self._read)
+        return scan_files(self._tree(sha), self.read_blob)
 
     def jenkinsfile(self, sha: str, *, read: bool) -> JenkinsfileSnapshot:
         for blob in self._tree(sha, "Jenkinsfile"):
             if blob.path == "Jenkinsfile":
-                return JenkinsfileSnapshot(True, self._read(blob) if read else None)
+                return JenkinsfileSnapshot(True, self.read_blob(blob) if read else None)
         return JenkinsfileSnapshot(False)
 
     def read_file(self, sha: str, relpath: str) -> bytes | None:
-        normalized = relpath
-        while normalized.startswith("./"):
-            normalized = normalized[2:]
-        normalized = normalized.lstrip("/")
+        normalized = normalize_relpath(relpath)
         for blob in self._tree(sha, normalized):
             if blob.path == normalized:
-                content = self._read(blob)
+                content = self.read_blob(blob)
                 if content is None:
-                    from app.core.errors import ServiceError
-
                     raise ServiceError(
                         422,
                         "VALIDATION_ERROR",

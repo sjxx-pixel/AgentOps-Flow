@@ -1,11 +1,59 @@
 import { watch, shallowRef, ref, type WatchSource } from 'vue'
 import { ApiError } from './api'
-import type { Measurements } from './contracts'
+import type { EngineVersionSource, EvalRun, Measurements } from './contracts'
 import { number } from './i18n'
 
 export const datasetPath = (id: string) => '/datasets/' + encodeURIComponent(id)
 export const evaluationPath = (id: string) => '/evaluations/' + encodeURIComponent(id)
 export const evalRunPath = (id: string) => '/eval-runs/' + encodeURIComponent(id)
+
+export interface EvalEngineChip {
+  provider: string
+  version: string | null
+  versionSource?: EngineVersionSource
+  status?: string
+  label: string
+}
+
+export function evalEngineChips(run?: Pick<EvalRun, 'evaluator_type' | 'engines_json' | 'engine_versions_json'> | null): EvalEngineChip[] {
+  if (!run) return []
+  if (Array.isArray(run.engines_json) && run.engines_json.length) {
+    return run.engines_json.map(item => ({
+      provider: item.provider,
+      version: item.version || null,
+      versionSource: item.version_source,
+      status: item.status,
+      label: item.version ? `${item.provider}@${item.version}` : item.provider,
+    }))
+  }
+  const versions = run.engine_versions_json
+  if (versions && Object.keys(versions).length) {
+    return Object.entries(versions).map(([provider, version]) => ({
+      provider,
+      version: version || null,
+      label: version ? `${provider}@${version}` : provider,
+    }))
+  }
+  const fallback = (run.evaluator_type ?? '').split('+').map(part => part.trim()).filter(Boolean)
+  return fallback.map(provider => ({ provider, version: null, label: provider }))
+}
+
+export function engineFingerprint(run?: Pick<EvalRun, 'evaluator_type' | 'engines_json' | 'engine_versions_json'> | null): string {
+  const chips = evalEngineChips(run)
+  return chips.length ? chips.map(chip => chip.label).join(' + ') : (run?.evaluator_type || '—')
+}
+
+export function safeExternalUrl(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.toString() : null
+  } catch {
+    return null
+  }
+}
 
 export function parseDatasetCases(text: string): Record<string, unknown>[] {
   const source = text.trim()

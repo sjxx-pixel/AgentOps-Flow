@@ -22,6 +22,8 @@ retired.jsonl
 /.diagnostics-test-final-*
 /data/
 /artifacts/
+git-mirrors/
+ca-bundles/
 *.db
 *.db-shm
 *.db-wal
@@ -50,12 +52,22 @@ wheelhouse/
 *.whl
 *.egg-info/
 
-# Frontend / Node
+# Frontend / Node & Desktop (Tauri)
 node_modules/
 frontend/dist/
 frontend/.vite/
 frontend/coverage/
 frontend/src/.v12-build-check/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+desktop/src-tauri/sidecar/*
+!desktop/src-tauri/sidecar/README.txt
+desktop/src-tauri/ci-stack/jenkins/
+desktop/sidecar/build/
+desktop/sidecar/dist/
+*.exe
+*.msi
+SHA256SUMS.txt
 .eslintcache
 *.tsbuildinfo
 npm-debug.log*

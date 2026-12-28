@@ -5,13 +5,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import io
-import json
 import threading
 from datetime import timedelta
 from pathlib import Path
-from uuid import uuid4
 
-import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -21,10 +18,8 @@ from app.models import (
     AuditEntry,
     Credential,
     DeploymentEnvironment,
-    DevelopmentHost,
     DevelopmentHostCommand,
     DevelopmentRuntime,
-    DevelopmentService,
     DiagnosticReport,
     EvalCallRecord,
     EvalCase,
@@ -35,7 +30,6 @@ from app.models import (
     EvalRun,
     GateHumanReview,
     GateWaiver,
-    JudgeCalibration,
     LocalProjectBinding,
     PipelineBlueprint,
     PipelineRun,
@@ -174,9 +168,9 @@ def test_directory_ownership_exact_case_overlap_archived_and_cross_root(authenti
 
     secret = b"s" * 32
     key_id = "1234567890abcdef"
-    ident_nested_app = _make_ident(secret, key_id, wid, ["week4", "Health_Agent"])
+    ident_nested_app = _make_ident(secret, key_id, wid, ["week4", "Sample_Agent"])
     ident_week4 = _make_ident(secret, key_id, wid, ["week4"])
-    ident_sub = _make_ident(secret, key_id, wid, ["week4", "Health_Agent", "backend"])
+    ident_sub = _make_ident(secret, key_id, wid, ["week4", "Sample_Agent", "backend"])
 
     cmd_parent = _create_succeeded_discover_command(
         app,
@@ -187,8 +181,8 @@ def test_directory_ownership_exact_case_overlap_archived_and_cross_root(authenti
             "mode": "projects",
             "projects": [
                 {"relative_path": "week4", "directory_identity": ident_week4},
-                {"relative_path": "week4/Health_Agent", "directory_identity": ident_nested_app},
-                {"relative_path": "week4/Health_Agent/backend", "directory_identity": ident_sub},
+                {"relative_path": "week4/Sample_Agent", "directory_identity": ident_nested_app},
+                {"relative_path": "week4/Sample_Agent/backend", "directory_identity": ident_sub},
             ],
         },
     )
@@ -200,23 +194,23 @@ def test_directory_ownership_exact_case_overlap_archived_and_cross_root(authenti
         {
             "mode": "projects",
             "projects": [
-                {"relative_path": "Health_Agent", "directory_identity": ident_nested_app},
+                {"relative_path": "Sample_Agent", "directory_identity": ident_nested_app},
                 {"relative_path": ".", "directory_identity": ident_week4},
-                {"relative_path": "Health_Agent/backend", "directory_identity": ident_sub},
+                {"relative_path": "Sample_Agent/backend", "directory_identity": ident_sub},
             ],
         },
     )
 
-    # 1. Bind week4/Health_Agent via parent root
+    # 1. Bind week4/Sample_Agent via parent root
     r1 = client.post(
         f"{LW}/bindings",
         headers=headers,
         json={
             "host_id": host_id,
             "authorized_root_id": root_parent,
-            "relative_path": "week4/Health_Agent",
-            "slug": "health-agent",
-            "name": "Health Agent",
+            "relative_path": "week4/Sample_Agent",
+            "slug": "sample-agent",
+            "name": "Sample Agent",
             "discovery_command_id": cmd_parent,
         },
     )
@@ -232,14 +226,14 @@ def test_directory_ownership_exact_case_overlap_archived_and_cross_root(authenti
         json={
             "host_id": host_id,
             "authorized_root_id": root_parent,
-            "relative_path": "WEEK4/health_agent",
-            "slug": "health-agent-2",
-            "name": "Health Agent 2",
+            "relative_path": "WEEK4/sample_agent",
+            "slug": "sample-agent-2",
+            "name": "Sample Agent 2",
         },
     )
     assert r_case.status_code == 409
     assert r_case.json()["error"]["code"] == "DIRECTORY_ALREADY_BOUND"
-    assert r_case.json()["error"]["details"]["conflicts"][0]["project_name"] == "Health Agent"
+    assert r_case.json()["error"]["details"]["conflicts"][0]["project_name"] == "Sample Agent"
 
     # 3. Parent overlap (binding parent 'week4') -> DIRECTORY_OVERLAP_CONFLICT
     r_parent = client.post(
@@ -257,14 +251,14 @@ def test_directory_ownership_exact_case_overlap_archived_and_cross_root(authenti
     assert r_parent.json()["error"]["code"] == "DIRECTORY_OVERLAP_CONFLICT"
     assert r_parent.json()["error"]["details"]["conflicts"][0]["relation"] == "CONTAINS_BOUND_CHILD"
 
-    # 4. Child overlap (binding 'week4/Health_Agent/backend') -> DIRECTORY_OVERLAP_CONFLICT
+    # 4. Child overlap (binding 'week4/Sample_Agent/backend') -> DIRECTORY_OVERLAP_CONFLICT
     r_child = client.post(
         f"{LW}/bindings",
         headers=headers,
         json={
             "host_id": host_id,
             "authorized_root_id": root_parent,
-            "relative_path": "week4/Health_Agent/backend",
+            "relative_path": "week4/Sample_Agent/backend",
             "slug": "ha-backend",
             "name": "HA Backend",
         },
@@ -280,7 +274,7 @@ def test_directory_ownership_exact_case_overlap_archived_and_cross_root(authenti
         json={
             "host_id": host_id,
             "authorized_root_id": root_child,
-            "relative_path": "Health_Agent",
+            "relative_path": "Sample_Agent",
             "slug": "ha-cross",
             "name": "HA Cross",
             "discovery_command_id": cmd_child,
@@ -304,7 +298,7 @@ def test_directory_ownership_exact_case_overlap_archived_and_cross_root(authenti
     assert r_x_parent.status_code == 409
     assert r_x_parent.json()["error"]["code"] == "DIRECTORY_OVERLAP_CONFLICT"
 
-    # 6. Archive Health Agent -> still participates in conflict checks & status projection!
+    # 6. Archive Sample Agent -> still participates in conflict checks & status projection!
     p_view = client.get(f"/api/v1/projects/{proj_id}", headers=headers).json()
     arch = client.patch(
         f"/api/v1/projects/{proj_id}",
@@ -317,15 +311,15 @@ def test_directory_ownership_exact_case_overlap_archived_and_cross_root(authenti
         f"{LW}/roots/{root_child}/check-conflicts",
         headers=headers,
         json={
-            "relative_paths": [".", "Health_Agent", "Health_Agent/backend", "fresh_app"],
+            "relative_paths": [".", "Sample_Agent", "Sample_Agent/backend", "fresh_app"],
             "discovery_command_id": cmd_child,
         },
     )
     assert chk.status_code == 200, chk.text
     statuses = chk.json()["statuses"]
-    assert statuses["Health_Agent"]["status"] == "BOUND_ARCHIVED"
+    assert statuses["Sample_Agent"]["status"] == "BOUND_ARCHIVED"
     assert statuses["."]["status"] == "CONTAINS_BOUND_CHILD"
-    assert statuses["Health_Agent/backend"]["status"] == "INSIDE_BOUND_PARENT"
+    assert statuses["Sample_Agent/backend"]["status"] == "INSIDE_BOUND_PARENT"
     assert statuses["fresh_app"]["status"] == "UNBOUND"
 
     # 7. Intra-batch overlap rejects atomically without creating orphan projects
@@ -692,7 +686,7 @@ def test_history_project_deletion_all_fk_cycles_shared_artifacts_and_guards(
         db.flush()
         st1.log_artifact_id = art_excl.id
 
-        # Dataset, Version, Case, Execution, EvalRun (with self cache ref & calibration cycle), CaseResult, CallRecord
+        # Dataset, Version, Case, Execution, EvalRun (with self cache ref), CaseResult, CallRecord
         ds = EvalDataset(
             id=new_id(), workspace_id=wid, project_id=tid, name="ds1", sensitivity_level="INTERNAL"
         )
@@ -769,33 +763,6 @@ def test_history_project_deletion_all_fk_cycles_shared_artifacts_and_guards(
         )
         db.add(er2)
         db.flush()
-        cal = JudgeCalibration(
-            id=new_id(),
-            workspace_id=wid,
-            project_id=tid,
-            risk_tier="STANDARD_PRODUCTION",
-            preset_snapshot_json={},
-            status="QUALIFIED",
-            judge_model="m",
-            resolved_model_revision="r",
-            scoring_prompt_sha256="a" * 64,
-            rubric_sha256="b" * 64,
-            sampling_decoding_params_sha256="c" * 64,
-            calibration_dataset_version_id=dv.id,
-            fingerprint_sha256="d" * 64,
-            independent_family_count=1,
-            human_fail_count=1,
-            false_pass_count=0,
-            human_pass_count=1,
-            false_block_count=0,
-            critical_human_fail_count=0,
-            critical_false_pass_count=0,
-            details_json={},
-            source_eval_run_id=er1.id,
-        )
-        db.add(cal)
-        db.flush()
-        er1.judge_calibration_id = cal.id
         run2.baseline_eval_run_id = er1.id
 
         cr = EvalCaseResult(

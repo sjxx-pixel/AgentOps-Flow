@@ -2,9 +2,9 @@
 import { ElInputNumber } from 'element-plus'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
-  Activity, AlertTriangle, ArrowRight, CheckCircle2, ChevronDown, ChevronUp,
+  Activity, AlertTriangle, Archive, ArrowRight, CheckCircle2, ChevronDown, ChevronUp,
   ExternalLink, FileCode2, Laptop, Play, Plus, Radar, RefreshCw, RotateCw,
-  Settings, Square, Trash2, Unlink,
+  Settings, Square, Terminal, Trash2, Unlink,
 } from 'lucide-vue-next'
 import { ApiError, useApi } from '../api'
 import { useAction } from '../async'
@@ -23,9 +23,11 @@ import type {
   PortOverrideCapability,
   ProjectLocalWorkspace,
   PythonEnvSpec,
+  RuntimeLogLine,
+  RuntimeLogsResponse,
   ServiceKind,
 } from '../contracts'
-import { t } from '../i18n'
+import { t, time } from '../i18n'
 import { sha256Hex } from '../sha256'
 import Failure from './Failure.vue'
 import ProjectContextDrawer from './ProjectContextDrawer.vue'
@@ -34,11 +36,14 @@ import Status from './Status.vue'
 type RuntimeMode = 'python_script' | 'uvicorn' | 'node_script' | 'package_script'
 type PythonEnvKind = 'host_default' | 'project_venv' | 'conda' | 'uv'
 
-const props = defineProps<{ projectId: string; isArchived?: boolean }>()
-const emit = defineEmits<{ (event: 'loaded', workspace: ProjectLocalWorkspace): void }>()
+const props = defineProps<{ projectId: string; isArchived?: boolean; showSnapshotCta?: boolean }>()
+const emit = defineEmits<{
+  (event: 'loaded', workspace: ProjectLocalWorkspace): void
+  (event: 'snapshot-run-ci'): void
+}>()
 
 const api = useApi()
-const loading = useAction(), acting = useAction(), saving = useAction(), checkingPorts = useAction()
+const loading = useAction(), acting = useAction(), saving = useAction(), checkingPorts = useAction(), logsLoading = useAction()
 const workspace = ref<ProjectLocalWorkspace>()
 const busyServiceId = ref('')
 const contextOpen = ref(false)
@@ -48,7 +53,14 @@ const showAdvancedConfig = ref(false)
 const conflictDialog = ref(false)
 const conflictTarget = ref<LocalServiceStatus | null>(null)
 const conflictCustomPort = ref<number>(8081)
+const logsOpen = ref(false)
+const logsTarget = ref<{ serviceName: string; runtimeId: string; status: string } | null>(null)
+const logsData = ref<RuntimeLogsResponse | null>(null)
+const logsLines = ref<RuntimeLogLine[]>([])
+const logsCursor = ref(0)
+const logsAutoRefresh = ref(true)
 let timer: number | undefined
+let logsTimer: number | undefined
 
 const serviceDialog = ref(false)
 const editingService = ref<DevelopmentService>()
@@ -181,9 +193,76 @@ function syncTimer() {
   }
 }
 
+function stopLogsTimer() {
+  if (logsTimer !== undefined) {
+    window.clearInterval(logsTimer)
+    logsTimer = undefined
+  }
+}
+
+function syncLogsTimer() {
+  stopLogsTimer()
+  const activeStatus = logsData.value?.status ?? logsTarget.value?.status ?? ''
+  if (logsOpen.value && logsAutoRefresh.value && ['STARTING', 'RUNNING', 'STOPPING', 'UNKNOWN'].includes(activeStatus)) {
+    logsTimer = window.setInterval(() => { void fetchRuntimeLogs(true, true) }, 2000)
+  }
+}
+
+function fetchRuntimeLogs(incremental = false, silent = false) {
+  const target = logsTarget.value
+  if (!target) return Promise.resolve()
+  const run = async () => {
+    const useCursor = incremental && logsCursor.value > 0
+    const query = useCursor
+      ? `?cursor=${encodeURIComponent(String(logsCursor.value))}&limit=200`
+      : '?tail=200'
+    const res = await api.json<RuntimeLogsResponse>(
+      `/local-workspace/runtimes/${encodeURIComponent(target.runtimeId)}/logs${query}`,
+    )
+    logsData.value = res
+    if (logsTarget.value && logsTarget.value.runtimeId === target.runtimeId) {
+      logsTarget.value.status = res.status
+    }
+    if (useCursor) {
+      if (res.lines.length > 0) {
+        const merged = [...logsLines.value, ...res.lines]
+        const cap = res.max_lines || 500
+        logsLines.value = merged.length > cap ? merged.slice(-cap) : merged
+      }
+    } else {
+      logsLines.value = res.lines
+    }
+    logsCursor.value = res.next_cursor
+    syncLogsTimer()
+  }
+  if (silent) return run().catch(() => {})
+  return logsLoading.run(run)
+}
+
+function openLogs(item: LocalServiceStatus) {
+  const rt = item.latest_runtime
+  if (!rt) return
+  logsTarget.value = { serviceName: item.service.name, runtimeId: rt.id, status: rt.status }
+  logsData.value = null
+  logsLines.value = []
+  logsCursor.value = 0
+  logsLoading.error.value = undefined
+  logsOpen.value = true
+  void fetchRuntimeLogs(false, false)
+}
+
+function closeLogs() {
+  logsOpen.value = false
+  stopLogsTimer()
+}
+
+watch([logsOpen, logsAutoRefresh], () => syncLogsTimer())
 watch(hasActiveOrTransitioning, () => syncTimer())
 onMounted(() => { void load().then(syncTimer) })
-onUnmounted(() => { if (timer !== undefined) window.clearInterval(timer) })
+onUnmounted(() => {
+  if (timer !== undefined) window.clearInterval(timer)
+  stopLogsTimer()
+})
 
 function freshKey(prefix: string) {
   return `${prefix}-${crypto.randomUUID()}`
@@ -327,9 +406,12 @@ async function startOne(item: LocalServiceStatus, overridePort?: number) {
       conflictDialog.value = false
       await load(true)
     })
-  } catch (err) {
+    const err = acting.error.value
     if (err instanceof ApiError && ['PORT_LEASE_CONFLICT', 'PORT_IN_USE_EXTERNAL'].includes(err.code)) {
       await openConflictResolver(item, true)
+      if (overridePort !== undefined) {
+        acting.error.value = err
+      }
     }
   } finally {
     busyServiceId.value = ''
@@ -658,6 +740,16 @@ function confirmUnbind() {
         </el-tag>
       </div>
       <div class="toolbar">
+        <el-button
+          v-if="showSnapshotCta && !isArchived && workspace?.bindings.some(b => b.host_status === 'ONLINE' && !b.root_revoked_at)"
+          size="small"
+          type="primary"
+          plain
+          data-testid="local-workbench-snapshot-run-btn"
+          @click="emit('snapshot-run-ci')"
+        >
+          <Archive :size="14" />{{ t('Snapshot & Run CI') }}
+        </el-button>
         <el-button v-if="canStartAny" size="small" type="primary" :loading="acting.busy.value" @click="startAll">
           <Play :size="14" />{{ t('Start All') }}
         </el-button>
@@ -895,12 +987,25 @@ function confirmUnbind() {
                 <Trash2 :size="14" />
               </el-button>
             </template>
+            <el-button
+              v-if="workspace.local_runtime_logs_enabled && item.latest_runtime"
+              size="small"
+              plain
+              data-testid="view-logs-btn"
+              @click="openLogs(item)"
+            >
+              <Terminal :size="14" />{{ t('View Logs') }}
+            </el-button>
           </div>
         </article>
       </div>
 
       <p class="meta logs-note section-gap">
-        {{ t('Local runtime logs are disabled in this build (authoritative logs are available in CI/CD Pipeline Runs).') }}
+        {{
+          workspace.local_runtime_logs_enabled
+            ? t('Local runtime logs are bounded and automatically redacted (authoritative CI/CD logs remain in Pipeline Runs).')
+            : t('Local runtime logs are disabled in this build (authoritative logs are available in CI/CD Pipeline Runs).')
+        }}
       </p>
     </template>
 
@@ -923,10 +1028,10 @@ function confirmUnbind() {
         <div class="two-col">
           <label>{{ t('Runtime Type') }}
             <el-select v-model="svcForm.runtime_mode">
-              <el-option value="python_script" label="Python Script (.py)" />
-              <el-option value="uvicorn" label="Python Uvicorn (ASGI)" />
-              <el-option value="node_script" label="Node.js Script (.js/.mjs/.cjs)" />
-              <el-option value="package_script" label="Node Package Script (npm/pnpm/yarn)" />
+              <el-option value="python_script" :label="t('Python Script (.py)')" />
+              <el-option value="uvicorn" :label="t('Python Uvicorn (ASGI)')" />
+              <el-option value="node_script" :label="t('Node.js Script (.js/.mjs/.cjs)')" />
+              <el-option value="package_script" :label="t('Node Package Script (npm/pnpm/yarn)')" />
             </el-select>
           </label>
           <label>{{ t('Default Port') }}
@@ -1124,31 +1229,93 @@ function confirmUnbind() {
       </template>
     </el-dialog>
 
+    <el-drawer
+      v-model="logsOpen"
+      :title="logsTarget ? `${t('Runtime Logs')} · ${logsTarget.serviceName}` : t('Runtime Logs')"
+      size="min(720px, 94vw)"
+      @close="closeLogs"
+    >
+      <div class="logs-drawer-body" data-testid="local-runtime-logs-drawer">
+        <div class="logs-toolbar">
+          <div class="logs-meta-tags">
+            <Status v-if="logsData?.status || logsTarget?.status" :value="logsData?.status ?? logsTarget?.status ?? 'UNKNOWN'" />
+            <el-tag v-if="logsData" size="small" type="info">
+              {{ t('Lines') }}: {{ logsData.total_retained_lines }} / {{ logsData.max_lines }}
+            </el-tag>
+            <el-tag v-if="logsData && logsData.dropped_lines > 0" size="small" type="warning" data-testid="logs-dropped-badge">
+              {{ t('Dropped') }}: {{ logsData.dropped_lines }}
+            </el-tag>
+          </div>
+          <div class="toolbar">
+            <el-checkbox v-model="logsAutoRefresh" size="small">{{ t('Auto-refresh') }}</el-checkbox>
+            <el-button
+              size="small"
+              data-testid="refresh-logs-btn"
+              :loading="logsLoading.busy.value"
+              @click="fetchRuntimeLogs(logsCursor > 0, false)"
+            >
+              <RefreshCw v-if="!logsLoading.busy.value" :size="13" />{{ t('Refresh') }}
+            </el-button>
+          </div>
+        </div>
+
+        <p class="meta">{{ t('Bounded redacted tail (secrets automatically masked, capped per runtime).') }}</p>
+        <Failure :error="logsLoading.error.value" />
+        <el-alert
+          v-if="logsData?.truncated"
+          type="warning"
+          :closable="false"
+          data-testid="logs-truncated-alert"
+          :title="t('Older log lines were evicted to stay within the bounded buffer limit.')"
+        />
+
+        <div v-loading="logsLoading.busy.value && !logsLines.length" class="logs-console" data-testid="local-runtime-logs-console">
+          <p v-if="!logsLoading.busy.value && !logsLines.length" class="meta logs-empty">
+            {{ t('No runtime logs captured yet.') }}
+          </p>
+          <div
+            v-for="entry in logsLines"
+            :key="entry.seq"
+            class="log-row"
+            :class="'log-stream-' + entry.stream"
+          >
+            <span class="log-seq">{{ entry.seq }}</span>
+            <span class="log-ts">{{ time(entry.ts) }}</span>
+            <span class="log-stream">{{ entry.stream }}</span>
+            <span class="log-text">{{ entry.text }}</span>
+          </div>
+        </div>
+      </div>
+    </el-drawer>
+
     <ProjectContextDrawer v-model="contextOpen" :project-id="projectId" />
   </section>
 </template>
 
 <style scoped>
 .local-dev-panel { display: grid; gap: 6px; }
-.title-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.title-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; flex: 1 1 260px; }
 .title-group h2 { display: inline-flex; align-items: center; gap: 8px; margin: 0; font-size: 16px; }
 .overview-strip { display: flex; flex-wrap: wrap; gap: 12px; }
 .stat-pill { padding: 10px 14px; border-radius: 10px; background: var(--subtle); border: 1px solid var(--border); display: grid; gap: 3px; min-width: 120px; }
-.endpoints-pill { flex: 1 1 240px; }
+.endpoints-pill { flex: 1 1 240px; min-width: 0; }
 .endpoint-links { display: flex; flex-wrap: wrap; gap: 10px; }
-.endpoint-links a, .endpoint-live a { display: inline-flex; align-items: center; gap: 4px; color: var(--primary, #2563eb); text-decoration: none; font-weight: 600; font-size: 13px; }
+.endpoint-links a, .endpoint-live a { display: inline-flex; align-items: center; gap: 4px; color: var(--primary, #2563eb); text-decoration: none; font-weight: 600; font-size: 13px; white-space: nowrap; }
 .endpoint-links a:hover, .endpoint-live a:hover { text-decoration: underline; }
 .deps-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; border-radius: 8px; background: var(--subtle); border: 1px dashed var(--border); }
 .topology-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; border-radius: 8px; background: var(--subtle); font-size: 13px; }
-.topo-node { padding: 2px 8px; border-radius: 999px; font-weight: 600; font-size: 12px; }
+.topo-node { padding: 2px 8px; border-radius: 999px; font-weight: 600; font-size: 12px; white-space: nowrap; }
 .topo-fe { background: rgba(16, 185, 129, 0.14); color: var(--success, #059669); }
 .topo-be { background: rgba(37, 99, 235, 0.12); color: var(--primary, #2563eb); }
 .topo-arrow { color: var(--muted); }
-.service-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
-.service-card { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
-.svc-title { display: inline-flex; align-items: center; gap: 8px; }
-.svc-badges { display: inline-flex; align-items: center; gap: 6px; }
-.svc-meta { display: grid; gap: 4px; font-size: 13px; }
+.service-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 12px; }
+.service-card { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); min-width: 0; }
+.svc-title { display: inline-flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 150px; }
+.svc-title strong { overflow-wrap: break-word; min-width: 0; }
+.svc-badges { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; flex-shrink: 0; }
+.svc-meta { display: grid; gap: 4px; font-size: 13px; min-width: 0; }
+.svc-meta .meta { overflow-wrap: break-word; }
+.svc-meta code { word-break: break-word; }
 .endpoint-live { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .port-check-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 2px; }
 .port-owner-text { font-size: 12px; }
@@ -1159,6 +1326,17 @@ function confirmUnbind() {
 .custom-port-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .svc-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .logs-note { font-size: 12px; opacity: 0.85; }
+.logs-drawer-body { display: grid; gap: 10px; }
+.logs-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.logs-meta-tags { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.logs-console { min-height: 220px; max-height: 62vh; overflow: auto; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--subtle); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.5; display: grid; gap: 2px; align-content: start; }
+.logs-empty { margin: 8px 0; }
+.log-row { display: grid; grid-template-columns: 36px auto 52px minmax(0, 1fr); gap: 8px; align-items: baseline; word-break: break-word; }
+.log-seq, .log-ts { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.log-stream { font-weight: 600; text-transform: uppercase; font-size: 10px; }
+.log-stream-stderr .log-stream, .log-stream-stderr .log-text { color: var(--danger, #dc2626); }
+.log-stream-stdout .log-stream { color: var(--primary, #2563eb); }
+.log-text { white-space: pre-wrap; }
 .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 @media (width <= 640px) {
   .two-col { grid-template-columns: minmax(0, 1fr); }

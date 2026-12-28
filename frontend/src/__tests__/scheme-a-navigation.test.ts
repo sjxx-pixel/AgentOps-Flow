@@ -7,7 +7,7 @@ import App from '../App.vue'
 import Deployments from '../pages/Deployments.vue'
 import QualityGates from '../pages/QualityGates.vue'
 import { locale } from '../i18n'
-import { activeProjectSection, activeSection, projectSections } from '../navigation'
+import { activeProjectSection, activeSection, projectSections, projectSectionsFor } from '../navigation'
 import { useProjectContext } from '../projectContext'
 
 const projects = [
@@ -46,6 +46,13 @@ describe('Scheme A workspace + project pipeline workbench navigation', () => {
     expect(activeProjectSection('/projects/p1/diagnostics')).toBe('diagnostics')
     expect(activeProjectSection('/runs/r1')).toBe('runs')
     expect(activeProjectSection('/evaluations/e1')).toBe('evaluations')
+    expect(projectSectionsFor({
+      id: 'p-local', slug: 'local', name: 'Local Snapshot App', provider: null,
+      repository_url: null, default_branch: null, credential_id: null, version_no: 1,
+      status: 'ACTIVE', source_kind: 'LOCAL_ONLY',
+    }).map(item => item.key)).toEqual([
+      'overview', 'pipeline', 'quality-gate', 'runs', 'evaluations', 'comparison', 'deployments', 'diagnostics',
+    ])
   })
 
   it('keeps sidebar highlighted on the active pipeline step, shows top-left All Projects back button, and switches projects in-place', async () => {

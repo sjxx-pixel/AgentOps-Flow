@@ -88,6 +88,9 @@ class EvalDatasetVersion(OwnedRow, Base):
     content_sha256: Mapped[str] = mapped_column(sa.String(64), nullable=False)
     case_count: Mapped[int] = mapped_column(sa.Integer(), nullable=False)
     critical_case_count: Mapped[int] = mapped_column(sa.Integer(), nullable=False)
+    approval_manifest_json: Mapped[Any | None] = mapped_column(
+        sa.JSON(none_as_null=True), nullable=True
+    )
 
 
 class EvalCase(OwnedRow, Base):
@@ -114,12 +117,20 @@ class EvalCase(OwnedRow, Base):
                 "uq_eval_cases_workspace_id_dataset_version_id_case_key"
             ),
         ),
+        sa.CheckConstraint(
+            "evaluation_mode IS NULL OR evaluation_mode IN "
+            "('DETERMINISTIC_COMPONENT', 'HYBRID', 'SEMANTIC_OR_HUMAN')",
+            name=constraint_name("ck_eval_cases_evaluation_mode"),
+        ),
     )
     dataset_version_id: Mapped[str] = mapped_column(sa.String(36), nullable=False)
     case_key: Mapped[str] = mapped_column(sa.String(160), nullable=False)
     category: Mapped[str] = mapped_column(sa.String(80), nullable=False)
     tags_json: Mapped[Any] = mapped_column(sa.JSON(none_as_null=True), nullable=False)
     is_critical: Mapped[bool] = mapped_column(sa.Boolean(), nullable=False)
+    requires_authoritative_verification: Mapped[bool] = mapped_column(
+        sa.Boolean(), nullable=False, default=False, server_default=sa.false()
+    )
     input_json: Mapped[Any] = mapped_column(sa.JSON(none_as_null=True), nullable=False)
     expected_output_json: Mapped[Any | None] = mapped_column(
         sa.JSON(none_as_null=True), nullable=True
@@ -128,6 +139,10 @@ class EvalCase(OwnedRow, Base):
         sa.JSON(none_as_null=True), nullable=True
     )
     expected_contexts_json: Mapped[Any | None] = mapped_column(
+        sa.JSON(none_as_null=True), nullable=True
+    )
+    evaluation_mode: Mapped[str | None] = mapped_column(sa.String(32), nullable=True)
+    case_verification_spec_json: Mapped[Any | None] = mapped_column(
         sa.JSON(none_as_null=True), nullable=True
     )
 
@@ -265,10 +280,14 @@ class EvalRun(OwnedRow, Base):
             name=constraint_name("fk_eval_runs_execution_id"),
         ),
         sa.ForeignKeyConstraint(
-            ["workspace_id", "judge_calibration_id"],
-            ["judge_calibrations.workspace_id", "judge_calibrations.id"],
-            name=constraint_name("fk_eval_runs_judge_calibration_id"),
-            use_alter=True,
+            ["workspace_id", "reference_knowledge_snapshot_id"],
+            ["knowledge_snapshots.workspace_id", "knowledge_snapshots.id"],
+            name=constraint_name("fk_eval_runs_ref_knowledge_snapshot_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id", "runtime_knowledge_snapshot_id"],
+            ["knowledge_snapshots.workspace_id", "knowledge_snapshots.id"],
+            name=constraint_name("fk_eval_runs_rt_knowledge_snapshot_id"),
         ),
         sa.UniqueConstraint(
             "workspace_id",
@@ -418,14 +437,20 @@ class EvalRun(OwnedRow, Base):
         sa.String(64), nullable=True
     )
     verified_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    reference_knowledge_snapshot_id: Mapped[str | None] = mapped_column(
+        sa.String(36), nullable=True
+    )
+    runtime_knowledge_snapshot_id: Mapped[str | None] = mapped_column(
+        sa.String(36), nullable=True
+    )
+    retrieval_config_sha256: Mapped[str | None] = mapped_column(
+        sa.String(64), nullable=True
+    )
     metric_registry_version: Mapped[str | None] = mapped_column(
         sa.String(32), nullable=True
     )
     sut_artifact_sha256: Mapped[str | None] = mapped_column(
         sa.String(64), nullable=True
-    )
-    judge_calibration_id: Mapped[str | None] = mapped_column(
-        sa.String(36), nullable=True
     )
     judge_fingerprint_sha256: Mapped[str | None] = mapped_column(
         sa.String(64), nullable=True
@@ -434,6 +459,12 @@ class EvalRun(OwnedRow, Base):
         sa.JSON(none_as_null=True), nullable=True
     )
     citation_summary_json: Mapped[dict[str, Any] | None] = mapped_column(
+        sa.JSON(none_as_null=True), nullable=True
+    )
+    engines_json: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        sa.JSON(none_as_null=True), nullable=True
+    )
+    engine_versions_json: Mapped[dict[str, str] | None] = mapped_column(
         sa.JSON(none_as_null=True), nullable=True
     )
 
@@ -540,6 +571,12 @@ class EvalCaseResult(OwnedRow, Base):
     )
     judge_assessment_status: Mapped[str | None] = mapped_column(
         sa.String(16), nullable=True
+    )
+    external_trace_id: Mapped[str | None] = mapped_column(
+        sa.String(128), nullable=True
+    )
+    external_trace_url: Mapped[str | None] = mapped_column(
+        sa.String(512), nullable=True
     )
 
 
@@ -806,151 +843,6 @@ class EvalCallRecord(OwnedRow, Base):
     error_code: Mapped[str | None] = mapped_column(sa.String(80), nullable=True)
 
 
-class JudgeCalibration(Versioned, OwnedRow, Base):
-    __tablename__ = "judge_calibrations"
-    __table_args__ = (
-        sa.UniqueConstraint(
-            "workspace_id",
-            "id",
-            name=constraint_name("uq_judge_calibrations_workspace_id_id"),
-        ),
-        sa.ForeignKeyConstraint(
-            ["workspace_id"],
-            ["workspaces.id"],
-            name=constraint_name("fk_judge_calibrations_workspace_id"),
-        ),
-        sa.ForeignKeyConstraint(
-            ["workspace_id", "project_id"],
-            ["projects.workspace_id", "projects.id"],
-            name=constraint_name("fk_judge_calibrations_project_id"),
-        ),
-        sa.ForeignKeyConstraint(
-            ["workspace_id", "calibration_dataset_version_id"],
-            ["eval_dataset_versions.workspace_id", "eval_dataset_versions.id"],
-            name=constraint_name("fk_judge_calibrations_dataset_version_id"),
-        ),
-        sa.ForeignKeyConstraint(
-            ["workspace_id", "source_eval_run_id"],
-            ["eval_runs.workspace_id", "eval_runs.id"],
-            name=constraint_name("fk_judge_calibrations_source_eval_run_id"),
-        ),
-        sa.ForeignKeyConstraint(
-            ["workspace_id", "calibrated_by"],
-            ["users.workspace_id", "users.id"],
-            name=constraint_name("fk_judge_calibrations_calibrated_by"),
-        ),
-        sa.CheckConstraint(
-            "version_no >= 1", name=constraint_name("ck_judge_calibrations_version_no")
-        ),
-        sa.CheckConstraint(
-            "risk_tier IN ('DEV_EXPLORATORY', 'STANDARD_PRODUCTION', 'HIGH_RISK_PRODUCTION')",
-            name=constraint_name("ck_judge_calibrations_risk_tier"),
-        ),
-        sa.CheckConstraint(
-            "status IN ('PENDING', 'QUALIFIED', 'FAILED', 'INSUFFICIENT_EVIDENCE', 'INVALIDATED', 'EXPIRED')",
-            name=constraint_name("ck_judge_calibrations_status"),
-        ),
-        sa.CheckConstraint(
-            "independent_family_count >= 0 AND human_fail_count >= 0 "
-            "AND false_pass_count >= 0 AND false_pass_count <= human_fail_count "
-            "AND human_pass_count >= 0 AND false_block_count >= 0 "
-            "AND false_block_count <= human_pass_count "
-            "AND critical_human_fail_count >= 0 AND critical_false_pass_count >= 0 "
-            "AND critical_false_pass_count <= critical_human_fail_count "
-            "AND unknown_count >= 0",
-            name=constraint_name("ck_judge_calibrations_counts"),
-        ),
-        sa.Index(
-            constraint_name("ix_judge_calibrations_project_fp_status"),
-            "workspace_id",
-            "project_id",
-            "fingerprint_sha256",
-            "status",
-        ),
-        sa.Index(
-            constraint_name("ix_judge_calibrations_project_created"),
-            "workspace_id",
-            "project_id",
-            "created_at",
-            "id",
-        ),
-    )
-    project_id: Mapped[str] = mapped_column(sa.String(36), nullable=False)
-    risk_tier: Mapped[str] = mapped_column(sa.String(32), nullable=False)
-    preset_version: Mapped[str] = mapped_column(
-        sa.String(32), nullable=False, default="v1", server_default="v1"
-    )
-    preset_snapshot_json: Mapped[dict[str, Any]] = mapped_column(
-        sa.JSON(none_as_null=True), nullable=False
-    )
-    status: Mapped[str] = mapped_column(sa.String(32), nullable=False)
-    judge_model: Mapped[str] = mapped_column(sa.String(160), nullable=False)
-    resolved_model_revision: Mapped[str] = mapped_column(sa.String(160), nullable=False)
-    scoring_prompt_sha256: Mapped[str] = mapped_column(sa.String(64), nullable=False)
-    rubric_sha256: Mapped[str] = mapped_column(sa.String(64), nullable=False)
-    sampling_decoding_params_sha256: Mapped[str] = mapped_column(
-        sa.String(64), nullable=False
-    )
-    calibration_dataset_version_id: Mapped[str] = mapped_column(
-        sa.String(36), nullable=False
-    )
-    evidence_dependency_sha256: Mapped[str | None] = mapped_column(
-        sa.String(64), nullable=True
-    )
-    fingerprint_sha256: Mapped[str] = mapped_column(sa.String(64), nullable=False)
-    independent_family_count: Mapped[int] = mapped_column(sa.Integer(), nullable=False)
-    human_fail_count: Mapped[int] = mapped_column(sa.Integer(), nullable=False)
-    false_pass_count: Mapped[int] = mapped_column(sa.Integer(), nullable=False)
-    human_pass_count: Mapped[int] = mapped_column(sa.Integer(), nullable=False)
-    false_block_count: Mapped[int] = mapped_column(sa.Integer(), nullable=False)
-    critical_human_fail_count: Mapped[int] = mapped_column(sa.Integer(), nullable=False)
-    critical_false_pass_count: Mapped[int] = mapped_column(sa.Integer(), nullable=False)
-    unknown_count: Mapped[int] = mapped_column(
-        sa.Integer(), nullable=False, default=0, server_default="0"
-    )
-    raw_llm_agreement: Mapped[Decimal | None] = mapped_column(
-        ExactNumeric(), nullable=True
-    )
-    hybrid_agreement: Mapped[Decimal | None] = mapped_column(
-        ExactNumeric(), nullable=True
-    )
-    observed_fpr: Mapped[Decimal | None] = mapped_column(ExactNumeric(), nullable=True)
-    fpr_ci95_upper: Mapped[Decimal | None] = mapped_column(
-        ExactNumeric(), nullable=True
-    )
-    critical_observed_fpr: Mapped[Decimal | None] = mapped_column(
-        ExactNumeric(), nullable=True
-    )
-    critical_fpr_ci95_upper: Mapped[Decimal | None] = mapped_column(
-        ExactNumeric(), nullable=True
-    )
-    observed_fbr: Mapped[Decimal | None] = mapped_column(ExactNumeric(), nullable=True)
-    citation_existence_rate: Mapped[Decimal | None] = mapped_column(
-        ExactNumeric(), nullable=True
-    )
-    citation_integrity_rate: Mapped[Decimal | None] = mapped_column(
-        ExactNumeric(), nullable=True
-    )
-    citation_support_rate: Mapped[Decimal | None] = mapped_column(
-        ExactNumeric(), nullable=True
-    )
-    stats_method_version: Mapped[str] = mapped_column(
-        sa.String(48),
-        nullable=False,
-        default="CLOPPER_PEARSON_ONE_SIDED_EXACT_V1",
-        server_default="CLOPPER_PEARSON_ONE_SIDED_EXACT_V1",
-    )
-    details_json: Mapped[dict[str, Any]] = mapped_column(
-        sa.JSON(none_as_null=True), nullable=False
-    )
-    source_eval_run_id: Mapped[str | None] = mapped_column(
-        sa.String(36), nullable=True
-    )
-    expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
-    invalidated_reason: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
-    calibrated_by: Mapped[str | None] = mapped_column(sa.String(36), nullable=True)
-
-
 class GateHumanReview(Versioned, OwnedRow, Base):
     __tablename__ = "gate_human_reviews"
     __table_args__ = (
@@ -1031,3 +923,169 @@ class GateHumanReview(Versioned, OwnedRow, Base):
     decided_by: Mapped[str | None] = mapped_column(sa.String(36), nullable=True)
     decided_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     decision_note: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+
+
+class TestGenerationRun(Versioned, OwnedRow, Base):
+    __tablename__ = "test_generation_runs"
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "workspace_id",
+            "id",
+            name=constraint_name("uq_test_generation_runs_workspace_id_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id"],
+            ["workspaces.id"],
+            name=constraint_name("fk_test_generation_runs_workspace_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id", "project_id"],
+            ["projects.workspace_id", "projects.id"],
+            name=constraint_name("fk_test_generation_runs_project_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id", "dataset_id"],
+            ["eval_datasets.workspace_id", "eval_datasets.id"],
+            name=constraint_name("fk_test_generation_runs_dataset_id"),
+        ),
+        sa.CheckConstraint(
+            "version_no >= 1", name=constraint_name("ck_test_generation_runs_version_no")
+        ),
+        sa.CheckConstraint(
+            "producer IN ('HUMAN', 'NATIVE_TEMPLATE', 'NATIVE_LLM')",
+            name=constraint_name("ck_test_generation_runs_producer"),
+        ),
+        sa.CheckConstraint(
+            "status IN ('RUNNING', 'SUCCEEDED', 'FAILED')",
+            name=constraint_name("ck_test_generation_runs_status"),
+        ),
+        sa.Index(
+            constraint_name("ix_test_generation_runs_ws_project_status"),
+            "workspace_id",
+            "project_id",
+            "status",
+        ),
+        sa.Index(
+            constraint_name("ix_test_generation_runs_ws_dataset_created"),
+            "workspace_id",
+            "dataset_id",
+            "created_at",
+        ),
+    )
+    project_id: Mapped[str] = mapped_column(sa.String(36), nullable=False)
+    dataset_id: Mapped[str] = mapped_column(sa.String(36), nullable=False)
+    requested_by: Mapped[str] = mapped_column(sa.String(120), nullable=False)
+    producer: Mapped[str] = mapped_column(sa.String(24), nullable=False)
+    status: Mapped[str] = mapped_column(
+        sa.String(16), nullable=False, default="RUNNING", server_default="RUNNING"
+    )
+    playbook_id: Mapped[str | None] = mapped_column(sa.String(80), nullable=True)
+    playbook_version: Mapped[str | None] = mapped_column(sa.String(32), nullable=True)
+    playbook_sha256: Mapped[str | None] = mapped_column(sa.String(64), nullable=True)
+    context_sha256: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    generation_config_json: Mapped[Any] = mapped_column(
+        sa.JSON(none_as_null=True), nullable=False
+    )
+    source_manifest_json: Mapped[Any] = mapped_column(
+        sa.JSON(none_as_null=True), nullable=False
+    )
+    probe_applicability_json: Mapped[Any] = mapped_column(
+        sa.JSON(none_as_null=True), nullable=False, default=list
+    )
+    egress_json: Mapped[Any] = mapped_column(sa.JSON(none_as_null=True), nullable=False)
+    request_sha256: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    candidate_count: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, default=0, server_default="0"
+    )
+    rejected_draft_count: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, default=0, server_default="0"
+    )
+    cost_usd: Mapped[Decimal | None] = mapped_column(ExactNumeric(), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class EvaluationCandidate(Versioned, OwnedRow, Base):
+    __tablename__ = "evaluation_candidates"
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "workspace_id",
+            "id",
+            name=constraint_name("uq_evaluation_candidates_workspace_id_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id"],
+            ["workspaces.id"],
+            name=constraint_name("fk_evaluation_candidates_workspace_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id", "project_id"],
+            ["projects.workspace_id", "projects.id"],
+            name=constraint_name("fk_evaluation_candidates_project_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id", "dataset_id"],
+            ["eval_datasets.workspace_id", "eval_datasets.id"],
+            name=constraint_name("fk_evaluation_candidates_dataset_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id", "generation_run_id"],
+            ["test_generation_runs.workspace_id", "test_generation_runs.id"],
+            name=constraint_name("fk_evaluation_candidates_generation_run_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id", "published_dataset_version_id"],
+            ["eval_dataset_versions.workspace_id", "eval_dataset_versions.id"],
+            name=constraint_name("fk_evaluation_candidates_published_version_id"),
+        ),
+        sa.CheckConstraint(
+            "version_no >= 1", name=constraint_name("ck_evaluation_candidates_version_no")
+        ),
+        sa.CheckConstraint(
+            "approval_status IN ('DRAFT', 'APPROVED', 'REJECTED', 'SUPERSEDED')",
+            name=constraint_name("ck_evaluation_candidates_approval_status"),
+        ),
+        sa.CheckConstraint(
+            "(approval_status = 'APPROVED' AND approved_content_sha256 IS NOT NULL AND approved_by IS NOT NULL AND reviewed_at IS NOT NULL) "
+            "OR (approval_status <> 'APPROVED')",
+            name=constraint_name("ck_evaluation_candidates_approval_consistency"),
+        ),
+        sa.Index(
+            constraint_name("ix_evaluation_candidates_ws_dataset_status"),
+            "workspace_id",
+            "dataset_id",
+            "approval_status",
+        ),
+        sa.Index(
+            constraint_name("ix_evaluation_candidates_ws_dataset_sha"),
+            "workspace_id",
+            "dataset_id",
+            "content_sha256",
+        ),
+        sa.Index(
+            constraint_name("ix_evaluation_candidates_ws_project"),
+            "workspace_id",
+            "project_id",
+        ),
+    )
+    project_id: Mapped[str] = mapped_column(sa.String(36), nullable=False)
+    dataset_id: Mapped[str] = mapped_column(sa.String(36), nullable=False)
+    generation_run_id: Mapped[str | None] = mapped_column(sa.String(36), nullable=True)
+    case_key: Mapped[str] = mapped_column(sa.String(160), nullable=False)
+    case_json: Mapped[Any] = mapped_column(sa.JSON(none_as_null=True), nullable=False)
+    provenance_json: Mapped[Any] = mapped_column(
+        sa.JSON(none_as_null=True), nullable=False
+    )
+    content_sha256: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    approval_status: Mapped[str] = mapped_column(
+        sa.String(16), nullable=False, default="DRAFT", server_default="DRAFT"
+    )
+    approved_content_sha256: Mapped[str | None] = mapped_column(
+        sa.String(64), nullable=True
+    )
+    approved_by: Mapped[str | None] = mapped_column(sa.String(120), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    review_reason: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    published_dataset_version_id: Mapped[str | None] = mapped_column(
+        sa.String(36), nullable=True
+    )

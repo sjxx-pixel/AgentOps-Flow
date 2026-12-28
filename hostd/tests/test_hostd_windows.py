@@ -312,7 +312,7 @@ def test_agent_recovers_lost_start_and_stop_replies(tmp_path):
             entry["pid"], entry["process_started_at"], entry["job_name"]
         )
         assert manager.inspect(identity) == "RUNNING"
-        # Option C: no local runtime log file created and no /logs upload performed.
+        # Bounded in-memory log buffer: never creates raw .log files in hostd state dir.
         assert not list(config.directory.glob("*.log"))
         agent = HostAgent(state, manager, transport)
         agent.run_once()
@@ -320,7 +320,6 @@ def test_agent_recovers_lost_start_and_stop_replies(tmp_path):
         observed = polls[-1]["observations"][0]
         assert observed["status"] == "RUNNING" and observed["client_run_token"] == token
         assert len(manager.owned) == 1
-        assert not any(path.endswith("/logs") for path, _ in transport.calls)
         assert any(path.endswith("/observe") for path, _ in transport.calls)
         transport.commands = [
             {**command, "id": "stop", "command_type": "STOP", "payload_json": observed}

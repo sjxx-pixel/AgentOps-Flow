@@ -3,8 +3,8 @@ import { ElSkeleton } from 'element-plus'
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useApi } from '../api'
-import { projectPath, type EvalCaseRow, type EvalComparison, type EvalRun, type Project } from '../contracts'
-import { caseCanBePromoted, evalRunPath, useLatest } from '../evaluation'
+import { isLocalOnlyProject, projectPath, type EvalCaseRow, type EvalComparison, type EvalRun, type Project } from '../contracts'
+import { caseCanBePromoted, engineFingerprint, evalRunPath, useLatest } from '../evaluation'
 import { t } from '../i18n'
 import { projectSectionPath } from '../navigation'
 import { useProjectContext } from '../projectContext'
@@ -75,7 +75,21 @@ const changes = computed(() => {
 })
 const showChanges = computed(() => comparison.data.value?.comparability === 'DIRECT' ||
   (comparison.data.value?.comparability === 'LIMITED' && (changes.value.failed !== undefined || changes.value.fixed !== undefined)))
-const label = (run: EvalRun) => run.evaluator_type + ' · ' + (run.commit_sha?.slice(0, 12) ?? '—') + ' · ' + run.id
+const selectedBaseRun = computed(() => runs.data.value?.find(run => run.id === base.value))
+const selectedTargetRun = computed(() => runs.data.value?.find(run => run.id === target.value))
+const formatVersions = (versions?: Record<string, string>) => {
+  const entries = Object.entries(versions ?? {})
+  return entries.length ? entries.map(([provider, version]) => version ? `${provider}@${version}` : provider).join(' + ') : ''
+}
+const baseFingerprint = computed(() =>
+  formatVersions(comparison.data.value?.base_engine_versions) || engineFingerprint(selectedBaseRun.value))
+const targetFingerprint = computed(() =>
+  formatVersions(comparison.data.value?.target_engine_versions) || engineFingerprint(selectedTargetRun.value))
+const currentProject = computed(() => projects.data.value?.find(item => item.id === project.value))
+const label = (run: EvalRun) => {
+  const revPrefix = isLocalOnlyProject(currentProject.value) ? `${t('Snapshot')} ` : ''
+  return engineFingerprint(run) + ' · ' + revPrefix + (run.commit_sha?.slice(0, 12) ?? '—') + ' · ' + run.id
+}
 </script>
 
 <template>
@@ -97,6 +111,11 @@ const label = (run: EvalRun) => run.evaluator_type + ' · ' + (run.commit_sha?.s
         </RouterLink>
       </div>
       <Failure :error="projects.error.value || runs.error.value || comparison.error.value" />
+      <div v-if="selectedBaseRun && selectedTargetRun" class="badge-row section-gap" data-testid="comparison-engine-fingerprints">
+        <span class="meta">{{ t('Engine Fingerprint') }}:</span>
+        <el-tag size="small" effect="plain">{{ t('Base') }} · {{ baseFingerprint }}</el-tag>
+        <el-tag size="small" effect="plain">{{ t('Target') }} · {{ targetFingerprint }}</el-tag>
+      </div>
       <div v-if="comparison.busy.value && base && target" class="section-gap" role="status" :aria-label="t('Loading')"><ElSkeleton :rows="2" animated /></div>
     </section>
     <ProjectChoices v-if="!project && projects.data.value?.length === 0" :projects="projects.data.value"

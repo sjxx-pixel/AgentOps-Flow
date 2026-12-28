@@ -2,8 +2,9 @@ import json
 from collections.abc import Callable
 from hashlib import sha256
 
-from sqlalchemy import event, func, select
+from sqlalchemy import event, func, select, update
 from sqlalchemy.engine import Connection
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.adapters.llm import ModelConfig
@@ -14,9 +15,9 @@ from app.core.idempotency import Acceptance, IdempotencyService
 from app.core.redaction import Redactor
 from app.domains.audit import append
 from app.domains.diagnostics import (
-    _model_settings,
     assert_run_egress_allowed,
     resolve_profile_model_config,
+    resolve_tier_profile_id,
 )
 from app.domains.evaluations.dispatch import FULL_SHA, bound_version
 from app.domains.pipelines.runs import load_run, scoped
@@ -26,8 +27,10 @@ from app.models import (
     DiagnosticReport,
     PipelineBlueprint,
     PipelineRun,
+    Project,
     QualityGatePolicy,
     Release,
+    RemediationAttempt,
     RemediationProposal,
 )
 from app.models.base import new_id, utcnow
@@ -41,8 +44,12 @@ from app.schemas.remediations import (
     VerifyRemediationInput,
 )
 
-from .patch_guard import validate_source_path
+from .patch_guard import resolve_allowed_source_roots, validate_source_path
 from .state_machine import transition
+
+_COMPLETED_PROPOSAL_STATUSES = frozenset(
+    {"PROPOSED", "VERIFIED_PASS", "VERIFIED_BLOCKED", "APPROVED", "REJECTED"}
+)
 
 
 def _deny_verification_source(
@@ -84,6 +91,8 @@ def config_hash(config: ModelConfig) -> str:
         config.model,
         config.protocol,
         config.supports_json_mode,
+        config.vendor,
+        config.thinking_mode,
         config.credential_id,
     ]
     return sha256(json.dumps(public, separators=(",", ":")).encode()).hexdigest()
@@ -113,6 +122,61 @@ def _changed() -> ServiceError:
     return ServiceError(409, "SOURCE_CHANGED", "Remediation source or patch changed")
 
 
+def _attempt_exhausted(
+    source_run_id: str, existing_proposal_id: str | None = None
+) -> ServiceError:
+    details: dict[str, object] = {"source_pipeline_run_id": source_run_id}
+    if existing_proposal_id is not None:
+        details["existing_proposal_id"] = existing_proposal_id
+    return ServiceError(
+        409,
+        "REMEDIATION_ATTEMPT_EXHAUSTED",
+        "A remediation attempt has already been recorded for this pipeline run",
+        details=details,
+    )
+
+
+def sync_attempt_status(
+    db: Session, ctx: AccessContext, proposal_id: str, proposal_status: str
+) -> None:
+    """Keep the durable attempt ledger status aligned without ever deleting or resetting it."""
+    if proposal_status == "FAILED":
+        attempt_status = "FAILED"
+    elif proposal_status == "CANCELLED":
+        attempt_status = "CANCELLED"
+    elif proposal_status in _COMPLETED_PROPOSAL_STATUSES:
+        attempt_status = "COMPLETED"
+    else:
+        attempt_status = "CLAIMED"
+    db.execute(
+        update(RemediationAttempt)
+        .where(
+            RemediationAttempt.workspace_id == ctx.workspace_id,
+            RemediationAttempt.proposal_id == proposal_id,
+        )
+        .values(attempt_status=attempt_status)
+    )
+
+
+def resolve_proposal_allowed_roots(
+    project: Project, row: RemediationProposal
+) -> tuple[str, ...]:
+    """Verify frozen proposal roots against live project roots, failing closed on drift."""
+    live_roots = resolve_allowed_source_roots(project.remediation_allowed_roots_json)
+    if row.allowed_source_roots_json is not None:
+        frozen_roots = resolve_allowed_source_roots(row.allowed_source_roots_json)
+        if frozen_roots != live_roots:
+            raise _changed()
+        return frozen_roots
+    paths = list(row.source_paths_json or ()) + list(row.touched_files_json or ())
+    for path in paths:
+        try:
+            validate_source_path(path, allowed_roots=live_roots)
+        except ServiceError:
+            raise _changed() from None
+    return live_roots
+
+
 def checked_diff(row: RemediationProposal, redactor: Redactor) -> str:
     diff = row.patch_unified_diff
     if not diff or sha256(diff.encode()).hexdigest() != row.patch_sha256:
@@ -126,6 +190,8 @@ def verification_inputs(
     db: Session, ctx: AccessContext, row: RemediationProposal
 ) -> tuple[PipelineBlueprint, QualityGatePolicy]:
     run = load_run(db, ctx, row.source_run_id)
+    project = load_project(db, ctx, row.project_id)
+    resolve_proposal_allowed_roots(project, row)
     if (
         run.project_id != row.project_id
         or run.commit_sha != row.base_commit_sha
@@ -224,6 +290,37 @@ class RemediationService:
             raise ServiceError(409, "STALE_VERSION", "Remediation proposal has changed")
         return row
 
+    def _claim_attempt(
+        self,
+        ctx: AccessContext,
+        row: RemediationProposal,
+        source_run_id: str,
+    ) -> None:
+        attempt = RemediationAttempt(
+            id=new_id(),
+            workspace_id=ctx.workspace_id,
+            project_id=row.project_id,
+            source_pipeline_run_id=source_run_id,
+            proposal_id=row.id,
+            requested_by=ctx.principal.id,
+            attempt_status="CLAIMED",
+        )
+        try:
+            with self.db.begin_nested():
+                self.db.add(row)
+                self.db.flush()
+                self.db.add(attempt)
+                self.db.flush()
+        except IntegrityError as exc:
+            existing = self.db.scalar(
+                scoped(ctx, RemediationAttempt).where(
+                    RemediationAttempt.source_pipeline_run_id == source_run_id
+                )
+            )
+            if existing is not None:
+                raise _attempt_exhausted(source_run_id, existing.proposal_id) from exc
+            raise
+
     def propose(
         self,
         ctx: AccessContext,
@@ -234,28 +331,41 @@ class RemediationService:
         def create() -> RemediationProposal:
             report = report_for(self.db, ctx, diagnostic_report_id)
             run = load_run(self.db, ctx, report.pipeline_run_id)
-            require_git_binding(load_project(self.db, ctx, run.project_id))
+            project = load_project(self.db, ctx, run.project_id)
+            require_git_binding(project)
+            if run.trigger_type == "REMEDIATION":
+                raise ServiceError(
+                    409,
+                    "VERIFICATION_ONLY",
+                    "Verification runs cannot spawn further remediation attempts",
+                )
             if not run.commit_sha or not FULL_SHA.fullmatch(run.commit_sha):
                 raise ServiceError(
                     422, "VALIDATION_ERROR", "Full source commit SHA required"
                 )
-            paths = [validate_source_path(path) for path in data.source_paths]
+            allowed_roots = resolve_allowed_source_roots(
+                project.remediation_allowed_roots_json
+            )
+            paths = [
+                validate_source_path(path, allowed_roots=allowed_roots)
+                for path in data.source_paths
+            ]
             if not 1 <= len(paths) <= 8 or len(set(paths)) != len(paths):
                 raise ServiceError(
                     422, "VALIDATION_ERROR", "Select one to eight distinct source paths"
                 )
             assert_run_egress_allowed(self.db, ctx, run.id, report.eval_run_id)
+            existing_attempt = self.db.scalar(
+                scoped(ctx, RemediationAttempt).where(
+                    RemediationAttempt.source_pipeline_run_id == run.id
+                )
+            )
+            if existing_attempt is not None:
+                raise _attempt_exhausted(run.id, existing_attempt.proposal_id)
             tier = report.facts_json.get("routing_tier")
             if tier not in ("FAST", "DEEP"):
                 tier = "DEEP" if run.status == "GATE_BLOCKED" else "FAST"
-            routing = _model_settings(self.db, ctx).diagnostic_routing
-            selected = None
-            if routing:
-                selected = (
-                    routing.deep_profile_id
-                    if tier == "DEEP"
-                    else routing.fast_profile_id
-                )
+            selected = resolve_tier_profile_id(self.db, ctx, tier)
             profile, config = resolve_profile_model_config(
                 self.db, ctx, selected, secrets=self.secrets
             )
@@ -275,8 +385,9 @@ class RemediationService:
                 proposal_branch=f"aof-remediation/{identifier[:8]}",
                 base_commit_sha=run.commit_sha,
                 source_paths_json=paths,
+                allowed_source_roots_json=list(allowed_roots),
             )
-            self.db.add(row)
+            self._claim_attempt(ctx, row, run.id)
             return row
 
         return self._command(ctx, "propose", diagnostic_report_id, data, key, create)
@@ -375,6 +486,7 @@ class RemediationService:
             row.approved_by = ctx.principal.id
             row.approved_at = utcnow()
             row.decision_note = redactor.redact(data.decision_note)
+            sync_attempt_status(self.db, ctx, row.id, row.status)
             return row
 
         return self._command(ctx, "approve", proposal_id, data, key, decide)
@@ -390,6 +502,7 @@ class RemediationService:
             row = self._current(ctx, proposal_id, data.version_no)
             transition(row, "REJECTED")
             row.decision_note = self.redactor(ctx).redact(data.decision_note)
+            sync_attempt_status(self.db, ctx, row.id, row.status)
             return row
 
         return self._command(ctx, "reject", proposal_id, data, key, decide)
@@ -411,6 +524,7 @@ class RemediationService:
                         run.cancel_requested_at = row.cancel_requested_at
             else:
                 transition(row, "CANCELLED")
+                sync_attempt_status(self.db, ctx, row.id, row.status)
             if data.decision_note:
                 row.decision_note = self.redactor(ctx).redact(data.decision_note)
             return row

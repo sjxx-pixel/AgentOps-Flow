@@ -88,9 +88,11 @@
         <use href="#face" fill="url(#blue)" stroke="#91bbff" stroke-width="1.5" />
         <use href="#face" transform="scale(.93)" stroke="white" opacity=".24" />
         <g transform="matrix(2.2 -1.24 2.2 1.24 -88 0)">
-          <path fill="#fff" d="M3 31.5 16.6 6.8a4 4 0 0 1 6.9 0L37 31.5c1 1.8-.3 3.5-2.2 3.5H29L20 18 11 35H5.2C3.2 35 2 33.3 3 31.5Z" />
-          <path fill="#cee5ff" d="M16.6 6.8a4 4 0 0 1 6.9 0l1.1 2-13.6 26.2H5.2c-2 0-3.2-1.7-2.2-3.5Z" />
-          <path fill="white" d="m20 25-4.9 10h9.8L20 25Z" />
+          <path d="M9.5 12 H16.5 C20 12 21.5 20 26.5 20 H30" stroke="#ffffff" stroke-width="3.8" stroke-linecap="round" />
+          <path d="M9.5 28 H16.5 C20 28 21.5 20 26.5 20" stroke="#cee5ff" stroke-width="3.8" stroke-linecap="round" />
+          <circle cx="9" cy="12" r="3.4" fill="#ffffff" />
+          <circle cx="9" cy="28" r="3.4" fill="#cee5ff" />
+          <circle cx="31.5" cy="20" r="4" fill="#6ee7b7" />
         </g>
         <path d="m79 45 27-15" stroke="#99d6ff" stroke-linecap="round" stroke-width="4" />
       </g>

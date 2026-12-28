@@ -41,6 +41,10 @@ class ComposeReleaseSpec(ReleaseSpec):
     remote_deploy_dir: str | None = None
     expected_compose_sha256: str | None = None
     no_build: bool = False
+    source_mode: str = "GIT"
+    source_snapshot_id: str | None = None
+    snapshot_fetch_token: str | None = None
+    provider: str | None = None
 
 
 def manifest(spec: ComposeReleaseSpec) -> str:

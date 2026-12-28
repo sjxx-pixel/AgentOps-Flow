@@ -4,13 +4,13 @@ from dataclasses import FrozenInstanceError
 from datetime import timedelta
 from io import StringIO
 from itertools import product
+import json
 
 import pytest
 import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
 from alembic.migration import MigrationContext
-from sqlalchemy.orm import Session
 
 from app.core.context import AccessContext, Principal
 from app.core.db import create_db_engine
@@ -114,27 +114,33 @@ def test_populated_round_trip_and_refusal(tmp_path):
                         for c in Base.metadata.tables[table].constraints
                         if isinstance(c, sa.CheckConstraint)
                     }
-                with Session(conn) as db:
-                    assert (
-                        ProjectView.model_validate(
-                            db.get(Project, "project")
-                        ).source_kind
-                        == "GIT_BOUND"
+                row_data = {
+                    k: (json.loads(v) if k.endswith("_json") and isinstance(v, str) else v)
+                    for k, v in conn.execute(
+                        sa.text("SELECT * FROM projects WHERE id = 'project'")
                     )
+                    .mappings()
+                    .one()
+                    .items()
+                }
+                assert ProjectView.model_validate(row_data).source_kind == "GIT_BOUND"
 
-        for row in (
-            Project(id="unbound", workspace_id="ws", name="Local", slug="local"),
-            DevelopmentHost(
-                id="host",
-                workspace_id="ws",
-                name="Dev",
-                os_family="WINDOWS",
-                status="PENDING_PAIRING",
+        for table_name, insert_sql, delete_sql in (
+            (
+                "projects",
+                "INSERT INTO projects (id, created_at, workspace_id, version_no, slug, name, status, stack_overrides_json) "
+                "VALUES ('unbound', '2026-01-01T00:00:00+00:00', 'ws', 1, 'local', 'Local', 'ACTIVE', '{}')",
+                "DELETE FROM projects WHERE id = 'unbound'",
+            ),
+            (
+                "development_hosts",
+                "INSERT INTO development_hosts (id, created_at, workspace_id, version_no, name, os_family, status) "
+                "VALUES ('host', '2026-01-01T00:00:00+00:00', 'ws', 1, 'Dev', 'WINDOWS', 'PENDING_PAIRING')",
+                "DELETE FROM development_hosts WHERE id = 'host'",
             ),
         ):
-            with Session(engine) as db:
-                db.add(row)
-                db.commit()
+            with engine.begin() as conn:
+                conn.execute(sa.text(insert_sql))
             with pytest.raises(
                 RuntimeError,
                 match="Cannot downgrade migration 0008 while LOCAL_ONLY projects or local_workspace records exist",
@@ -143,14 +149,8 @@ def test_populated_round_trip_and_refusal(tmp_path):
             with engine.begin() as conn:
                 assert MigrationContext.configure(conn).get_current_revision() == "0008"
                 assert TABLES <= set(sa.inspect(conn).get_table_names())
-                assert (
-                    conn.execute(
-                        sa.delete(type(row)).where(
-                            type(row).id.in_(["unbound", "host"])
-                        )
-                    ).rowcount
-                    == 1
-                )
+                assert conn.execute(sa.text(delete_sql)).rowcount == 1
+                del table_name
     finally:
         engine.dispose()
 
@@ -484,22 +484,37 @@ def test_local_only_registration_and_git_guards(authenticated):
 
     path = f"{PROJECTS}/{pid}"
     bp = {"existing_jenkinsfile_mode": "GENERATED", "stages": []}
+    _assert_conflict(
+        client.post(
+            f"{path}/test-connection",
+            headers=headers | {"Idempotency-Key": new_id()},
+            json={},
+        ),
+        "GIT_REPOSITORY_REQUIRED",
+    )
     for suffix, body in (
-        ("test-connection", {}),
         ("detect-stack", {"version_no": 1, "branch": "main"}),
         ("pipeline-blueprints/preview", bp),
         ("pipeline-blueprints", bp | {"expected_revision": 0}),
         ("runs", {"blueprint_id": new_id()}),
         ("runs", {"blueprint_id": new_id(), "branch": "main"}),
-        ("releases", {"environment_id": new_id(), "pipeline_run_id": new_id()}),
     ):
         _assert_conflict(
             client.post(
                 f"{path}/{suffix}",
                 headers=headers | {"Idempotency-Key": new_id()},
                 json=body,
-            )
+            ),
+            "SOURCE_SNAPSHOT_REQUIRED",
         )
+    assert (
+        client.post(
+            f"{path}/releases",
+            headers=headers | {"Idempotency-Key": new_id()},
+            json={"environment_id": new_id(), "pipeline_run_id": new_id()},
+        ).status_code
+        == 404
+    )
     for suffix in ("branches", "commits", "commits?branch=other"):
         _assert_conflict(client.get(f"{path}/{suffix}", headers=headers))
     for field, value in (
@@ -583,7 +598,8 @@ def test_attach_rechecks_version_after_repository_validation(
     project = _create_local(client, headers)
     path = PROJECTS + "/" + project["id"]
 
-    def archive(provider, repo):
+    def archive(ctx, provider, repo):
+        del ctx, provider, repo
         with app.state.sessions.begin() as db:
             db.get(Project, project["id"]).status = "ARCHIVED"
 

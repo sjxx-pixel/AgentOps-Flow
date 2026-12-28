@@ -52,69 +52,16 @@ class _ReviewTimedOutInTx(Exception):
     """Internal sentinel to roll back idempotency savepoint before atomic timeout settlement."""
 
 
-def _is_low_or_invalid_confidence(
-    judge_v2: Mapping[str, Any], min_confidence: Decimal
-) -> bool:
-    """Return True when non-ERROR Judge output has missing, non-finite, out-of-range, or low confidence (P2R-10)."""
-    if judge_v2.get("verdict") == "ERROR":
-        return False
-    conf = _dec(judge_v2.get("confidence"))
-    if conf is None or conf < Decimal("0") or conf > Decimal("1"):
-        return True
-    return conf < min_confidence
-
-
-def _redact_pending_cases(
-    pending_cases: list[dict[str, Any]], redactor: Any | None
-) -> list[dict[str, Any]]:
-    if redactor is None:
-        return [dict(item) for item in pending_cases]
-    cleaned: list[dict[str, Any]] = []
-    for item in pending_cases:
-        row = dict(item)
-        if isinstance(row.get("case_key"), str):
-            row["case_key"] = redactor.redact(row["case_key"])
-        cleaned.append(row)
-    return cleaned
-
-
-def _case_trigger_reasons(
-    case_result: EvalCaseResult, min_confidence: Decimal | None
-) -> list[str]:
-    case_reasons: list[str] = []
-    if (
-        case_result.derived_status == "UNKNOWN"
-        or case_result.judge_assessment_status == "UNKNOWN"
-    ):
-        case_reasons.append("UNKNOWN_REQUIRED_OUTCOME")
+def _case_unknown_reasons(case_result: EvalCaseResult) -> list[str]:
+    if case_result.derived_status == "UNKNOWN":
+        return ["UNKNOWN_REQUIRED_OUTCOME"]
     evidence = (
         case_result.evidence_json if isinstance(case_result.evidence_json, dict) else {}
     )
-    judge_v2 = evidence.get("aof_judge_v2")
-    if isinstance(judge_v2, dict):
-        if judge_v2.get("verdict") == "UNKNOWN" and "UNKNOWN_REQUIRED_OUTCOME" not in case_reasons:
-            case_reasons.append("UNKNOWN_REQUIRED_OUTCOME")
-        if min_confidence is not None and _is_low_or_invalid_confidence(judge_v2, min_confidence):
-            case_reasons.append("LOW_CONFIDENCE")
-    # Inspect all multi-trial Judge payloads so trial-level uncertainty is never lost (F17, P2R-10).
     for sample in evidence.get("aof_trials") or ():
-        if not isinstance(sample, dict):
-            continue
-        sj = sample.get("judge_v2")
-        if (
-            sample.get("derived_status") == "UNKNOWN"
-            or sample.get("judge_assessment_status") == "UNKNOWN"
-            or (isinstance(sj, dict) and sj.get("verdict") == "UNKNOWN")
-        ) and "UNKNOWN_REQUIRED_OUTCOME" not in case_reasons:
-            case_reasons.append("UNKNOWN_REQUIRED_OUTCOME")
-        if (
-            isinstance(sj, dict)
-            and min_confidence is not None
-            and _is_low_or_invalid_confidence(sj, min_confidence)
-            and "LOW_CONFIDENCE" not in case_reasons
-        ):
-            case_reasons.append("LOW_CONFIDENCE")
-    return case_reasons
+        if isinstance(sample, dict) and sample.get("derived_status") == "UNKNOWN":
+            return ["UNKNOWN_REQUIRED_OUTCOME"]
+    return []
 
 
 def _has_high_trial_variance(
@@ -131,7 +78,7 @@ def _has_high_trial_variance(
             continue
         metric_name = str(rule.get("metric", ""))
         defn = resolve_metric_definition(metric_name)
-        if defn is None or not defn.requires_judge_calibration:
+        if defn is None or not defn.requires_llm:
             continue
         stat = metrics_stats.get(metric_name)
         sd = _dec(stat.get("stddev")) if isinstance(stat, dict) else None
@@ -140,13 +87,75 @@ def _has_high_trial_variance(
     return False
 
 
-def _citation_uncertainty_reasons(case_result: EvalCaseResult) -> list[str]:
+def _policy_requires_citation_support(compiled_policy: CompiledGatePolicy) -> bool:
+    if compiled_policy.risk_tier == "HIGH_RISK_PRODUCTION":
+        return True
+    return any(
+        isinstance(r, Mapping)
+        and r.get("source") in ("EVAL", "BASELINE_DELTA")
+        and str(r.get("metric", "")) == "CitationSupportRate"
+        for r in compiled_policy.rules
+    )
+
+
+def _citation_uncertainty_reasons(
+    case_result: EvalCaseResult, compiled_policy: CompiledGatePolicy
+) -> list[str]:
+    if case_result.derived_status == "UNKNOWN":
+        return ["UNKNOWN_REQUIRED_OUTCOME"]
     if (
-        case_result.derived_status == "UNKNOWN"
-        or citation_report_outcome(case_result.citation_verification_json) == "UNVERIFIED"
+        _policy_requires_citation_support(compiled_policy)
+        and citation_report_outcome(case_result.citation_verification_json) == "UNVERIFIED"
     ):
         return ["UNKNOWN_REQUIRED_OUTCOME"]
     return []
+
+
+def _redact_pending_cases(
+    pending_cases: list[dict[str, Any]], redactor: Any | None
+) -> list[dict[str, Any]]:
+    if redactor is None:
+        return [dict(item) for item in pending_cases]
+    cleaned: list[dict[str, Any]] = []
+    for item in pending_cases:
+        row = dict(item)
+        if isinstance(row.get("case_key"), str):
+            row["case_key"] = redactor.redact(row["case_key"])
+        cleaned.append(row)
+    return cleaned
+
+
+def _case_review_reasons(
+    case_result: EvalCaseResult,
+    *,
+    is_critical: bool,
+    requires_authoritative_verification: bool,
+    evaluation_mode: str | None = None,
+    compiled_policy: CompiledGatePolicy,
+) -> list[str]:
+    reasons: list[str] = []
+    if compiled_policy.uses_llm_metrics:
+        reasons = _case_unknown_reasons(case_result)
+        if (
+            _policy_requires_citation_support(compiled_policy)
+            and citation_report_outcome(case_result.citation_verification_json) == "UNVERIFIED"
+            and "UNKNOWN_REQUIRED_OUTCOME" not in reasons
+        ):
+            reasons.append("UNKNOWN_REQUIRED_OUTCOME")
+    elif compiled_policy.uses_citations:
+        reasons = _citation_uncertainty_reasons(case_result, compiled_policy)
+    effective_status = case_result.derived_status or case_result.status
+    if (
+        (
+            requires_authoritative_verification
+            or is_critical
+            or evaluation_mode in ("HYBRID", "SEMANTIC_OR_HUMAN")
+        )
+        and effective_status == "UNKNOWN"
+        and "UNKNOWN_REQUIRED_OUTCOME" not in reasons
+    ):
+        reasons.append("UNKNOWN_REQUIRED_OUTCOME")
+    return reasons
 
 
 def evaluate_review_triggers(
@@ -160,25 +169,26 @@ def evaluate_review_triggers(
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Identify mandatory human review triggers inside GATE_EVALUATING.
 
-    Deterministic-only policies without Judge or citation-support rules NEVER trigger review;
-    citation-support policies inspect unverified citation uncertainty (UNKNOWN) without requiring
-    Judge calibration (P0-04).
+    Required cases (critical or requiring authoritative verification) whose derived status is
+    UNKNOWN always trigger review under any enabled policy. Non-required cases trigger review
+    only when the policy uses Judge or citation-support rules.
     """
     compiled_policy = compiled or compile_gate_policy(policy)
     if not compiled_policy.enabled or eval_run is None or eval_run.status != "COMPLETED":
         return [], []
-    if not compiled_policy.uses_judge and not compiled_policy.uses_citations:
-        return [], []
 
-    min_confidence = compiled_policy.min_confidence
     max_stddev = compiled_policy.max_trial_stddev
-
     reasons: list[str] = []
     pending_cases: list[dict[str, Any]] = []
 
     rows = db.execute(
         scoped(ctx, EvalCaseResult)
-        .add_columns(EvalCase.case_key)
+        .add_columns(
+            EvalCase.case_key,
+            EvalCase.is_critical,
+            EvalCase.requires_authoritative_verification,
+            EvalCase.evaluation_mode,
+        )
         .join(EvalCase, EvalCase.id == EvalCaseResult.case_id)
         .where(
             EvalCase.workspace_id == ctx.workspace_id,
@@ -187,11 +197,13 @@ def evaluate_review_triggers(
         .order_by(EvalCase.case_key)
     ).all()
 
-    for case_result, case_key in rows:
-        case_reasons = (
-            _case_trigger_reasons(case_result, min_confidence)
-            if compiled_policy.uses_judge
-            else _citation_uncertainty_reasons(case_result)
+    for case_result, case_key, is_critical, requires_auth, evaluation_mode in rows:
+        case_reasons = _case_review_reasons(
+            case_result,
+            is_critical=bool(is_critical),
+            requires_authoritative_verification=bool(requires_auth),
+            evaluation_mode=evaluation_mode,
+            compiled_policy=compiled_policy,
         )
         if not case_reasons:
             continue
@@ -203,12 +215,11 @@ def evaluate_review_triggers(
                 "case_key": redactor.redact(case_key) if redactor is not None else case_key,
                 "case_result_id": case_result.id,
                 "derived_status": case_result.derived_status or case_result.status,
-                "judge_assessment_status": case_result.judge_assessment_status,
                 "reasons": case_reasons,
             }
         )
 
-    if compiled_policy.uses_judge:
+    if compiled_policy.uses_llm_metrics:
         if _has_high_trial_variance(compiled_policy.rules, eval_run, max_stddev):
             reasons.append("HIGH_VARIANCE")
         if compiled_policy.requires_mandatory_human_review:
@@ -227,14 +238,44 @@ def resolve_review_triggers_for_decision(
     eval_disabled: bool = False,
     redactor=None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
-    """Resolve pending human review triggers with deterministic TEST-rule FAIL precedence."""
-    if eval_disabled or decision.verdict == "ERROR":
+    """Resolve pending human review triggers with deterministic TEST-rule FAIL and hard-ERROR precedence."""
+    if eval_disabled:
+        return [], []
+    if decision.verdict == "ERROR" and decision.error_classification not in (
+        "UNKNOWN_REQUIRED_OUTCOME",
+        "UNCOMPUTABLE_METRIC",
+    ):
         return [], []
     compiled = compile_gate_policy(policy)
     trigger_reasons, pending_cases = evaluate_review_triggers(
         db, ctx, policy=policy, eval_run=eval_run, redactor=redactor, compiled=compiled
     )
-    if trigger_reasons and decision.verdict == "FAIL":
+    if not trigger_reasons:
+        return [], []
+    if (
+        decision.verdict == "ERROR"
+        and decision.error_classification == "UNCOMPUTABLE_METRIC"
+    ):
+        run = db.scalar(
+            scoped(ctx, PipelineRun).where(PipelineRun.id == decision.pipeline_run_id)
+        )
+        if run is None or eval_run is None:
+            return [], []
+        _, post_review_delivery = evaluate_run_gate(
+            db,
+            ctx,
+            run,
+            policy,
+            False,
+            eval_run,
+            unknown_required_approved=("UNKNOWN_REQUIRED_OUTCOME" in trigger_reasons),
+            allow_short_circuit_bounds=True,
+            allow_optimistic_review_bounds=True,
+        )
+        if post_review_delivery != "SUCCEEDED":
+            return [], []
+        return trigger_reasons, pending_cases
+    if decision.verdict == "FAIL":
         test_failed = any(
             isinstance(item, dict)
             and item.get("id") in compiled.test_rule_ids
@@ -496,6 +537,9 @@ def adjudicate_gate_review(
             cause = "HUMAN_REVIEW_REJECTED"
         else:
             review.status = "APPROVED"
+            approved_unknown = "UNKNOWN_REQUIRED_OUTCOME" in (
+                review.trigger_reasons_json or []
+            )
             gate_decision, next_status = evaluate_run_gate(
                 db,
                 ctx,
@@ -505,6 +549,8 @@ def adjudicate_gate_review(
                 eval_run,
                 missing_report=(eval_run is None),
                 eval_disabled=False,
+                unknown_required_approved=approved_unknown,
+                allow_short_circuit_bounds=True,
             )
             db.add(gate_decision)
             cause = f"HUMAN_REVIEW_APPROVED:{gate_decision.verdict}"

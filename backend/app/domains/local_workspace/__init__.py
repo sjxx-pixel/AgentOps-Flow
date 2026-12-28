@@ -4,6 +4,7 @@ import hashlib
 import re
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import delete, select
@@ -11,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.adapters.protocols import RuntimeLaunchSpec
+from app.core.config import Settings
 from app.core.context import AccessContext
 from app.core.db import exec_rowcount, immediate_write_transaction, one, scoped
 from app.core.errors import ServiceError, forbidden, missing
@@ -29,7 +31,7 @@ from app.models import (
 )
 from app.models.base import new_id, utcnow
 from app.schemas import local_workspace as schemas
-from app.schemas.projects import ProjectCreate
+from app.schemas.projects import CaptureLocalSnapshotResponse, ProjectCreate
 
 from .ownership import (
     assert_no_directory_conflicts,
@@ -37,7 +39,8 @@ from .ownership import (
     extract_trusted_directory_identity,
     normalize_relative_path as normalize_relative_path,
 )
-from .reconciler import disconnected
+from .reconciler import disconnected, scrub_knowledge_command_payload
+from .runtime_logs import delete_runtime_logs, read_runtime_logs
 from .state_machine import TERMINAL
 from .state_machine import set_health as set_health
 from .state_machine import transition as transition
@@ -338,8 +341,9 @@ def _endpoint_url(lease: schemas.LeaseView) -> str:
 
 
 class LocalWorkspace:
-    def __init__(self, db: Session):
+    def __init__(self, db: Session, artifacts_root: Path | None = None):
         self.db = db
+        self.artifacts_root = artifacts_root
 
     def _lock_service_hierarchy(
         self,
@@ -1060,6 +1064,137 @@ class LocalWorkspace:
         )
         return self._save(ctx, command, "root.discover", schemas.HostCommandView)
 
+    def queue_knowledge_read(
+        self,
+        ctx: AccessContext,
+        *,
+        host_id: str,
+        root_id: str,
+        relative_path: str,
+        allowed_extensions: list[str],
+        max_depth: int,
+        query: str | None = None,
+        item_ids: list[str] | None = None,
+        offset: int = 0,
+        max_items: int = 50,
+        max_bytes: int = 512 * 1024,
+        max_item_bytes: int = 32 * 1024,
+        test_only: bool = False,
+        project_id: str | None = None,
+    ) -> schemas.HostCommandView:
+        """Enqueue a bounded read-only knowledge file read on a paired ONLINE host's AuthorizedRoot."""
+        require_operator(ctx)
+        host = self.get(ctx, DevelopmentHost, host_id)
+        if host.status != "ONLINE":
+            raise ServiceError(409, "HOST_OFFLINE", "Development host is not ONLINE")
+        root = self._root(ctx, root_id)
+        if root.host_id != host_id:
+            raise ServiceError(
+                422,
+                "AUTHORIZED_ROOT_HOST_MISMATCH",
+                "Authorized root does not belong to the specified host",
+            )
+        payload: dict[str, Any] = {
+            "opaque_root_key": root.opaque_root_key,
+            "mode": "knowledge_read",
+            "relative_path": normalize_relative_path(relative_path),
+            "allowed_extensions": list(allowed_extensions),
+            "max_depth": max(0, min(int(max_depth), 4)),
+            "query": query,
+            "item_ids": item_ids,
+            "offset": int(offset),
+            "max_items": int(max_items),
+            "max_bytes": int(max_bytes),
+            "max_item_bytes": int(max_item_bytes),
+            "test_only": bool(test_only),
+        }
+        if project_id:
+            payload["project_id"] = str(project_id)
+        command = self._command(ctx, "DISCOVER", root, payload)
+        return self._save(ctx, command, "root.knowledge_read", schemas.HostCommandView)
+
+    def scrub_knowledge_read_command(
+        self,
+        ctx: AccessContext,
+        *,
+        command_id: str,
+        reason: str,
+    ) -> None:
+        """Scrub unconsumed, timed-out, or failed knowledge_read command payloads (F-13)."""
+        cmd = self.db.scalar(
+            scoped(ctx, DevelopmentHostCommand)
+            .where(DevelopmentHostCommand.id == command_id)
+            .with_for_update()
+        )
+        if cmd is None or (cmd.payload_json or {}).get("mode") != "knowledge_read":
+            return
+        if cmd.status in {"PENDING", "CLAIMED"}:
+            cmd.status = "EXPIRED"
+            cmd.finished_at = utcnow()
+        scrub_knowledge_command_payload(cmd)
+        cmd.result_json = {"mode": "knowledge_read", "scrubbed": True, "reason": reason}
+        self.db.commit()
+
+    def consume_knowledge_read_result(
+        self,
+        ctx: AccessContext,
+        *,
+        command_id: str,
+        host_id: str,
+        root_id: str,
+    ) -> dict[str, Any]:
+        """Re-verify host/root authorization, validate mode=knowledge_read, and scrub retained result_json (F-13)."""
+        require_operator(ctx)
+        cmd = one(
+            self.db,
+            scoped(ctx, DevelopmentHostCommand)
+            .where(
+                DevelopmentHostCommand.id == command_id,
+                DevelopmentHostCommand.host_id == host_id,
+                DevelopmentHostCommand.target_type == "AUTHORIZED_ROOT",
+                DevelopmentHostCommand.target_id == root_id,
+            )
+            .with_for_update(),
+        )
+        try:
+            host = self.get(ctx, DevelopmentHost, host_id)
+            if host.status != "ONLINE":
+                raise ServiceError(409, "HOST_OFFLINE", "Development host is not ONLINE")
+            root = self._root(ctx, root_id)
+            if root.host_id != host_id:
+                raise ServiceError(
+                    422,
+                    "AUTHORIZED_ROOT_HOST_MISMATCH",
+                    "Authorized root does not belong to the specified host",
+                )
+            if cmd.status != "SUCCEEDED" or not isinstance(cmd.result_json, dict):
+                raise ServiceError(
+                    502,
+                    cmd.error_code or "HOST_COMPANION_READ_FAILED",
+                    f"Host Companion knowledge read did not succeed (status={cmd.status})",
+                )
+            payload = dict(cmd.result_json)
+            if payload.get("mode") != "knowledge_read" or payload.get("ok") is not True:
+                raise ServiceError(
+                    502,
+                    "INVALID_KNOWLEDGE_PAYLOAD",
+                    "Host Companion returned an unexpected command result mode",
+                )
+        except ServiceError as exc:
+            scrub_knowledge_command_payload(cmd)
+            cmd.result_json = {
+                "mode": "knowledge_read",
+                "scrubbed": True,
+                "reason": exc.code,
+            }
+            self.db.commit()
+            raise
+        # Scrub sensitive request parameters and file content immediately on consumption (F-13).
+        scrub_knowledge_command_payload(cmd)
+        cmd.result_json = {"mode": "knowledge_read", "consumed": True}
+        self.db.commit()
+        return payload
+
     def _create_binding_and_services(
         self,
         ctx: AccessContext,
@@ -1371,6 +1506,7 @@ class LocalWorkspace:
             self.db.flush()
             append(self.db, ctx, "service.delete", row.__tablename__, row.id)
             self.db.commit()
+        delete_runtime_logs(self.artifacts_root, ctx.workspace_id, runtime_ids)
 
     def delete_binding(self, ctx: AccessContext, binding_id: str) -> None:
         require_operator(ctx)
@@ -1402,6 +1538,199 @@ class LocalWorkspace:
             self.db.flush()
             append(self.db, ctx, "binding.delete", binding.__tablename__, binding.id)
             self.db.commit()
+        delete_runtime_logs(self.artifacts_root, ctx.workspace_id, runtime_ids)
+
+    def _resolve_snapshot_binding(
+        self,
+        ctx: AccessContext,
+        project_id: str,
+        binding_id: str | None,
+    ) -> tuple[LocalProjectBinding, DevelopmentHost, AuthorizedRoot]:
+        if binding_id is not None:
+            binding: LocalProjectBinding = one(
+                self.db,
+                scoped(ctx, LocalProjectBinding).where(
+                    LocalProjectBinding.id == binding_id,
+                    LocalProjectBinding.project_id == project_id,
+                ),
+            )
+            candidates = [binding]
+        else:
+            candidates = list(
+                self.db.scalars(
+                    scoped(ctx, LocalProjectBinding)
+                    .where(LocalProjectBinding.project_id == project_id)
+                    .order_by(
+                        LocalProjectBinding.created_at.desc(),
+                        LocalProjectBinding.id.desc(),
+                    )
+                )
+            )
+            if not candidates:
+                raise ServiceError(
+                    409,
+                    "LOCAL_BINDING_REQUIRED",
+                    "Project has no bound local directory for snapshot capture",
+                )
+        selected: tuple[LocalProjectBinding, DevelopmentHost, AuthorizedRoot] | None = None
+        fallback: tuple[LocalProjectBinding, DevelopmentHost, AuthorizedRoot] | None = None
+        for cand in candidates:
+            host = self.get(ctx, DevelopmentHost, cand.host_id)
+            root = self.get(ctx, AuthorizedRoot, cand.authorized_root_id)
+            if fallback is None:
+                fallback = (cand, host, root)
+            if host.status == "ONLINE" and root.revoked_at is None:
+                selected = (cand, host, root)
+                break
+        binding, host, root = selected or fallback  # type: ignore[misc]
+        if host.status != "ONLINE":
+            raise ServiceError(409, "HOST_OFFLINE", "Development host is not ONLINE")
+        if root.revoked_at is not None:
+            raise ServiceError(409, "ROOT_REVOKED", "Authorized Root was revoked")
+        if root.host_id != host.id:
+            raise ServiceError(
+                422,
+                "AUTHORIZED_ROOT_HOST_MISMATCH",
+                "Authorized root does not belong to the binding host",
+            )
+        return binding, host, root
+
+    def _enqueue_snapshot_command(
+        self,
+        ctx: AccessContext,
+        project_id: str,
+        *,
+        label: str | None,
+        binding_id: str | None,
+    ) -> CaptureLocalSnapshotResponse:
+        project = load_project(self.db, ctx, project_id, lock=True, shared=True)
+        if project.status == "ARCHIVED":
+            raise ServiceError(
+                409, "PROJECT_ARCHIVED", "Archived project cannot capture snapshots"
+            )
+        if project.provider is not None:
+            raise ServiceError(
+                409,
+                "ALREADY_GIT_BOUND",
+                "Git-bound projects run from Git commits; source snapshots are for LOCAL_ONLY projects",
+            )
+        binding, host, root = self._resolve_snapshot_binding(ctx, project_id, binding_id)
+        limits = Settings().snapshot_limits()
+        clean_label = label.strip()[:160] if isinstance(label, str) and label.strip() else None
+        payload: dict[str, Any] = {
+            "opaque_root_key": root.opaque_root_key,
+            "relative_path": normalize_relative_path(binding.relative_path),
+            "project_id": project.id,
+            "binding_id": binding.id,
+            "host_name": host.name,
+            "label": clean_label,
+            "max_compressed_bytes": limits.max_compressed_bytes,
+            "max_uncompressed_bytes": limits.max_uncompressed_bytes,
+            "max_files": limits.max_files,
+            "max_file_bytes": limits.max_file_bytes,
+            "chunk_size_bytes": limits.chunk_size_bytes,
+        }
+        if (
+            isinstance(binding.directory_identity_json, dict)
+            and isinstance(binding.directory_identity_json.get("self"), str)
+        ):
+            payload["expected_directory_self"] = binding.directory_identity_json["self"]
+        command = DevelopmentHostCommand(
+            workspace_id=ctx.workspace_id,
+            host_id=host.id,
+            command_type="SNAPSHOT",
+            target_type="AUTHORIZED_ROOT",
+            target_id=root.id,
+            client_run_token=new_id(),
+            payload_json=payload,
+            status="PENDING",
+            expires_at=utcnow() + timedelta(seconds=180),
+        )
+        self.db.add(command)
+        self.db.flush()
+        append(
+            self.db,
+            ctx,
+            "snapshot.capture_local",
+            command.__tablename__,
+            command.id,
+            {"project_id": project.id, "binding_id": binding.id},
+        )
+        return CaptureLocalSnapshotResponse(
+            command_id=command.id,
+            project_id=project.id,
+            binding_id=binding.id,
+            host_id=host.id,
+            client_run_token=command.client_run_token,
+            status=command.status,
+            expires_at=command.expires_at,
+        )
+
+    def capture_local_snapshot(
+        self,
+        ctx: AccessContext,
+        project_id: str,
+        *,
+        label: str | None = None,
+        binding_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> CaptureLocalSnapshotResponse:
+        """Queue an aof-hostd SNAPSHOT command to capture and chunk-upload a bound local folder."""
+        require_operator(ctx)
+        if not idempotency_key:
+            with immediate_write_transaction(self.db):
+                response = self._enqueue_snapshot_command(
+                    ctx, project_id, label=label, binding_id=binding_id
+                )
+                self.db.commit()
+            return response
+
+        operation = "POST /projects/{id}/snapshots/capture-local"
+
+        def accept() -> Acceptance:
+            res = self._enqueue_snapshot_command(
+                ctx, project_id, label=label, binding_id=binding_id
+            )
+            return Acceptance(res.command_id, 202, res.model_dump(mode="json"))
+
+        with immediate_write_transaction(self.db):
+            result = IdempotencyService(self.db).execute(
+                ctx,
+                operation,
+                idempotency_key,
+                operation.replace("{id}", project_id),
+                {"binding_id": binding_id, "label": label},
+                {},
+                accept,
+            )
+            self.db.commit()
+        return CaptureLocalSnapshotResponse.model_validate(result.body)
+
+    def _project_knowledge_command_ids(
+        self, ctx: AccessContext, project_id: str
+    ) -> tuple[list[str], list[str]]:
+        """Find active and terminal knowledge_read or SNAPSHOT commands scoped to a project."""
+        rows = list(
+            self.db.scalars(
+                scoped(ctx, DevelopmentHostCommand).where(
+                    DevelopmentHostCommand.command_type.in_(("DISCOVER", "SNAPSHOT")),
+                    DevelopmentHostCommand.target_type == "AUTHORIZED_ROOT",
+                )
+            )
+        )
+        active: list[str] = []
+        terminal: list[str] = []
+        for cmd in rows:
+            payload = cmd.payload_json if isinstance(cmd.payload_json, dict) else {}
+            if payload.get("project_id") != project_id:
+                continue
+            if cmd.command_type == "DISCOVER" and payload.get("mode") != "knowledge_read":
+                continue
+            if cmd.status in {"PENDING", "CLAIMED"}:
+                active.append(cmd.id)
+            else:
+                terminal.append(cmd.id)
+        return active, terminal
 
     def project_deletion_info(
         self, ctx: AccessContext, project_id: str
@@ -1479,6 +1808,9 @@ class LocalWorkspace:
             if runtime_ids
             else []
         )
+        active_kb_cmds, terminal_kb_cmds = self._project_knowledge_command_ids(ctx, project_id)
+        active_commands.extend(active_kb_cmds)
+        terminal_command_ids.extend(terminal_kb_cmds)
         blockers: list[dict[str, Any]] = []
         if active_runtimes:
             blockers.append(
@@ -1578,7 +1910,22 @@ class LocalWorkspace:
             else []
         )
         runtime_ids = self._assert_services_inactive(ctx, service_ids)
+        active_kb_cmds, terminal_kb_cmds = self._project_knowledge_command_ids(ctx, project_id)
+        if active_kb_cmds:
+            raise ServiceError(
+                409,
+                "ACTIVE_HOST_COMMAND",
+                "Wait for active knowledge read host companion commands to finish",
+            )
         cmds_deleted = self._delete_terminal_runtime_commands(ctx, runtime_ids)
+        if terminal_kb_cmds:
+            cmds_deleted += exec_rowcount(
+                self.db,
+                delete(DevelopmentHostCommand).where(
+                    DevelopmentHostCommand.workspace_id == ctx.workspace_id,
+                    DevelopmentHostCommand.id.in_(terminal_kb_cmds),
+                ),
+            )
         runtimes_deleted = 0
         if service_ids:
             runtimes_deleted = exec_rowcount(
@@ -1635,6 +1982,35 @@ class LocalWorkspace:
         )
         lease_view = schemas.LeaseView.model_validate(lease) if lease else None
         return self._enrich_runtime_view(row, lease_view, configured_port)
+
+    def cleanup_runtime_logs(
+        self, ctx: AccessContext, runtime_ids: list[str]
+    ) -> None:
+        """Delete persisted bounded runtime log files post-commit."""
+        delete_runtime_logs(self.artifacts_root, ctx.workspace_id, runtime_ids)
+
+    def runtime_logs(
+        self,
+        ctx: AccessContext,
+        runtime_id: str,
+        artifacts_root: Path,
+        *,
+        redactor: Any = None,
+        cursor: int | None = None,
+        tail: int | None = None,
+        limit: int = 200,
+    ) -> schemas.RuntimeLogsView:
+        row = self.get(ctx, DevelopmentRuntime, runtime_id)
+        return read_runtime_logs(
+            artifacts_root,
+            ctx,
+            row.id,
+            status=row.status,
+            redactor=redactor,
+            cursor=cursor,
+            tail=tail,
+            limit=limit,
+        )
 
     def start_service(
         self,

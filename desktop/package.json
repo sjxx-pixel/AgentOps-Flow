@@ -1,0 +1,16 @@
+{
+  "name": "agentopsflow-desktop",
+  "private": true,
+  "version": "1.9.0",
+  "scripts": {
+    "build:frontend": "npm --prefix ../frontend run build",
+    "build:sidecar": "powershell -ExecutionPolicy Bypass -File ./sidecar/build_sidecar.ps1",
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "build:installer": "npm run build:sidecar && tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0"
+  }
+}

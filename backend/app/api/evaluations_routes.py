@@ -5,30 +5,54 @@ from fastapi import APIRouter, Depends, Header, Request, Response
 from app.core.errors import ServiceError
 from app.api.deps import Context, Database
 from app.api.routes import PageNum, PageSize
-from app.api.runs_routes import Key
 from app.adapters.eval import decode
-from app.adapters.protocols import EvalBinding
-from app.domains.evaluations import calibrations as cals, datasets as ds, executions as execs, runs
-from app.domains.projects import require_operator
+from app.adapters.llm import ModelConfig
+from app.adapters.llm.candidate_adapter import build_candidate_generator
+from app.adapters.protocols import EvalBinding, SealedSecret
+from app.domains.evaluations import (
+    candidates as cands,
+    datasets as ds,
+    egress as eval_egress,
+    executions as execs,
+    playbooks as pbs,
+    runs,
+)
+from app.domains.projects import Projects, require_operator
 from app.domains.pipelines.runs import load_run, scoped
 from app.domains.pipelines.journal import redactor_for
-from app.models import EvalCallRecord, EvalDataset, EvalDatasetVersion, EvalRun, PipelineRun
+from app.models import (
+    Credential,
+    DiagnosticReport,
+    EvalDataset,
+    EvalDatasetVersion,
+    EvalRun,
+    PipelineRun,
+    Workspace,
+)
+from app.project_context import read_project_context
 from app.schemas.evaluations import (
-    CreateJudgeCalibrationInput,
-    EvalCallRecordView,
+    CandidateEditRequest,
+    CandidateReviewRequest,
     EvalCaseResultView,
     EvalExecutionView,
     EvalRunView,
-    InvalidateCalibrationInput,
+    EvaluationCandidateView,
+    GenerateCandidatesRequest,
+    GenerateCandidatesResponse,
+    ImportLangfuseTracesRequest,
     IssueExecutionRequest,
     IssuedExecutionView,
-    JudgeCalibrationView,
     NewDataset,
-    Promotion,
+    PlaybookView,
+    PublishApprovedRequest,
     Review,
+    StageCandidatesResponse,
+    StageFromDiagnosticRequest,
+    StageFromFailureRequest,
+    TestGenerationRunView,
     VersionImport,
 )
-from app.schemas.governance import Page
+from app.schemas.governance import ModelSettings, Page
 
 router = APIRouter(prefix="/api/v1")
 
@@ -101,7 +125,14 @@ def import_eval(request: Request, raw: Body, ctx: Context, db: Database,
             str(dataset_version_id or UUID(header["dataset_version_id"])),trial_index if trial_index is not None else header["trial_index"])
     except (ValueError,KeyError,TypeError,AttributeError,RecursionError):
         raise ds.invalid("Invalid evaluation binding") from None
-    row = runs.import_report(db,ctx,raw,binding,redactor_for(request.app.state,ctx))
+    row = runs.import_report(
+        db,
+        ctx,
+        raw,
+        binding,
+        redactor_for(request.app.state, ctx),
+        observability=getattr(request.app.state, "observability", None),
+    )
     db.commit()
     if row.failure_reason == "EGRESS_DENIED":
         raise ds.invalid("EGRESS_DENIED")
@@ -136,11 +167,6 @@ def cases(id: UUID,ctx: Context,db: Database,status: str | None=None,review_stat
 @router.patch("/eval-runs/{id}/cases/{case_id}", response_model=EvalCaseResultView)
 def review(id: UUID,case_id: UUID,data: Review,ctx: Context,db: Database):
     return runs.review(db,ctx,str(id),str(case_id),data)
-
-
-@router.post("/eval-runs/{id}/promote-failures",status_code=201)
-def promote(id: UUID,data: Promotion,ctx: Context,db: Database,key: Key=None):
-    return runs.promote(db,ctx,str(id),data,key)
 
 
 @router.post("/eval-executions", status_code=201, response_model=IssuedExecutionView)
@@ -266,86 +292,273 @@ def submit_attested_eval(
             redactor_for(request.app.state, ctx),
             verifier_keys=getattr(request.app.state, "eval_verifier_keys", None),
             artifact_store=artifact_store,
+            observability=getattr(request.app.state, "observability", None),
         )
         db.commit()
     return run_view(db, ctx, row)
 
 
-@router.get("/eval-runs/{id}/call-records", response_model=Page[EvalCallRecordView])
-def eval_call_records(
-    id: UUID,
-    ctx: Context,
-    db: Database,
-    page: PageNum = 1,
-    page_size: PageSize = 50,
-):
-    runs.load_eval(db, ctx, str(id))
-    query = (
-        scoped(ctx, EvalCallRecord)
-        .where(EvalCallRecord.eval_run_id == str(id))
-        .order_by(EvalCallRecord.trial_index, EvalCallRecord.sequence_no, EvalCallRecord.id)
-    )
-    return ds.page_rows(
-        db,
-        query,
-        page,
-        page_size,
-        convert=lambda row: EvalCallRecordView.model_validate(row),
-    )
-
-
-@router.get("/projects/{id}/judge-calibrations", response_model=Page[JudgeCalibrationView])
-def list_calibrations(
-    id: UUID,
-    ctx: Context,
-    db: Database,
-    page: PageNum = 1,
-    page_size: PageSize = 50,
-):
-    return cals.list_judge_calibrations(
-        db,
-        ctx,
-        str(id),
-        page,
-        page_size,
-        lambda row: JudgeCalibrationView.model_validate(row),
-    )
-
-
-@router.post("/projects/{id}/judge-calibrations", status_code=201, response_model=JudgeCalibrationView)
-def create_calibration(
-    id: UUID,
-    data: CreateJudgeCalibrationInput,
-    ctx: Context,
-    db: Database,
-):
-    row = cals.create_judge_calibration(db, ctx, str(id), data)
-    db.commit()
-    return JudgeCalibrationView.model_validate(row)
-
-
-@router.get("/judge-calibrations/{id}", response_model=JudgeCalibrationView)
-def get_calibration(id: UUID, ctx: Context, db: Database):
-    return JudgeCalibrationView.model_validate(
-        cals.load_judge_calibration(db, ctx, str(id))
-    )
-
-
-@router.post("/judge-calibrations/{id}/invalidate", response_model=JudgeCalibrationView)
-def invalidate_calibration(
-    id: UUID,
+def _resolve_candidate_llm_adapter(
     request: Request,
-    data: InvalidateCalibrationInput,
+    db: Database,
+    ctx: Context,
+    profile_id: str | None,
+    *,
+    max_tokens: int | None = None,
+    timeout_seconds: int | None = None,
+):
+    workspace = db.get(Workspace, ctx.workspace_id)
+    settings = ModelSettings.model_validate(
+        (workspace.model_settings_json if workspace else None) or {}
+    )
+    profile = None
+    selected_id = profile_id if profile_id is not None else settings.default_profile_id
+    if selected_id:
+        profile = settings.by_id.get(selected_id)
+    elif settings.profiles:
+        profile = settings.profiles[0]
+    if profile is None:
+        return None, False
+    token: str | None = None
+    if profile.credential_id:
+        cred = ds.one(
+            db,
+            scoped(ctx, Credential).where(
+                Credential.id == str(profile.credential_id),
+                Credential.kind.in_(("model", "llm")),
+            ),
+        )
+        token = (
+            request.app.state.secrets.open(
+                ctx, str(cred.id), SealedSecret(cred.ciphertext, cred.key_version)
+            )
+            .get_secret_value()
+            .decode("ascii")
+        )
+    cfg = ModelConfig(
+        endpoint=profile.endpoint,
+        model=profile.model,
+        credential_id=str(profile.credential_id) if profile.credential_id else None,
+        token=token,
+        protocol=profile.protocol,
+        supports_json_mode=profile.supports_json_mode,
+        is_local=bool(profile.is_local),
+        vendor=profile.vendor,
+        thinking_mode=profile.thinking_mode,
+    )
+    adapter = build_candidate_generator(
+        request.app.state.llm,
+        cfg,
+        redactor_for(request.app.state, ctx),
+        max_tokens=max_tokens,
+        timeout_seconds=timeout_seconds,
+    )
+    return adapter, bool(profile.is_local)
+
+
+@router.get("/playbooks", response_model=list[PlaybookView])
+def list_playbooks(ctx: Context):
+    return [PlaybookView.model_validate(p.summary()) for p in pbs.list_playbooks()]
+
+
+@router.get("/playbooks/{playbook_id}/{version}", response_model=PlaybookView)
+def get_playbook(playbook_id: str, version: str, ctx: Context):
+    return PlaybookView.model_validate(pbs.load_playbook(playbook_id, version).summary())
+
+
+@router.post(
+    "/datasets/{id}/generate-candidates",
+    status_code=201,
+    response_model=GenerateCandidatesResponse,
+)
+def generate_dataset_candidates(
+    id: UUID,
+    data: GenerateCandidatesRequest,
+    request: Request,
     ctx: Context,
     db: Database,
 ):
-    row = cals.invalidate_judge_calibration(
+    require_operator(ctx)
+    target_ds = ds.dataset(db, ctx, str(id))
+    projects_svc = Projects(db, request.app.state.git, request.app.state.project_detector)
+    pctx = read_project_context(
+        db, request.app.state, ctx, target_ds.project_id, projects_svc, consumer_role="test_design"
+    )
+    llm_adapter = None
+    dest_local = False
+    if data.producer == "NATIVE_LLM":
+        llm_adapter, dest_local = _resolve_candidate_llm_adapter(
+            request,
+            db,
+            ctx,
+            data.model_profile_id,
+            max_tokens=data.max_tokens,
+            timeout_seconds=data.timeout_seconds,
+        )
+    snap_ids = [str(s) for s in data.knowledge_snapshot_ids]
+    if data.runtime_knowledge_snapshot_id:
+        snap_ids.append(str(data.runtime_knowledge_snapshot_id))
+    for ctx_snap in pctx.projection.knowledge_snapshots:
+        if ctx_snap.snapshot_id not in snap_ids:
+            snap_ids.append(ctx_snap.snapshot_id)
+    note_ids = [n.note_id for n in pctx.projection.approved_notes]
+    dataset_ids = [target_ds.id]
+    dataset_version_ids: list[str] = []
+    if data.source_eval_run_id:
+        src_run = runs.load_eval(db, ctx, str(data.source_eval_run_id))
+        dataset_version_ids.append(src_run.dataset_version_id)
+        src_ver = db.get(EvalDatasetVersion, src_run.dataset_version_id)
+        if src_ver is not None and src_ver.dataset_id not in dataset_ids:
+            dataset_ids.append(src_ver.dataset_id)
+        for src_snap in (
+            src_run.reference_knowledge_snapshot_id,
+            src_run.runtime_knowledge_snapshot_id,
+        ):
+            if src_snap and src_snap not in snap_ids:
+                snap_ids.append(src_snap)
+    egress = eval_egress.evaluate_transitive_egress(
+        db,
+        ctx,
+        project_id=target_ds.project_id,
+        project_status=pctx.projection.identity.status,
+        stack_commit_sha=pctx.projection.stack.commit_sha,
+        has_bindings=bool(pctx.projection.local_bindings),
+        missing_binding_digest=any(
+            b.discovery_digest is None for b in pctx.projection.local_bindings
+        ),
+        dataset_ids=dataset_ids,
+        dataset_version_ids=dataset_version_ids or None,
+        knowledge_snapshot_ids=snap_ids or None,
+        note_ids=note_ids or None,
+        destination_is_local=dest_local,
+        require_provenance=False,
+    )
+    run_view, cand_views, rejected_views = cands.generate_candidates(
         db,
         ctx,
         str(id),
-        data.reason,
-        data.version_no,
-        redactor=redactor_for(request.app.state, ctx),
+        data,
+        context_projection=pctx.projection.model_dump(mode="json"),
+        context_sha256=pctx.provenance.digest_sha256,
+        egress_summary=egress.model_dump(mode="json"),
+        llm_generator=llm_adapter,
     )
-    db.commit()
-    return JudgeCalibrationView.model_validate(row)
+    return GenerateCandidatesResponse(
+        generation_run=run_view,
+        candidates=cand_views,
+        rejected=rejected_views,
+    )
+
+
+@router.get("/datasets/{id}/generation-runs", response_model=list[TestGenerationRunView])
+def list_dataset_generation_runs(id: UUID, ctx: Context, db: Database):
+    return cands.list_generation_runs(db, ctx, str(id))
+
+
+@router.get("/datasets/{id}/candidates", response_model=list[EvaluationCandidateView])
+def list_dataset_candidates(
+    id: UUID,
+    ctx: Context,
+    db: Database,
+    approval_status: str | None = None,
+):
+    return cands.list_candidates(db, ctx, str(id), approval_status=approval_status)
+
+
+@router.post(
+    "/datasets/{id}/candidates/stage-from-diagnostic",
+    status_code=201,
+    response_model=StageCandidatesResponse,
+)
+def stage_candidates_from_diagnostic(
+    id: UUID,
+    data: StageFromDiagnosticRequest,
+    ctx: Context,
+    db: Database,
+):
+    require_operator(ctx)
+    diag = ds.one(
+        db,
+        scoped(ctx, DiagnosticReport).where(
+            DiagnosticReport.id == str(data.diagnostic_report_id)
+        ),
+    )
+    run = load_run(db, ctx, diag.pipeline_run_id)
+    return cands.stage_from_diagnostic_cases(
+        db,
+        ctx,
+        str(id),
+        diagnostic_report_id=diag.id,
+        diagnostic_project_id=run.project_id,
+        suggested_cases=diag.suggested_cases_json or [],
+    )
+
+
+@router.post(
+    "/datasets/{id}/candidates/stage-from-failure",
+    status_code=201,
+    response_model=StageCandidatesResponse,
+)
+def stage_candidates_from_failure(
+    id: UUID,
+    data: StageFromFailureRequest,
+    ctx: Context,
+    db: Database,
+):
+    return cands.stage_from_eval_failure(
+        db,
+        ctx,
+        str(id),
+        eval_run_id=str(data.eval_run_id),
+        case_result_ids=[str(cid) for cid in data.case_result_ids],
+    )
+
+
+@router.post(
+    "/datasets/{id}/candidates/import-langfuse-traces",
+    status_code=201,
+    response_model=StageCandidatesResponse,
+)
+def import_langfuse_traces_route(
+    id: UUID,
+    data: ImportLangfuseTracesRequest,
+    request: Request,
+    ctx: Context,
+    db: Database,
+):
+    return cands.import_langfuse_traces(
+        db, ctx, str(id), data, observability=request.app.state.observability
+    )
+
+
+@router.patch("/candidates/{candidate_id}", response_model=EvaluationCandidateView)
+def update_candidate(
+    candidate_id: UUID,
+    data: CandidateEditRequest,
+    ctx: Context,
+    db: Database,
+):
+    return cands.edit_candidate(db, ctx, str(candidate_id), data)
+
+
+@router.post("/candidates/{candidate_id}/review", response_model=EvaluationCandidateView)
+def review_candidate(
+    candidate_id: UUID,
+    data: CandidateReviewRequest,
+    ctx: Context,
+    db: Database,
+):
+    return cands.review_candidate(db, ctx, str(candidate_id), data)
+
+
+@router.post("/datasets/{id}/publish-approved", status_code=201)
+def publish_approved(
+    id: UUID,
+    data: PublishApprovedRequest,
+    response: Response,
+    ctx: Context,
+    db: Database,
+):
+    row, created = cands.publish_approved_candidates(db, ctx, str(id), data)
+    response.status_code = 201 if created else 200
+    return row

@@ -1,10 +1,20 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { ArrowRight, Boxes, LockKeyhole, ShieldCheck, UserRound } from 'lucide-vue-next'
+import { ArrowRight, Boxes, KeyRound, LockKeyhole, ShieldCheck, UserRound } from 'lucide-vue-next'
 import FlowIllustration from '../components/FlowIllustration.vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ApiError, useApi } from '../api'
 import { useAction } from '../async'
+import {
+  desktopBootstrapSessionDetailed,
+  desktopEnsureHostdReady,
+  getDesktopAutoLogin,
+  getSavedLoginUsername,
+  isDesktopRuntime,
+  saveLoginUsername,
+  setDesktopAutoLogin,
+  setDesktopPasswordlessSession,
+} from '../desktop'
 import { t } from '../i18n'
 import { useSession } from '../session'
 import Failure from '../components/Failure.vue'
@@ -13,11 +23,17 @@ const api = useApi()
 const session = useSession()
 const router = useRouter()
 const route = useRoute()
+const inDesktop = isDesktopRuntime()
+const savedLogin = getSavedLoginUsername()
 const workspace = ref('')
-const subject = ref('')
+const subject = ref(savedLogin.username)
 const password = ref('')
+const rememberUsername = ref(savedLogin.remember)
+const desktopAutoLogin = ref(getDesktopAutoLogin())
+const passwordlessNote = ref('')
 const bootstrap = useAction()
 const login = useAction()
+const passwordless = useAction()
 const subjectInput = ref<HTMLInputElement>()
 const workspaceInput = ref<HTMLInputElement>()
 const loadWorkspace = () => bootstrap.run(async () => {
@@ -28,18 +44,83 @@ const loadWorkspace = () => bootstrap.run(async () => {
     else workspaceInput.value?.focus()
   }
 })
-onMounted(loadWorkspace)
+function nextDestination() {
+  const next = route.query.next
+  return typeof next === 'string' && /^\/(?!\/)/.test(next) ? next : '/'
+}
+onMounted(async () => {
+  if (inDesktop && getDesktopAutoLogin() && sessionStorage.getItem('aof.desktop.manual_signout') !== '1') {
+    const auto = await desktopBootstrapSessionDetailed()
+    if (auto.ok) {
+      setDesktopPasswordlessSession(true)
+      session.start(auto.session.access_token, auto.session.workspace_id, auto.session.expires_at)
+      await router.replace(nextDestination())
+      return
+    }
+    if (auto.reason === 'CUSTOM_PASSWORD_ACTIVE') {
+      setDesktopAutoLogin(false)
+      desktopAutoLogin.value = false
+    } else if (auto.reason === 'RATE_LIMITED') {
+      passwordlessNote.value = t('Too many sign-in attempts. Please wait a moment and try again.')
+    } else if (auto.reason === 'TRANSPORT_ERROR') {
+      passwordlessNote.value = auto.message
+        ? `${t('Desktop sign-in bridge failed')}: ${auto.message}`
+        : t('Desktop sign-in bridge failed. Please try again or sign in with password.')
+    }
+  }
+  await loadWorkspace()
+})
 function submit() {
   return login.run(async () => {
+    passwordlessNote.value = ''
     if (!workspace.value.trim()) throw new ApiError(0, 'WORKSPACE_REQUIRED', '')
+    const targetWorkspace = workspace.value.trim()
     const grant = await api.json<{ access_token: string; expires_at: string }>('/auth/login', {
-      method: 'POST', public: true, workspace: workspace.value.trim(),
+      method: 'POST', public: true, workspace: targetWorkspace,
       body: { subject: subject.value.trim(), password: password.value },
     })
-    session.start(grant.access_token, workspace.value.trim(), grant.expires_at)
+    saveLoginUsername(rememberUsername.value, subject.value)
+    if (inDesktop) {
+      setDesktopAutoLogin(desktopAutoLogin.value)
+      setDesktopPasswordlessSession(false)
+    }
+    session.start(grant.access_token, targetWorkspace, grant.expires_at)
+    sessionStorage.removeItem('aof.desktop.manual_signout')
     password.value = ''
-    const next = route.query.next
-    await router.replace(typeof next === 'string' && /^\/(?!\/)/.test(next) ? next : '/')
+    if (inDesktop) {
+      void desktopEnsureHostdReady({
+        accessToken: grant.access_token,
+        workspaceId: targetWorkspace,
+      })
+    }
+    await router.replace(nextDestination())
+  })
+}
+function quickPasswordlessSignIn() {
+  return passwordless.run(async () => {
+    passwordlessNote.value = ''
+    const auto = await desktopBootstrapSessionDetailed()
+    if (!auto.ok) {
+      if (auto.reason === 'CUSTOM_PASSWORD_ACTIVE') {
+        setDesktopAutoLogin(false)
+        desktopAutoLogin.value = false
+        passwordlessNote.value = t('Custom password is active on this device. Please sign in with your username and password.')
+      } else if (auto.reason === 'RATE_LIMITED') {
+        passwordlessNote.value = t('Too many sign-in attempts. Please wait a moment and try again.')
+      } else {
+        passwordlessNote.value = auto.message
+          ? `${t('Desktop sign-in bridge failed')}: ${auto.message}`
+          : t('Desktop sign-in bridge failed. Please try again or sign in with password.')
+      }
+      return
+    }
+    if (rememberUsername.value) saveLoginUsername(true, subject.value.trim() || 'admin')
+    else saveLoginUsername(false, '')
+    setDesktopAutoLogin(desktopAutoLogin.value)
+    setDesktopPasswordlessSession(true)
+    session.start(auto.session.access_token, auto.session.workspace_id, auto.session.expires_at)
+    sessionStorage.removeItem('aof.desktop.manual_signout')
+    await router.replace(nextDestination())
   })
 }
 </script>
@@ -74,8 +155,30 @@ function submit() {
           <el-input v-model="password" name="password" type="password" autocomplete="current-password" required show-password
             :disabled="login.busy.value" :prefix-icon="LockKeyhole" :placeholder="t('Enter password')" />
         </label>
+        <div class="login-options">
+          <el-checkbox v-model="rememberUsername" data-testid="remember-username-checkbox">
+            {{ t('Remember username') }}
+          </el-checkbox>
+          <el-checkbox v-if="inDesktop" v-model="desktopAutoLogin" data-testid="desktop-auto-login-checkbox">
+            {{ t('Auto sign-in on this PC') }}
+          </el-checkbox>
+        </div>
+        <div v-if="passwordlessNote" class="bootstrap-warning" role="status" data-testid="desktop-passwordless-note">
+          {{ passwordlessNote }}
+        </div>
         <el-button native-type="submit" type="primary" :loading="login.busy.value">
           {{ t('Sign In') }}<ArrowRight v-if="!login.busy.value" :size="17" />
+        </el-button>
+        <el-button
+          v-if="inDesktop"
+          type="default"
+          class="passwordless-btn"
+          data-testid="desktop-passwordless-btn"
+          :loading="passwordless.busy.value"
+          :disabled="login.busy.value"
+          @click="quickPasswordlessSignIn"
+        >
+          <KeyRound v-if="!passwordless.busy.value" :size="15" />{{ t('Quick Passwordless Sign-In (This PC)') }}
         </el-button>
         <p class="session-note"><ShieldCheck :size="15" />{{ t('Sign-in details stay in this tab.') }}</p>
       </form>
@@ -121,8 +224,11 @@ function submit() {
 
 .flow-caption {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   align-items: center;
-  gap: 18px;
+  gap: 8px 18px;
+  padding-inline: 16px;
   color: #536b9f;
   font-size: 14px;
   font-weight: 550;
@@ -151,6 +257,9 @@ function submit() {
 .login-form :deep(.el-input__prefix-inner svg) { width: 17px; height: 17px; color: var(--muted); }
 .login-form :deep(.el-input__prefix .el-icon) { font-size: 17px; margin-right: 11px; }
 .login-form .el-button--primary:not(.is-link) { margin-top: 6px; min-height: 46px; font-size: 15px; width: 100%; }
+.login-options { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+.login-options :deep(.el-checkbox) { height: auto; margin-right: 0; }
+.passwordless-btn { width: 100%; min-height: 42px; margin-left: 0 !important; gap: 7px; }
 .login-form .session-note { display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 12px; color: var(--muted); }
 .bootstrap-warning { border-radius: 8px; padding: 9px 13px; color: var(--warning); font-size: 13px; background: var(--warning-bg); }
 .bootstrap-warning .el-button { font-size: inherit; margin-left: 6px; }

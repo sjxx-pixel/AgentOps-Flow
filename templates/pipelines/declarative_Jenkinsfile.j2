@@ -1,20 +1,18 @@
 {#
 Render with StrictUndefined. `stages` is a mapping of enabled stage IDs to
 configurations with `timeout_minutes` (positive integer, default 10) and `script`
-(shell text). `checkout` uses the validated `repository_url`. CI mode is the
-default. Pass `trusted_cd=true` only for the platform-owned CD job, with scripts
-from trusted definitions. The required `gate` script verifies the Control Plane's
-scheduled and authorized Release, including approval and mutex ownership. The
-optional `manual_approval` script verifies persisted approval. The caller selects
-rollback jobs separately from deployment jobs and supplies a pinned image to the
-CD scripts.
-`build_image` requires a script using an isolated builder.
+(shell text). `checkout` uses either the validated `repository_url` (Git mode:
+local mount, HTTPS/allowlisted HTTP with optional custom CA, or SSH with
+known_hosts) or `AOF_SOURCE_MODE=SNAPSHOT` (fetching a verified Source Snapshot
+via `/opt/aof/aof_snapshot_fetch.py`). CI mode is the default. Pass
+`trusted_cd=true` only for the platform-owned CD job, with scripts from trusted
+definitions.
 #}
 {% macro groovy(value) -%}
 '{{ value | replace('\\', '\\\\') | replace("'", "\\'") | replace('\r', '\\r') | replace('\n', '\\n') }}'
 {%- endmacro %}
 {% set cd = trusted_cd | default(false) %}
-{% set eval_params = ['AOF_EVAL_CONCURRENCY', 'AOF_EVAL_TRIALS', 'AOF_EVAL_CACHE_ENABLED', 'AOF_EVAL_CACHE_HIT', 'AOF_EVAL_AGGREGATION_POLICY'] %}
+{% set eval_params = ['AOF_EVAL_CONCURRENCY', 'AOF_EVAL_TRIALS', 'AOF_EVAL_CACHE_ENABLED', 'AOF_EVAL_CACHE_HIT', 'AOF_EVAL_AGGREGATION_POLICY', 'AOF_EVAL_ENGINES_PLAN_B64'] %}
 {% set ci_stages = ['checkout', 'dependency_setup', 'lint', 'unit_tests', 'integration_tests', 'eval', 'build_image'] %}
 {% set cd_stages = ['gate', 'deploy_test', 'smoke', 'manual_approval', 'deploy', 'health_check', 'rollback'] %}
 pipeline {
@@ -28,15 +26,24 @@ pipeline {
         timestamps()
     }
     parameters {
+{% if not cd %}
+        string(name: 'AOF_SOURCE_MODE', defaultValue: 'GIT', trim: true)
+        string(name: 'AOF_SOURCE_SNAPSHOT_ID', defaultValue: '', trim: true)
+        string(name: 'AOF_WORKSPACE_ID', defaultValue: '', trim: true)
+        password(name: 'AOF_SNAPSHOT_FETCH_TOKEN', defaultValue: '', description: 'One-time source snapshot fetch token')
+{% endif %}
 {% if not cd and 'eval' in stages %}
 {% for key in eval_params %}
         string(name: '{{ key }}', defaultValue: '', trim: true)
 {% endfor %}
 {% endif %}
 {% if 'eval' in stages and stages.eval.bound_dataset | default(false) %}
-{% for key in ['AOF_DATASET_VERSION_ID','AOF_DATASET_JSONL_B64','AOF_DATASET_DELIVERY_MODE','AOF_EXECUTION_ID','AOF_DATASET_INPUT_SHA256','AOF_WORKSPACE_ID','AOF_ALLOW_EXTERNAL_LLM','AOF_PIPELINE_RUN_ID','AOF_TRIAL_INDEX','AOF_EVAL_LLM_CONFIG_B64'] %}
+{% for key in ['AOF_DATASET_VERSION_ID','AOF_DATASET_JSONL_B64','AOF_DATASET_DELIVERY_MODE','AOF_EXECUTION_ID','AOF_DATASET_INPUT_SHA256','AOF_ALLOW_EXTERNAL_LLM','AOF_PIPELINE_RUN_ID','AOF_TRIAL_INDEX','AOF_EVAL_LLM_CONFIG_B64'] %}
         string(name: '{{ key }}', defaultValue: '', trim: true)
 {% endfor %}
+{% if cd %}
+        string(name: 'AOF_WORKSPACE_ID', defaultValue: '', trim: true)
+{% endif %}
         password(name: 'AOF_EXECUTION_FETCH_TOKEN', defaultValue: '', description: 'One-time dataset input fetch token')
 {% endif %}
         string(name: 'CLIENT_RUN_TOKEN', defaultValue: '', trim: true)
@@ -67,16 +74,31 @@ pipeline {
                 deleteDir()
                 sh '''{% raw %}#!/bin/sh
 set -eu
+umask 077
 : "${CLIENT_RUN_TOKEN:?The Control Plane must supply CLIENT_RUN_TOKEN}"
 : "${GIT_COMMIT_SHA:?A full commit SHA is required}"
-: "${GIT_BRANCH:?A branch is required}"
 case "$GIT_COMMIT_SHA" in *[!0-9a-f]*) exit 2 ;; esac
+if [ "${AOF_SOURCE_MODE:-GIT}" = "SNAPSHOT" ]; then
+    [ "${#GIT_COMMIT_SHA}" -eq 64 ] || exit 2
+    : "${AOF_SOURCE_SNAPSHOT_ID:?A source snapshot ID is required}"
+    : "${AOF_WORKSPACE_ID:?A workspace ID is required}"
+    : "${AOF_SNAPSHOT_FETCH_TOKEN:?A snapshot fetch token is required}"
+    python3 /opt/aof/aof_snapshot_fetch.py \
+        --workspace-id "$AOF_WORKSPACE_ID" \
+        --snapshot-id "$AOF_SOURCE_SNAPSHOT_ID" \
+        --expected-sha256 "$GIT_COMMIT_SHA" \
+        --dest .
+    exit 0
+fi
+: "${GIT_BRANCH:?A branch is required}"
 case "${#GIT_COMMIT_SHA}" in
     40) git init --object-format=sha1 ;;
     64) git init --object-format=sha256 ;;
     *) exit 2 ;;
 esac
 git check-ref-format "refs/heads/$GIT_BRANCH"
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "$tmp_dir" .aof-git-known-hosts .aof-git-ca.pem' EXIT
 case "$AOF_REPOSITORY_URL" in
 {% endraw %}{% if local_verification | default(false) %}    file:///mnt/demo-repos/*|/mnt/demo-repos/*|file:///mnt/remediation-repos/*|/mnt/remediation-repos/*)
         case "$GIT_BRANCH" in aof-remediation/*) ;; *) exit 2 ;; esac
@@ -85,13 +107,23 @@ case "$AOF_REPOSITORY_URL" in
         path="${AOF_REPOSITORY_URL#file://}"
         repository=$(realpath -e "$path")
         [ "$repository" = "$path" ] || exit 2
-        git -c safe.directory="$repository" fetch --no-tags -- "$repository" "refs/heads/$GIT_BRANCH"
+        git -c safe.directory="$repository" -c core.hooksPath=/dev/null -c core.symlinks=false -c protocol.ext.allow=never fetch --no-tags -- "$repository" "refs/heads/$GIT_BRANCH"
         ;;
-    https://*)
+    https://*|http://*)
+        proto="${AOF_REPOSITORY_URL%%://*}"
+        ca_bundle=""
+        if [ -f .aof-git-ca.pem ]; then
+            ca_bundle="$tmp_dir/ca-bundle.crt"
+            if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
+                cat /etc/ssl/certs/ca-certificates.crt .aof-git-ca.pem >"$ca_bundle"
+            else
+                cat .aof-git-ca.pem >"$ca_bundle"
+            fi
+            rm -f .aof-git-ca.pem
+        fi
+        askpass=""
         if [ -n "${AOF_GIT_PASS:-}" ]; then
-            askpass="$(mktemp)"
-            chmod 0700 "$askpass"
-            trap 'rm -f "$askpass"' EXIT
+            askpass="$tmp_dir/askpass"
             cat >"$askpass" <<'AOF_ASKPASS_EOF'
 #!/bin/sh
 case "$1" in
@@ -99,21 +131,38 @@ case "$1" in
     *) printf '%s\n' "$AOF_GIT_PASS" ;;
 esac
 AOF_ASKPASS_EOF
-            GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$askpass" git fetch --no-tags -- "$AOF_REPOSITORY_URL" "refs/heads/$GIT_BRANCH"
-            rm -f "$askpass"
-            trap - EXIT
-        else
-            GIT_TERMINAL_PROMPT=0 git fetch --no-tags -- "$AOF_REPOSITORY_URL" "refs/heads/$GIT_BRANCH"
+            chmod 0700 "$askpass"
         fi
+        unset GIT_ASKPASS GIT_SSL_CAINFO
+        if [ -n "$askpass" ]; then export GIT_ASKPASS="$askpass"; fi
+        if [ -n "$ca_bundle" ]; then export GIT_SSL_CAINFO="$ca_bundle"; fi
+        GIT_ALLOW_PROTOCOL="$proto" \
+        GIT_TERMINAL_PROMPT=0 \
+        git -c core.hooksPath=/dev/null -c core.symlinks=false -c http.followRedirects=false -c protocol.ext.allow=never -c transfer.fsckObjects=true -c fetch.fsckObjects=true fetch --no-tags -- "$AOF_REPOSITORY_URL" "refs/heads/$GIT_BRANCH"
+        unset GIT_ASKPASS GIT_SSL_CAINFO
+        ;;
+    ssh://*)
+        [ -f .aof-git-known-hosts ] || { echo 'Missing SSH known_hosts' >&2; exit 2; }
+        : "${AOF_GIT_SSH_KEY_B64:?Missing SSH private key}"
+        cp .aof-git-known-hosts "$tmp_dir/known_hosts"
+        rm -f .aof-git-known-hosts
+        chmod 0600 "$tmp_dir/known_hosts"
+        printf '%s' "$AOF_GIT_SSH_KEY_B64" | base64 -d >"$tmp_dir/id_key"
+        printf '\n' >>"$tmp_dir/id_key"
+        chmod 0600 "$tmp_dir/id_key"
+        GIT_ALLOW_PROTOCOL=ssh \
+        GIT_TERMINAL_PROMPT=0 \
+        GIT_SSH_COMMAND="ssh -i '$tmp_dir/id_key' -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$tmp_dir/known_hosts' -o IdentitiesOnly=yes -o ForwardAgent=no -o PermitLocalCommand=no -o ProxyCommand=none -o ConnectTimeout=15" \
+        git -c core.hooksPath=/dev/null -c core.symlinks=false -c protocol.ext.allow=never -c transfer.fsckObjects=true -c fetch.fsckObjects=true fetch --no-tags -- "$AOF_REPOSITORY_URL" "refs/heads/$GIT_BRANCH"
         ;;
     *) echo 'Unsupported repository location' >&2; exit 2 ;;
 esac
-git merge-base --is-ancestor "$GIT_COMMIT_SHA" FETCH_HEAD
-git checkout --detach "$GIT_COMMIT_SHA"
+git -c core.hooksPath=/dev/null -c core.symlinks=false merge-base --is-ancestor "$GIT_COMMIT_SHA" FETCH_HEAD
+git -c core.hooksPath=/dev/null -c core.symlinks=false checkout --detach "$GIT_COMMIT_SHA"
 {% endraw %}'''
 {% else %}
 {% if stage == 'eval' and stages.eval.bound_dataset | default(false) %}
-                sh 'rm -f -- .aof_dataset.jsonl eval_report.json && if [ "${AOF_DATASET_DELIVERY_MODE:-INLINE}" = "ARTIFACT" ]; then AOF_DATASET_INPUTS_PATH=.aof_dataset.jsonl python3 /opt/aof/protected_eval_runner.py; else printf %s "$AOF_DATASET_JSONL_B64" | base64 -d > .aof_dataset.jsonl; fi'
+                sh 'rm -f -- .aof_dataset.jsonl eval_report.json && if [ "${AOF_DATASET_DELIVERY_MODE:-INLINE}" = "ARTIFACT" ]; then AOF_DATASET_INPUTS_PATH=.aof_dataset.jsonl python3 /opt/aof/aof_eval_runner.py --fetch-inputs-only; else printf %s "$AOF_DATASET_JSONL_B64" | base64 -d > .aof_dataset.jsonl; fi'
 {% endif %}
                 sh {{ groovy(stages[stage].script) }}
 {% endif %}
