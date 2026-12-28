@@ -33,6 +33,9 @@ from app.domains.evaluations.metric_registry import (
 PINNED_DEEPEVAL_VERSION = "2.6.5"
 _UNIT = Decimal("0.000001")
 _ALLOWED_CONFIG_KEYS = frozenset({"judge_profile_id", "target_profile_id", "threshold"})
+_ALLOWED_SKIP_REASONS = frozenset(
+    {"REFUSAL_CASE_NOT_APPLICABLE", "CONTEXTLESS_REFUSAL_NOT_APPLICABLE"}
+)
 
 DEEPEVAL_METRIC_ALIASES: dict[str, str] = {
     "Faithfulness": "Faithfulness",
@@ -74,7 +77,7 @@ def _canonical_deepeval_metric(raw_name: str) -> str:
 def _parse_deepeval_case(
     row: Mapping[str, Any],
     expected_hashes: Mapping[str, str],
-) -> tuple[NormalizedEngineCaseResult, bool]:
+) -> tuple[NormalizedEngineCaseResult, bool, set[str]]:
     key = row.get("case_key")
     if not isinstance(key, str) or key not in expected_hashes:
         raise EvalIngestionError("ENGINE_SCHEMA_MISMATCH", f"Unexpected DeepEval case_key: {key!r}")
@@ -86,6 +89,7 @@ def _parse_deepeval_case(
         raise EvalIngestionError("ENGINE_SCHEMA_MISMATCH", f"Missing DeepEval metrics_data for '{key}'")
 
     measured: dict[str, Decimal | None] = {}
+    skipped_metrics: set[str] = set()
     errors: list[str] = []
     failed = False
     for entry in metrics:
@@ -97,12 +101,27 @@ def _parse_deepeval_case(
         validate_metric_ownership({"deepeval": [canonical_name]})
         score = _quantize_score(entry.get("score"), canonical_name)
         measured[canonical_name] = score
+        if (
+            entry.get("skipped") is True
+            and entry.get("skip_reason") in _ALLOWED_SKIP_REASONS
+            and score is None
+            and not entry.get("error")
+        ):
+            skipped_metrics.add(canonical_name)
+            continue
         if entry.get("error") or score is None:
             errors.append(str(entry.get("error") or f"Uncomputable metric {canonical_name}"))
         elif entry.get("success") is False:
             failed = True
 
-    status = "ERROR" if errors else ("FAIL" if failed else "PASS")
+    if errors:
+        status = "ERROR"
+    elif len(skipped_metrics) == len(measured):
+        status = "SKIPPED"
+    elif failed:
+        status = "FAIL"
+    else:
+        status = "PASS"
     reason = "; ".join(errors) or ("Metric threshold missed" if failed else None)
     return (
         NormalizedEngineCaseResult(
@@ -113,6 +132,7 @@ def _parse_deepeval_case(
             external_trace_id=row.get("external_trace_id") if isinstance(row.get("external_trace_id"), str) else None,
         ),
         status == "ERROR",
+        skipped_metrics,
     )
 
 
@@ -199,25 +219,31 @@ class DeepEvalProvider:
         cases: list[NormalizedEngineCaseResult] = []
         seen: set[str] = set()
         buckets: dict[str, list[Decimal | None]] = {}
+        skipped_counts: dict[str, int] = {}
         has_error = False
         for row in raw_results:
             if not isinstance(row, Mapping):
                 raise EvalIngestionError("ENGINE_SCHEMA_MISMATCH", "Malformed DeepEval result row")
-            norm_case, case_errored = _parse_deepeval_case(row, expected_hashes)
+            norm_case, case_errored, skipped_names = _parse_deepeval_case(row, expected_hashes)
             if norm_case.case_key in seen:
                 raise EvalIngestionError("ENGINE_SCHEMA_MISMATCH", f"Duplicate case '{norm_case.case_key}'")
             seen.add(norm_case.case_key)
             has_error = has_error or case_errored
             cases.append(norm_case)
             for name, score in norm_case.metric_scores.items():
-                buckets.setdefault(name, []).append(score)
+                if name in skipped_names:
+                    buckets.setdefault(name, [])
+                    skipped_counts[name] = skipped_counts.get(name, 0) + 1
+                else:
+                    buckets.setdefault(name, []).append(score)
 
         if not has_error and seen != set(expected_hashes.keys()):
             raise EvalIngestionError("ENGINE_SCHEMA_MISMATCH", "Incomplete DeepEval case coverage")
 
         run_metrics: dict[str, Decimal | None] = {}
         for name, values in buckets.items():
-            if len(values) == len(cases) and None not in values:
+            total_seen = len(values) + skipped_counts.get(name, 0)
+            if total_seen == len(cases) and values and None not in values:
                 non_null = [v for v in values if v is not None]
                 run_metrics[name] = (
                     sum(non_null, Decimal("0")) / Decimal(len(non_null))

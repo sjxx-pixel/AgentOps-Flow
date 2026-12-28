@@ -1865,7 +1865,7 @@ def test_multitrial_attested_semantic_judge_and_unattested_wire_v2_and_failure_t
     from app.domains.evaluations.metric_registry import METRIC_REGISTRY_VERSION
     from types import SimpleNamespace
 
-    assert METRIC_REGISTRY_VERSION == "registry-v3"
+    assert METRIC_REGISTRY_VERSION == "registry-v4"
 
     # Multi-trial attested run with per-trial AuthoritativeSemanticCorrectness -> PASS & consistent score.
     member = SimpleNamespace(

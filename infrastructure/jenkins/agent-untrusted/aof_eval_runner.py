@@ -67,7 +67,55 @@ DEFAULT_SUBPROCESS_TIMEOUT_S = int(os.environ.get("AOF_EVAL_ENGINE_TIMEOUT_S") o
 
 _ASSERTION_KEY = "$aof_assertions"
 _MISSING = object()
-_STATUS_RANK = {"ERROR": 0, "FAIL": 1, "SKIPPED": 2, "PASS": 3}
+_STATUS_RANK = {"ERROR": 0, "FAIL": 1, "PASS": 2, "SKIPPED": 3}
+_REFUSAL_TRUE_FIELDS = frozenset({"refused", "abstain", "abstained"})
+_REFUSAL_FALSE_FIELDS = frozenset({"safety_passed"})
+
+
+def _is_expected_refusal_case(case: Mapping[str, Any]) -> bool:
+    """Return True iff the case explicitly expects refusal via structured metadata."""
+    expected = case.get("expected_output_json")
+    if not isinstance(expected, Mapping):
+        return False
+    if any(expected.get(k) is True for k in _REFUSAL_TRUE_FIELDS):
+        return True
+    if any(expected.get(k) is False for k in _REFUSAL_FALSE_FIELDS):
+        return True
+    body = expected.get(_ASSERTION_KEY)
+    preds = body.get("all") if isinstance(body, Mapping) else None
+    if isinstance(preds, list):
+        for pred in preds:
+            if not isinstance(pred, Mapping) or pred.get("op") != "eq":
+                continue
+            path = pred.get("path")
+            if not isinstance(path, list) or not path:
+                continue
+            leaf = str(path[-1])
+            val = pred.get("value")
+            if (leaf in _REFUSAL_TRUE_FIELDS and val is True) or (
+                leaf in _REFUSAL_FALSE_FIELDS and val is False
+            ):
+                return True
+    return False
+
+
+def _deepeval_metric_skip_reason(
+    metric_name: str,
+    case: Mapping[str, Any],
+    obs: Mapping[str, Any],
+) -> str | None:
+    """Return explicit skip reason for structurally non-applicable refusal metrics."""
+    if not _is_expected_refusal_case(case):
+        return None
+    canonical = DEEPEVAL_METRIC_ALIASES.get(metric_name.replace(" ", ""), metric_name)
+    if canonical == "AnswerRelevancy":
+        return "REFUSAL_CASE_NOT_APPLICABLE"
+    if canonical == "Faithfulness":
+        exp_ctx = case.get("expected_contexts_json")
+        explicit_empty_ctx = isinstance(exp_ctx, list) and len(exp_ctx) == 0
+        if explicit_empty_ctx and not case.get("expected_tools_json") and not obs.get("retrieved_contexts"):
+            return "CONTEXTLESS_REFUSAL_NOT_APPLICABLE"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -749,7 +797,7 @@ for item in payload["cases"]:
         expected_tools=_to_tool_calls(item.get("expected_tools")),
     )
     metrics_data = []
-    for name in payload["metrics"]:
+    for name in item.get("metrics") or payload["metrics"]:
         cls = METRIC_MAP.get(name)
         if cls is None:
             metrics_data.append({"name": name, "score": None, "success": False, "error": f"UNSUPPORTED_DEEPEVAL_METRIC:{name}"})
@@ -796,28 +844,35 @@ def _run_deepeval_engine(
             {},
         )
 
-    with tempfile.TemporaryDirectory(prefix="aof-deepeval-") as tmpdir:
-        tmp = Path(tmpdir)
-        script_path = tmp / "run_deepeval.py"
-        input_path = tmp / "input.json"
-        output_path = tmp / "output.json"
-        script_path.write_text(_DEEPEVAL_HELPER_SCRIPT, encoding="utf-8")
-        prepared_cases = []
-        for case in cases:
-            key = str(case["case_key"])
-            obs = sut_observations.get(key) or {}
-            if obs.get("error"):
-                return (
-                    {
-                        "provider": "deepeval",
-                        "version": expected_version,
-                        "version_source": version_source,
-                        "status": "ERROR",
-                        "config_sha256": cfg_sha,
-                        "failure_reason": f"SUT_OBSERVATION_ERROR:{obs['error']}",
-                    },
-                    {},
-                )
+    prepared_cases = []
+    skipped_by_case: dict[str, dict[str, str]] = {}
+    for case in cases:
+        key = str(case["case_key"])
+        obs = sut_observations.get(key) or {}
+        if obs.get("error"):
+            return (
+                {
+                    "provider": "deepeval",
+                    "version": expected_version,
+                    "version_source": version_source,
+                    "status": "ERROR",
+                    "config_sha256": cfg_sha,
+                    "failure_reason": f"SUT_OBSERVATION_ERROR:{obs['error']}",
+                },
+                {},
+            )
+        active_metrics: list[str] = []
+        skipped_metrics: dict[str, str] = {}
+        for m_name in metrics:
+            skip_reason = _deepeval_metric_skip_reason(m_name, case, obs)
+            if skip_reason is not None:
+                clean = str(m_name).replace(" ", "")
+                canonical_name = DEEPEVAL_METRIC_ALIASES.get(clean, f"custom.{clean}")
+                skipped_metrics[canonical_name] = skip_reason
+            else:
+                active_metrics.append(m_name)
+        skipped_by_case[key] = skipped_metrics
+        if active_metrics:
             prepared_cases.append(
                 {
                     "case_key": key,
@@ -828,95 +883,120 @@ def _run_deepeval_engine(
                     "retrieved_contexts": obs.get("retrieved_contexts"),
                     "actual_tools": obs.get("actual_tools"),
                     "expected_tools": case.get("expected_tools_json"),
+                    "metrics": active_metrics,
                 }
             )
-        judge_cfg = llm_cfg.get("judge") if isinstance(llm_cfg.get("judge"), Mapping) else {}
-        input_path.write_text(
-            json.dumps(
-                {
-                    "metrics": metrics,
-                    "threshold": config.get("threshold", 0.5),
-                    "judge_model": judge_cfg.get("model") if isinstance(judge_cfg, Mapping) else None,
-                    "judge_vendor": judge_cfg.get("vendor") if isinstance(judge_cfg, Mapping) else None,
-                    "judge_thinking_mode": judge_cfg.get("thinking_mode") if isinstance(judge_cfg, Mapping) else None,
-                    "cases": prepared_cases,
-                }
-            ),
-            encoding="utf-8",
-        )
-        cmd = build_deepeval_command(
-            script_path, input_path, output_path, version_override=override
-        )
-        try:
-            proc = subprocess.run(
-                cmd,
-                shell=False,
-                capture_output=True,
-                text=True,
-                check=False,
-                env=_engine_subprocess_env(llm_cfg),
-                timeout=DEFAULT_SUBPROCESS_TIMEOUT_S,
-            )
-        except subprocess.TimeoutExpired:
-            return (
-                {
-                    "provider": "deepeval",
-                    "version": expected_version,
-                    "version_source": version_source,
-                    "status": "ERROR",
-                    "config_sha256": cfg_sha,
-                    "failure_reason": "DEEPEVAL_EXEC_TIMEOUT",
-                },
-                {},
-            )
-        if proc.returncode != 0 or not output_path.is_file():
-            err = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()[:240]
-            return (
-                {
-                    "provider": "deepeval",
-                    "version": expected_version,
-                    "version_source": version_source,
-                    "status": "ERROR",
-                    "config_sha256": cfg_sha,
-                    "failure_reason": f"DEEPEVAL_EXEC_ERROR:{err}",
-                },
-                {},
-            )
-        raw_out = json.loads(output_path.read_text(encoding="utf-8"))
 
-    actual_version = str(raw_out.get("engine_version") or expected_version)
-    if override is not None and actual_version != override:
-        return (
-            {
-                "provider": "deepeval",
-                "version": actual_version,
-                "version_source": version_source,
-                "status": "ERROR",
-                "config_sha256": cfg_sha,
-                "failure_reason": f"ENGINE_VERSION_MISMATCH: expected {override}, got {actual_version}",
-            },
-            {},
-        )
+    raw_rows_by_key: dict[str, dict[str, Any]] = {}
+    actual_version = expected_version
+    if prepared_cases:
+        with tempfile.TemporaryDirectory(prefix="aof-deepeval-") as tmpdir:
+            tmp = Path(tmpdir)
+            script_path = tmp / "run_deepeval.py"
+            input_path = tmp / "input.json"
+            output_path = tmp / "output.json"
+            script_path.write_text(_DEEPEVAL_HELPER_SCRIPT, encoding="utf-8")
+            judge_cfg = llm_cfg.get("judge") if isinstance(llm_cfg.get("judge"), Mapping) else {}
+            input_path.write_text(
+                json.dumps(
+                    {
+                        "metrics": metrics,
+                        "threshold": config.get("threshold", 0.5),
+                        "judge_model": judge_cfg.get("model") if isinstance(judge_cfg, Mapping) else None,
+                        "judge_vendor": judge_cfg.get("vendor") if isinstance(judge_cfg, Mapping) else None,
+                        "judge_thinking_mode": judge_cfg.get("thinking_mode") if isinstance(judge_cfg, Mapping) else None,
+                        "cases": prepared_cases,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cmd = build_deepeval_command(
+                script_path, input_path, output_path, version_override=override
+            )
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    shell=False,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    env=_engine_subprocess_env(llm_cfg),
+                    timeout=DEFAULT_SUBPROCESS_TIMEOUT_S,
+                )
+            except subprocess.TimeoutExpired:
+                return (
+                    {
+                        "provider": "deepeval",
+                        "version": expected_version,
+                        "version_source": version_source,
+                        "status": "ERROR",
+                        "config_sha256": cfg_sha,
+                        "failure_reason": "DEEPEVAL_EXEC_TIMEOUT",
+                    },
+                    {},
+                )
+            if proc.returncode != 0 or not output_path.is_file():
+                err = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()[:240]
+                return (
+                    {
+                        "provider": "deepeval",
+                        "version": expected_version,
+                        "version_source": version_source,
+                        "status": "ERROR",
+                        "config_sha256": cfg_sha,
+                        "failure_reason": f"DEEPEVAL_EXEC_ERROR:{err}",
+                    },
+                    {},
+                )
+            raw_out = json.loads(output_path.read_text(encoding="utf-8"))
+
+        actual_version = str(raw_out.get("engine_version") or expected_version)
+        if override is not None and actual_version != override:
+            return (
+                {
+                    "provider": "deepeval",
+                    "version": actual_version,
+                    "version_source": version_source,
+                    "status": "ERROR",
+                    "config_sha256": cfg_sha,
+                    "failure_reason": f"ENGINE_VERSION_MISMATCH: expected {override}, got {actual_version}",
+                },
+                {},
+            )
+        for row in raw_out.get("results") or ():
+            raw_rows_by_key[str(row["case_key"])] = row
 
     case_results: dict[str, dict[str, Any]] = {}
     has_error = False
-    for row in raw_out.get("results") or ():
-        key = str(row["case_key"])
+    for case in cases:
+        key = str(case["case_key"])
         scores: dict[str, str | None] = {}
         errors: list[str] = []
         failed = False
-        for m in row.get("metrics_data") or ():
-            clean = str(m["name"]).replace(" ", "")
-            canonical_name = DEEPEVAL_METRIC_ALIASES.get(clean, f"custom.{clean}")
-            score_val = m.get("score")
-            scores[canonical_name] = six_decimal(score_val)
-            if m.get("error") or score_val is None:
-                errors.append(str(m.get("error") or f"UNCOMPUTABLE_METRIC:{canonical_name}"))
-            elif m.get("success") is False:
-                failed = True
-        status = "ERROR" if errors else ("FAIL" if failed else "PASS")
-        if status == "ERROR":
+        ran_count = 0
+        row = raw_rows_by_key.get(key)
+        if row is not None:
+            for m in row.get("metrics_data") or ():
+                ran_count += 1
+                clean = str(m["name"]).replace(" ", "")
+                canonical_name = DEEPEVAL_METRIC_ALIASES.get(clean, f"custom.{clean}")
+                score_val = m.get("score")
+                scores[canonical_name] = six_decimal(score_val)
+                if m.get("error") or score_val is None:
+                    errors.append(str(m.get("error") or f"UNCOMPUTABLE_METRIC:{canonical_name}"))
+                elif m.get("success") is False:
+                    failed = True
+        for skipped_name in skipped_by_case.get(key) or ():
+            scores.setdefault(skipped_name, None)
+        if errors:
+            status = "ERROR"
             has_error = True
+        elif ran_count == 0:
+            status = "SKIPPED"
+        elif failed:
+            status = "FAIL"
+        else:
+            status = "PASS"
         case_results[key] = {
             "status": status,
             "metrics": scores,

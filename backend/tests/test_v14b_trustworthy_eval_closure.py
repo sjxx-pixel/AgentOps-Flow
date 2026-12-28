@@ -176,7 +176,7 @@ def test_recompute_resources_honest_null_and_overflow_rejection():
 
 def test_removed_calibration_call_records_and_promote_routes_return_404(authenticated):
     _app, client, headers = authenticated
-    assert METRIC_REGISTRY_VERSION == "registry-v3"
+    assert METRIC_REGISTRY_VERSION == "registry-v4"
     proj = client.post(
         "/api/v1/projects",
         headers=headers,

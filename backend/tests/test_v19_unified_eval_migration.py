@@ -314,7 +314,7 @@ def test_eval_engine_and_stage_config_contracts():
 
 
 def test_metric_registry_ownership_and_policy_helpers():
-    assert METRIC_REGISTRY_VERSION == "registry-v3"
+    assert METRIC_REGISTRY_VERSION == "registry-v4"
     assert metric_owner_engine("ExactMatch") == "deterministic"
     assert metric_owner_engine("Recall@5") == "deterministic"
     assert metric_owner_engine("Faithfulness") == "deepeval"

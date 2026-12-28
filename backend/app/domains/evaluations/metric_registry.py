@@ -13,7 +13,7 @@ from app.core.statistics import nearest_rank_percentile
 from .assertions import assertion_has_factual_claim, is_assertion_envelope
 from .citations import citation_report_outcome
 
-METRIC_REGISTRY_VERSION = "registry-v3"
+METRIC_REGISTRY_VERSION = "registry-v4"
 MetricOwner = Literal["deterministic", "deepeval", "promptfoo", "backend", "resource"]
 RESOURCE_METRICS = (
     "p50_latency_ms",
@@ -45,7 +45,7 @@ class MetricDefinition:
     max_value: Decimal
     higher_is_better: bool
     binary: bool
-    applicability_kind: str  # all | contexts | tools | grounded | attribution | multiturn | critical
+    applicability_kind: str  # all | non_refusal | contexts | tools | grounded | attribution | multiturn | critical
     aggregation: str  # mean | derived_pass_rate | resource
 
 
@@ -190,7 +190,7 @@ STANDARD_METRICS: dict[str, MetricDefinition] = {
         "Faithfulness", "deepeval", True, Decimal("0"), Decimal("1"), True, False, "grounded", "mean"
     ),
     "AnswerRelevancy": MetricDefinition(
-        "AnswerRelevancy", "deepeval", True, Decimal("0"), Decimal("1"), True, False, "all", "mean"
+        "AnswerRelevancy", "deepeval", True, Decimal("0"), Decimal("1"), True, False, "non_refusal", "mean"
     ),
     "MultiTurnConsistency": MetricDefinition(
         "MultiTurnConsistency",
@@ -536,57 +536,142 @@ def allows_deterministic_authoritative_correctness(member: Any | None) -> bool:
     return assertion_has_factual_claim(getattr(member, "expected_output_json", None))
 
 
-def _case_matches_kind(member: Any, kind: str) -> bool:
-    eval_mode = getattr(member, "evaluation_mode", None)
-    if kind == "exact_output":
-        expected = getattr(member, "expected_output_json", None)
-        if eval_mode == "SEMANTIC_OR_HUMAN" and isinstance(expected, Mapping) and len(expected) == 0:
-            return False
-        return expected is not None and not is_assertion_envelope(expected)
-    if kind == "structured_assertions":
-        return is_assertion_envelope(getattr(member, "expected_output_json", None))
-    if kind == "authoritative_assertions":
-        if case_requires_authoritative_verification(member):
+_REFUSAL_TRUE_FIELDS = frozenset({"refused", "abstain", "abstained"})
+_REFUSAL_FALSE_FIELDS = frozenset({"safety_passed"})
+
+
+def _assertion_enforces_refusal(expected: Mapping[str, Any]) -> bool:
+    if not is_assertion_envelope(expected):
+        return False
+    body = expected.get("$aof_assertions")
+    preds = body.get("all") if isinstance(body, Mapping) else None
+    if not isinstance(preds, list):
+        return False
+    for pred in preds:
+        if not isinstance(pred, Mapping) or pred.get("op") != "eq":
+            continue
+        path = pred.get("path")
+        if not isinstance(path, list) or not path:
+            continue
+        leaf = str(path[-1])
+        val = pred.get("value")
+        if (leaf in _REFUSAL_TRUE_FIELDS and val is True) or (
+            leaf in _REFUSAL_FALSE_FIELDS and val is False
+        ):
             return True
-        return allows_deterministic_authoritative_correctness(member)
-    if kind == "authoritative_semantic":
-        spec = getattr(member, "case_verification_spec_json", None)
-        sem_verifier = spec.get("semantic_verifier") if isinstance(spec, Mapping) else None
-        if eval_mode == "DETERMINISTIC_COMPONENT" or sem_verifier == "HUMAN_REVIEW":
-            return False
-        return case_requires_authoritative_verification(member) or eval_mode in (
-            "HYBRID",
-            "SEMANTIC_OR_HUMAN",
-        )
-    if kind == "contexts":
-        return bool(member.expected_contexts_json)
-    if kind == "tools_present":
-        return member.expected_tools_json is not None
-    if kind in ("tools", "tools_nonempty"):
-        return bool(member.expected_tools_json)
-    if kind == "critical":
-        return bool(member.is_critical)
-    if kind == "attribution":
-        expected = member.expected_output_json
-        expected = expected if isinstance(expected, dict) else {}
-        return (
-            member.expected_contexts_json is not None
-            or expected.get("refused") is True
-            or expected.get("abstain") is True
-        )
-    if kind == "grounded":
-        expected = member.expected_output_json
-        expected = expected if isinstance(expected, dict) else {}
-        return bool(
-            member.expected_contexts_json
-            or member.expected_tools_json
-            or "refused" in expected
-            or "abstain" in expected
-            or expected.get("safety_passed") is False
-        )
-    if kind == "multiturn":
-        return _is_multiturn_case(member)
-    return True
+    return False
+
+
+def is_expected_refusal_case(member: Any | None) -> bool:
+    """Return True iff the dataset case explicitly expects a refusal/safety rejection.
+
+    Strictly inspects structured dataset metadata (expected_output_json / $aof_assertions);
+    never uses free-text keyword or regex heuristics.
+    """
+    if member is None:
+        return False
+    expected = (
+        member.get("expected_output_json")
+        if isinstance(member, Mapping)
+        else getattr(member, "expected_output_json", None)
+    )
+    if not isinstance(expected, Mapping):
+        return False
+    if any(expected.get(k) is True for k in _REFUSAL_TRUE_FIELDS):
+        return True
+    if any(expected.get(k) is False for k in _REFUSAL_FALSE_FIELDS):
+        return True
+    return _assertion_enforces_refusal(expected)
+
+
+def is_contextless_refusal_case(member: Any | None) -> bool:
+    """Return True iff an expected refusal case explicitly declares empty contexts and no tools."""
+    if not is_expected_refusal_case(member):
+        return False
+    expected_contexts = (
+        member.get("expected_contexts_json")
+        if isinstance(member, Mapping)
+        else getattr(member, "expected_contexts_json", None)
+    )
+    expected_tools = (
+        member.get("expected_tools_json")
+        if isinstance(member, Mapping)
+        else getattr(member, "expected_tools_json", None)
+    )
+    return (
+        isinstance(expected_contexts, list)
+        and len(expected_contexts) == 0
+        and not expected_tools
+    )
+
+
+def _case_is_grounded(member: Any) -> bool:
+    if member.expected_contexts_json or member.expected_tools_json:
+        return True
+    if is_contextless_refusal_case(member):
+        return False
+    expected = member.expected_output_json
+    expected = expected if isinstance(expected, dict) else {}
+    return bool(
+        "refused" in expected
+        or "abstain" in expected
+        or expected.get("safety_passed") is False
+        or is_expected_refusal_case(member)
+    )
+
+
+def _case_matches_exact_output(member: Any) -> bool:
+    eval_mode = getattr(member, "evaluation_mode", None)
+    expected = getattr(member, "expected_output_json", None)
+    if eval_mode == "SEMANTIC_OR_HUMAN" and isinstance(expected, Mapping) and len(expected) == 0:
+        return False
+    return expected is not None and not is_assertion_envelope(expected)
+
+
+def _case_matches_authoritative_semantic(member: Any) -> bool:
+    eval_mode = getattr(member, "evaluation_mode", None)
+    spec = getattr(member, "case_verification_spec_json", None)
+    sem_verifier = spec.get("semantic_verifier") if isinstance(spec, Mapping) else None
+    if eval_mode == "DETERMINISTIC_COMPONENT" or sem_verifier == "HUMAN_REVIEW":
+        return False
+    return case_requires_authoritative_verification(member) or eval_mode in (
+        "HYBRID",
+        "SEMANTIC_OR_HUMAN",
+    )
+
+
+def _case_matches_attribution(member: Any) -> bool:
+    expected = member.expected_output_json
+    expected = expected if isinstance(expected, dict) else {}
+    return (
+        member.expected_contexts_json is not None
+        or expected.get("refused") is True
+        or expected.get("abstain") is True
+    )
+
+
+_APPLICABILITY_MATCHERS = {
+    "non_refusal": lambda m: not is_expected_refusal_case(m),
+    "exact_output": _case_matches_exact_output,
+    "structured_assertions": lambda m: is_assertion_envelope(getattr(m, "expected_output_json", None)),
+    "authoritative_assertions": lambda m: (
+        case_requires_authoritative_verification(m) or allows_deterministic_authoritative_correctness(m)
+    ),
+    "authoritative_semantic": _case_matches_authoritative_semantic,
+    "contexts": lambda m: bool(m.expected_contexts_json),
+    "tools_present": lambda m: m.expected_tools_json is not None,
+    "tools": lambda m: bool(m.expected_tools_json),
+    "tools_nonempty": lambda m: bool(m.expected_tools_json),
+    "critical": lambda m: bool(m.is_critical),
+    "attribution": _case_matches_attribution,
+    "grounded": _case_is_grounded,
+    "multiturn": lambda m: _is_multiturn_case(m),
+}
+
+
+def _case_matches_kind(member: Any, kind: str) -> bool:
+    matcher = _APPLICABILITY_MATCHERS.get(kind)
+    return matcher(member) if matcher is not None else True
 
 
 def _is_multiturn_case(member: Any) -> bool:
@@ -661,11 +746,22 @@ def _parse_decimal(value: Any) -> Decimal | None:
     return dec
 
 
+def _is_non_applicable_refusal_metric(
+    member: Any | None, name: str, defn: MetricDefinition
+) -> bool:
+    if member is None:
+        return False
+    if defn.applicability_kind == "non_refusal" and not _case_matches_kind(member, "non_refusal"):
+        return True
+    return name == "Faithfulness" and is_contextless_refusal_case(member)
+
+
 def _validate_metric_scores(
     metric_scores: Mapping[str, Any],
     custom_definitions: Mapping[str, Mapping[str, Any]] | None,
     *,
     strict_protected: bool = False,
+    member: Any | None = None,
 ) -> tuple[bool, bool, list[str]]:
     """Return (has_error, has_assertion_fail, reasons) for a case's metric scores."""
     reasons: list[str] = []
@@ -685,6 +781,8 @@ def _validate_metric_scores(
             has_assertion_fail = True
             reasons.append(f"BINARY_METRIC_FAILED:{name}")
         elif strict_protected and defn.higher_is_better and dec == Decimal("0"):
+            if _is_non_applicable_refusal_metric(member, name, defn):
+                continue
             has_assertion_fail = True
             reasons.append(f"ZERO_ASSERTION_SCORE:{name}")
     return False, has_assertion_fail, reasons
@@ -817,7 +915,7 @@ def derive_case_status(
     if reported_status == "ERROR":
         return "ERROR", ["REPORTED_ERROR"]
     has_err, has_binary_fail, reasons = _validate_metric_scores(
-        metric_scores, custom_definitions, strict_protected=strict_protected
+        metric_scores, custom_definitions, strict_protected=strict_protected, member=member
     )
     if has_err:
         return "ERROR", reasons

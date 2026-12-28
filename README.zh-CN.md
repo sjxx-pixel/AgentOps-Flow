@@ -5,14 +5,14 @@
 [English](README.md) · **简体中文**
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v1.9.0-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.9.1-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20Desktop%20%7C%20Docker-informational.svg)](#快速开始)
 
 **开源、本地优先的 LLM 与 Agent 应用一站式开发、评估、质量门禁与受控交付平台。**
 提供零端口 **Windows 桌面端安装包** 与 **Docker Compose** 两种运行方式。
 
-> **[前往 GitHub Releases 下载 Windows 桌面端（`v1.9.0`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
-> 提供 NSIS（`AgentOpsFlow_1.9.0_x64-setup.exe`）与 MSI 安装包。安装后**无需 Docker 即可立即管理本地项目、虚拟环境、端口与运行日志**；需要执行隔离 CI/评估时，界面内一键开关按需拉起 Docker CI 引擎。
+> **[前往 GitHub Releases 下载 Windows 桌面端（`v1.9.1`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
+> 提供 NSIS（`AgentOpsFlow_1.9.1_x64-setup.exe`）与 MSI 安装包。安装后**无需 Docker 即可立即管理本地项目、虚拟环境、端口与运行日志**；需要执行隔离 CI/评估时，界面内一键开关按需拉起 Docker CI 引擎。
 
 </div>
 
@@ -87,7 +87,7 @@
 
 适合个人 Windows 开发者，开箱即用，无需先折腾容器即可管理本地项目。
 
-1. **下载安装包：** 前往 **[GitHub Releases（`v1.9.0`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)** 下载 `AgentOpsFlow_1.9.0_x64-setup.exe`（NSIS，推荐，内置中文向导）或 `AgentOpsFlow_1.9.0_x64_en-US.msi`。
+1. **下载安装包：** 前往 **[GitHub Releases（`v1.9.1`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)** 下载 `AgentOpsFlow_1.9.1_x64-setup.exe`（NSIS，推荐，内置中文向导）或 `AgentOpsFlow_1.9.1_x64_en-US.msi`。
 2. **安装并启动：** 完成安装后打开 **AgentOpsFlow**。桌面端通过本机私有管道通信（**零本地 TCP 端口暴露**），支持最小化到系统托盘后台常驻。
 3. **授权本地工作目录：** 进入 **设置 → 本地宿主**（或在仪表盘点击 **发现本地项目**），通过系统目录选择器授权项目文件夹，即可一键启停本地 Python / Node.js 服务并自动处理端口冲突。
 4. **按需开启 CI 引擎：** 需要运行隔离 CI、AI 评估或一键本地快照流水线时，点击顶部栏 **启动 CI 引擎** 开关即可按需拉起 Docker CI 栈（需已安装 Docker Desktop，无需克隆平台源码仓库）。
@@ -167,6 +167,10 @@ flowchart LR
 
 ## 更新日志
 
+### `v1.9.1`
+- **拒答题评估指标自动分流（`registry-v4`）：** 在控制面指标注册表与 DeepEval 执行器中自动识别显式拒答用例，将其自动排除出 `AnswerRelevancy`（并对无上下文拒答题跳过 `Faithfulness`），彻底消除合规拒答在受保护门禁下被 `ZERO_ASSERTION_SCORE` 误伤的问题并节省裁判模型 Token。
+- **基线引导与一键重建基线体验：** 在质量门禁 `INCOMPATIBLE_BASELINE` 阻断提示中清晰区分**尚未设置基线（`NO_BASELINE`）**、**数据集版本变更（`INCOMPATIBLE`）**与**配置/引擎不一致（`LIMITED`）**，为管理员提供一键「将本次评估设为基线」快捷入口，并在无基线启用 `BASELINE_DELTA` 策略时给出首跑引导提示。
+
 ### `v1.9.0`
 - **私有 / 自建 Git 全面支持：** 新增对自建 **GitLab**、**Gitea / Forgejo** 与 **通用 HTTPS / SSH Git**（云效 Codeup、Coding、Bitbucket、局域网裸仓等）的原生接入，支持工作区内网域名/网段白名单、自定义 CA 证书、独立 `git_ssh` 私钥凭据以及 GitLab / Gitea Webhook。
 - **本地不可变源码快照 CI/CD：** 支持通过本机伴随进程一键捕获本地目录快照或直接上传 `.tar.gz`/`.zip` 归档（自动排除 `.env`、私钥与构建缓存），**无需 GitHub/Gitee 或任何 Git 服务器**即可运行完整 CI、AI 评估、质量门禁与受控部署。
@@ -218,7 +222,7 @@ flowchart LR
 支持。管理员可在 **设置 → Git 与网络** 中配置允许访问的内网域名或 CIDR 网段、上传私有 CA 证书、保存专用 SSH 私钥（`git_ssh`）与受信任主机指纹，随后即可直接接入内网 GitLab、Gitea / Forgejo 或通用 HTTPS / SSH Git 仓库（含云效 Codeup、Coding、Bitbucket 与局域网裸仓）。
 
 **6. 团队版（`v2.0`）和企业版（`v3.0`）目前可用吗？**
-当前 `v1.9.0` 交付的是开源 **开发者版（Developer Edition）**（单机桌面端或 Docker Compose）。**团队版（`v2.0`）**（PostgreSQL、Redis、S3/MinIO、多用户 RBAC）与 **企业版（`v3.0`）**（OIDC/SAML、Vault/KMS、Kubernetes 临时执行器、高可用）目前处于**路线图规划阶段**，尚未发布。详细边界请参阅 [版本形态说明](docs/product/deployment-editions.md)。
+当前 `v1.9.1` 交付的是开源 **开发者版（Developer Edition）**（单机桌面端或 Docker Compose）。**团队版（`v2.0`）**（PostgreSQL、Redis、S3/MinIO、多用户 RBAC）与 **企业版（`v3.0`）**（OIDC/SAML、Vault/KMS、Kubernetes 临时执行器、高可用）目前处于**路线图规划阶段**，尚未发布。详细边界请参阅 [版本形态说明](docs/product/deployment-editions.md)。
 
 ---
 

@@ -51,6 +51,12 @@ const validRules = computed(() => {
   return new Set(rules.map(rule => rule.id.trim())).size === rules.length &&
     rules.every(rule => rule.id.trim() && rule.metric.trim() && /^-?\d{1,6}(\.\d{1,6})?$/.test(String(rule.threshold).trim()))
 })
+const needsBaselineHint = computed(() => Boolean(
+  policy.value?.enabled
+  && policy.value.rules_json.some(rule => rule.source === 'BASELINE_DELTA')
+  && record.value
+  && !record.value.baseline_eval_run_id,
+))
 watch(load.data, value => {
   record.value = value?.[0]
   policy.value = value?.[1]
@@ -158,6 +164,9 @@ function persistBaseline() {
         <p v-if="policy.allow_skipped_eval" class="meta">
           {{ t('When AI evaluation is turned off in a Blueprint or single run, AI rules are marked SKIPPED while traditional test rules still run. Protected environments still require verified AI evaluation evidence.') }}
         </p>
+        <el-alert v-if="needsBaselineHint" data-testid="no-baseline-delta-hint" type="info" show-icon :closable="false"
+          :title="t('Baseline delta rules require a pinned Baseline Eval Run')"
+          :description="t('No baseline is set for this project yet. After the first evaluation completes, review its results and save it as the baseline below, then re-run.')" />
         <datalist id="gate-metrics"><option v-for="metric in metrics" :key="metric" :value="metric" /></datalist>
         <fieldset v-for="(rule, index) in policy.rules_json" :key="index" :disabled="!admin || save.busy.value" class="rule-row">
           <legend>{{ t('Rule') }} {{ index + 1 }}</legend>

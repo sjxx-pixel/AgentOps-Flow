@@ -5,14 +5,14 @@
 **English** · [简体中文](README.zh-CN.md)
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v1.9.0-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.9.1-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20Desktop%20%7C%20Docker-informational.svg)](#quick-start)
 
 **Open-source, local-first all-in-one platform for developing, evaluating, quality-gating, and deploying LLM & Agent apps.**
 Available as a zero-port **Windows Desktop App** or via **Docker Compose**.
 
-> **[Download AgentOpsFlow `v1.9.0` for Windows (GitHub Releases)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
-> Get the NSIS (`AgentOpsFlow_1.9.0_x64-setup.exe`) or MSI installer. Start managing local projects, virtualenvs, ports, and logs immediately — **no Docker required to begin**, with a built-in toggle to launch the isolated Docker CI engine on demand.
+> **[Download AgentOpsFlow `v1.9.1` for Windows (GitHub Releases)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
+> Get the NSIS (`AgentOpsFlow_1.9.1_x64-setup.exe`) or MSI installer. Start managing local projects, virtualenvs, ports, and logs immediately — **no Docker required to begin**, with a built-in toggle to launch the isolated Docker CI engine on demand.
 
 </div>
 
@@ -87,7 +87,7 @@ Choose the setup that fits your workflow best:
 
 Best for individual Windows developers who want an instant local workspace without configuring containers first.
 
-1. **Download the Installer:** Grab `AgentOpsFlow_1.9.0_x64-setup.exe` (NSIS, recommended) or `AgentOpsFlow_1.9.0_x64_en-US.msi` from **[GitHub Releases (`v1.9.0`)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**.
+1. **Download the Installer:** Grab `AgentOpsFlow_1.9.1_x64-setup.exe` (NSIS, recommended) or `AgentOpsFlow_1.9.1_x64_en-US.msi` from **[GitHub Releases (`v1.9.1`)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**.
 2. **Install & Launch:** Run the installer and open **AgentOpsFlow**. The app communicates over a private local pipe (**zero TCP ports exposed**) and stays accessible from the Windows system tray.
 3. **Authorize a Local Folder:** Open **Settings → Local Hosts** (or click **Discover Local Projects** on the Dashboard), use the native folder picker to authorize your workspace folder, and start/stop local Python or Node.js services with automatic port-conflict checks.
 4. **Run CI & AI Evaluation On Demand:** When you are ready to run isolated CI/Eval pipelines or 1-click local snapshot runs, click **Start CI Engine** in the top bar (uses Docker Desktop on demand; no source repo clone required).
@@ -167,6 +167,10 @@ flowchart LR
 
 ## Release History
 
+### `v1.9.1`
+- **Refusal-Aware Evaluation Metric Routing (`registry-v4`):** Automatically excludes explicit refusal cases from `AnswerRelevancy` (and contextless refusal cases from `Faithfulness`) in both the Control Plane registry and DeepEval worker, preventing false `ZERO_ASSERTION_SCORE` failures on compliant refusals while saving Judge LLM tokens.
+- **Baseline Guidance & Quick Re-Baselining UX:** Distinguishes `NO_BASELINE`, `INCOMPATIBLE`, and `LIMITED` baseline gate blocks with clear explanations, adds a one-click admin **Set This Evaluation as Baseline** action on run details, and shows a first-run baseline hint when loading `BASELINE_DELTA` rules without a baseline.
+
 ### `v1.9.0`
 - **Private & Self-Hosted Git:** Added native support for self-hosted **GitLab**, **Gitea / Forgejo**, and **Generic HTTPS / SSH Git** (Codeup, Coding, Bitbucket, LAN bare repositories) with workspace internal host/CIDR allowlists, custom CA certificate bundles, dedicated `git_ssh` key credentials, and GitLab/Gitea webhooks.
 - **Local Immutable Source Snapshots:** Added 1-click local folder snapshot capture (via `aof-hostd`) and `.tar.gz`/`.zip` archive upload — automatically excluding `.env` files, private keys, and build caches — enabling full CI, AI evaluation, quality gates, and deployment without uploading code to GitHub or Gitee.
@@ -218,7 +222,7 @@ No. Langfuse integration is completely optional and disabled by default. AgentOp
 Yes. Under **Settings → Git & Network**, workspace admins can allowlist internal hostnames or CIDR subnets, upload custom internal CA certificates, store dedicated SSH private keys (`git_ssh`) with pinned `known_hosts`, and configure GitLab, Gitea/Forgejo, or Generic HTTPS/SSH Git projects (including Codeup, Coding, Bitbucket, or LAN bare repos).
 
 **6. What is the status of Team (`v2.0`) and Enterprise (`v3.0`) editions?**
-`v1.9.0` delivers the open-source **Developer Edition** (single-machine Desktop App or Docker Compose). **Team Edition (`v2.0`)** (PostgreSQL, Redis, S3/MinIO, multi-user RBAC) and **Enterprise Edition (`v3.0`)** (OIDC/SAML, Vault/KMS, Kubernetes ephemeral workers, HA) are **planned on the roadmap** and not yet implemented. See [Deployment Editions](docs/product/deployment-editions.md) for the exact boundaries.
+`v1.9.1` delivers the open-source **Developer Edition** (single-machine Desktop App or Docker Compose). **Team Edition (`v2.0`)** (PostgreSQL, Redis, S3/MinIO, multi-user RBAC) and **Enterprise Edition (`v3.0`)** (OIDC/SAML, Vault/KMS, Kubernetes ephemeral workers, HA) are **planned on the roadmap** and not yet implemented. See [Deployment Editions](docs/product/deployment-editions.md) for the exact boundaries.
 
 ---
 

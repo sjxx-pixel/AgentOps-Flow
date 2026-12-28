@@ -2,6 +2,26 @@
 
 All notable user-facing changes to **AgentOpsFlow (Developer Edition)** are documented in this file.
 
+## 1.9.1
+
+### Refusal-Aware Evaluation Metric Routing
+
+- Added structural refusal-case detection (`is_expected_refusal_case` / `non_refusal` applicability in `MetricRegistry` `registry-v4`) so explicit refusal cases (`expected_output.refused: true`, `abstain: true`, `abstained: true`, `safety_passed: false`, or `$aof_assertions` refusal predicates) are automatically excluded from `AnswerRelevancy` aggregation while preserving strict dataset-driven applicability on normal cases (zero worker override).
+- Prevented protected-gate `ZERO_ASSERTION_SCORE` false failures when a passing refusal case receives a `0.0` `AnswerRelevancy` score, while keeping range validation, binary safety checks, and normal-case zero-score blocking strictly enforced.
+- Updated the DeepEval worker runner (`aof_eval_runner.py`) and `DeepEvalProvider` to skip `AnswerRelevancy` on refusal cases (and skip `Faithfulness` on explicitly contextless refusal cases with empty `expected_contexts_json` and no retrieved contexts), saving Judge LLM tokens and preserving RAG refusal-with-context `Faithfulness` checks; fixed composite engine status precedence so legitimately `SKIPPED` DeepEval checks never downgrade another engine's verified `PASS`.
+
+### Baseline Guidance & Quick Re-Baselining UX
+
+- Added clear, comparability-aware guidance on blocked `INCOMPATIBLE_BASELINE` Quality Gate decisions distinguishing **No Baseline Yet (`NO_BASELINE`)**, **Dataset Version Changed (`INCOMPATIBLE`)**, and **Evaluator / Engine Mismatch (`LIMITED`)**, plus a one-click admin **Set This Evaluation as Baseline** action on completed runs (still enforced by backend `validate_baseline_eligibility`).
+- Added an inline notice on the Quality Gates page whenever enabled `BASELINE_DELTA` rules exist without a pinned project baseline.
+
+### Packaging & CI Clean-Checkout Hardening
+
+- Declared `bcrypt` explicitly in `backend/pyproject.toml` for encrypted OpenSSH key validation in clean installs and CI environments.
+- Updated workspace packages and Windows installers to `1.9.1`.
+
+---
+
 ## 1.9.0
 
 ### Private & Self-Hosted Git

@@ -1517,6 +1517,17 @@ Object.assign(chinese, {
   'Open your Project Overview to manage local Development Services, capture/upload a Source Snapshot for 1-click Snapshot & Run CI, or save a Pipeline Blueprint revision and trigger deterministic CI + AI Evaluation + Quality Gate runs.': '进入项目概览页管理本地开发服务，或一键采集/上传源码快照并执行「采集快照并运行 CI」；也可在流水线设计器保存蓝图修订版并触发确定性 CI + AI 评测 + 质量门禁运行。',
   'Internal GitLab / Gitea / SSH blocked (HOST_NOT_ALLOWED) or Snapshot upload rejected (SECRET_FILE_DETECTED)': '公司内网 GitLab / Gitea / SSH 被拦截（HOST_NOT_ALLOWED）或源码快照上传报错（SECRET_FILE_DETECTED）',
   'Private/self-hosted Git servers must be added to Settings -> Git & Network (Allowed Internal Git Hosts, shared ssh_known_hosts, and optional internal CA PEM; loopback/metadata/platform ports remain unconditionally blocked and TLS verification is never skipped). For SSH repositories, store a dedicated git_ssh credential in Credentials Vault. When capturing Local Source Snapshots via aof-hostd, .git/, .venv/, node_modules/, .env*, and private keys are auto-excluded (.env.example/.sample/.template allowed); direct .tar.gz/.zip upload hard-rejects secret files with 422 SECRET_FILE_DETECTED so secrets stay inside encrypted env_bundle credentials.': '接入内网/自托管 Git 服务器前，请先在「设置与安全 → Git 与网络」配置内网主机白名单、工作区共享 ssh_known_hosts 及可选内网根证书 CA PEM（回环/元数据/平台端口始终无条件阻断，且绝不跳过 TLS 校验）；SSH 仓库须在凭据库中新建专用 git_ssh 私钥凭据。通过 aof-hostd 一键采集本地快照时，会自动排除 .git/、.venv/、node_modules/、.env* 与私钥（保留 .env.example/.sample/.template）；直接上传 .tar.gz / .zip 归档若含敏感文件则会严格返回 422 SECRET_FILE_DETECTED，确保密钥仅通过加密 env_bundle 注入。',
+  'No baseline evaluation is pinned yet': '当前项目尚未设置基线评估',
+  'Baseline delta rules require a pinned Baseline Eval Run. Verify this evaluation result, pin it as the project baseline, then re-run the pipeline.': '当前策略包含「基线差值」规则，必须先固定一个基线评估运行。请核对本次评估结果，确认无误后将其设为项目基线，再重新运行流水线。',
+  'Dataset version changed — re-baseline required': '数据集版本已变更，需要重建基线',
+  'This run used a different dataset content hash than the pinned baseline. Review the new evaluation results, pin this run as the new baseline, then re-run.': '本次运行使用的数据集内容哈希与旧基线不一致，无法直接计算差值。请核对新版评估结果无误后，将其设为新基线再重新运行。',
+  'Evaluator settings or engine versions differ from baseline': '评估器配置或引擎版本与基线不一致',
+  'Baseline deltas require matching evaluator configuration, trial settings, and engine versions. Pin this evaluation as the new baseline after verification, or restore matching settings.': '基线差值要求评估器配置、试验设置与引擎版本均与基线一致。请核对本次结果后更新基线，或恢复一致配置再重跑。',
+  'Set This Evaluation as Baseline': '将本次评估设为基线',
+  'Pinned as Current Baseline · Re-run pipeline to re-evaluate': '已设为当前项目基线 · 重新运行流水线即可重新校验门禁',
+  'Open Quality Gates': '前往质量门',
+  'Baseline delta rules require a pinned Baseline Eval Run': '基线差值规则需要先设置基线评估运行',
+  'No baseline is set for this project yet. After the first evaluation completes, review its results and save it as the baseline below, then re-run.': '当前项目尚未设置基线。首次运行完成后，请核对评估结果并在下方将其保存为基线，随后重新运行即可正常比对。',
 })
 
 const english: Record<string, string> = {

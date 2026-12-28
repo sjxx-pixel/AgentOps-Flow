@@ -5,7 +5,7 @@ import { useRouter } from 'vue-router'
 import { ApiError, useApi } from '../api'
 import { useAction } from '../async'
 import { canDiagnose, isMissingEvaluationDecision, isSnapshotRun, projectPath, runPath, stageKeys, terminal,
-  type EvalRun, type GateEvidence, type GateHumanReview, type GateWaiver, type Run, type RunDetail, type RunStatus, type Stage, type TestSummary } from '../contracts'
+  type EvalRun, type GateEvidence, type GateHumanReview, type GateWaiver, type Project, type Run, type RunDetail, type RunStatus, type Stage, type TestSummary } from '../contracts'
 import { evalEngineChips, evaluationPath } from '../evaluation'
 import { number, t, time } from '../i18n'
 import { useProjectContext } from '../projectContext'
@@ -24,7 +24,7 @@ const run = ref<Run>(), stages = ref<Stage[]>([]), report = ref<TestSummary | nu
 const gate = useAction(), junit = useAction(), evaluation = useAction(), adjudicate = useAction()
 const evidence = ref<GateEvidence>(), gateReview = ref<GateHumanReview | null>(null)
 const reviewError = ref<ApiError>()
-const reviewNote = ref(''), isAdmin = ref(false)
+const reviewNote = ref(''), isAdmin = ref(false), currentBaselineId = ref<string | null>(null)
 const reportOpen = ref(false), reportText = ref('')
 const evalRuns = ref<EvalRun[]>()
 const evalRun = computed(() =>
@@ -132,7 +132,20 @@ function refresh() {
     evaluation.run(async () => {
       evalRuns.value = await api.all<EvalRun>('/eval-runs?' + new URLSearchParams({ pipeline_run_id: props.runId }), controller.signal)
     }),
-  ]).finally(() => { refreshing = undefined })
+  ]).then(async () => {
+    if (
+      !controller.signal.aborted
+      && evidence.value?.decision.error_classification === 'INCOMPATIBLE_BASELINE'
+      && run.value?.project_id
+    ) {
+      if (!isAdmin.value) {
+        const me = await api.json<{ role: string }>('/auth/me', { signal: controller.signal }).catch(() => null)
+        if (me) isAdmin.value = me.role.toLowerCase() === 'admin'
+      }
+      const proj = await api.json<Project>(projectPath(run.value.project_id), { signal: controller.signal }).catch(() => null)
+      if (proj) currentBaselineId.value = proj.baseline_eval_run_id ?? null
+    }
+  }).finally(() => { refreshing = undefined })
   return refreshing
 }
 function submitReview(decision: 'APPROVE' | 'REJECT') {
@@ -408,7 +421,10 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </section>
-    <GateDecisionCard v-if="evidence" id="gate" :run-id="runId" :evidence="evidence" @waived="applyWaiver" />
+    <GateDecisionCard v-if="evidence" id="gate" :run-id="runId" :evidence="evidence"
+      :project-id="run?.project_id" :eval-run-id="evalRun?.id ?? evidence.decision.eval_run_id ?? null"
+      :eval-run-status="evalRun?.status ?? null" :is-admin="isAdmin" :current-baseline-id="currentBaselineId"
+      @waived="applyWaiver" @baseline-updated="currentBaselineId = $event" />
     <section v-if="run && canDiagnose(run.status)" id="diagnostics" class="panel">
       <div class="section-head"><h2>{{ t('Failure Diagnostics') }}</h2>
         <div class="toolbar">
