@@ -2,7 +2,7 @@
 name = "agentopsflow"
 version = "1.9.0"
 requires-python = ">=3.12"
-dependencies = ["fastapi", "pydantic-settings", "SQLAlchemy>=2", "alembic", "cryptography", "PyJWT", "httpx", "uvicorn", "Jinja2", "python-multipart", "PyYAML>=6.0", "PyMySQL>=1.1.0,<2.0"]
+dependencies = ["fastapi", "pydantic-settings", "SQLAlchemy>=2", "alembic", "cryptography", "bcrypt", "PyJWT", "httpx", "uvicorn", "Jinja2", "python-multipart", "PyYAML>=6.0", "PyMySQL>=1.1.0,<2.0"]
 
 [tool.setuptools.packages.find]
 include = ["app*"]

@@ -108,34 +108,43 @@ def test_infra_configs_and_synced_agent_files():
     )
     assert "openssh-client" in backend_df and "ca-certificates" in backend_df
 
-    # All 4 copies of aof_snapshot_fetch.py and both Dockerfiles stay strictly synced
-    fetch_paths = [
-        REPO_ROOT / "infrastructure" / "jenkins" / "agent-untrusted" / "aof_snapshot_fetch.py",
-        REPO_ROOT / "infrastructure" / "jenkins" / "agent-trusted" / "aof_snapshot_fetch.py",
-        REPO_ROOT / "desktop" / "src-tauri" / "ci-stack" / "jenkins" / "agent-untrusted" / "aof_snapshot_fetch.py",
-        REPO_ROOT / "desktop" / "src-tauri" / "ci-stack" / "jenkins" / "agent-trusted" / "aof_snapshot_fetch.py",
-    ]
-    canonical_fetch = fetch_paths[0].read_bytes()
-    for path in fetch_paths[1:]:
-        assert path.read_bytes() == canonical_fetch, f"Out-of-sync: {path}"
+    # Tracked agent files stay strictly synced; desktop/src-tauri/ci-stack/jenkins is
+    # gitignored and staged during desktop builds by desktop/sidecar/build_sidecar.ps1.
+    infra_jenkins = REPO_ROOT / "infrastructure" / "jenkins"
+    desktop_jenkins = REPO_ROOT / "desktop" / "src-tauri" / "ci-stack" / "jenkins"
 
-    infra_untrusted_df = (
-        REPO_ROOT / "infrastructure" / "jenkins" / "agent-untrusted" / "Dockerfile"
-    ).read_text(encoding="utf-8")
-    desktop_untrusted_df = (
-        REPO_ROOT / "desktop" / "src-tauri" / "ci-stack" / "jenkins" / "agent-untrusted" / "Dockerfile"
-    ).read_text(encoding="utf-8")
-    assert infra_untrusted_df == desktop_untrusted_df
-    assert "protected_eval_runner.py" not in desktop_untrusted_df
-    assert "aof_eval_runner.py" in desktop_untrusted_df
-    assert "aof_snapshot_fetch.py" in desktop_untrusted_df
-    assert "openssh-client" in desktop_untrusted_df and "ca-certificates" in desktop_untrusted_df
-
+    canonical_fetch = (infra_jenkins / "agent-untrusted" / "aof_snapshot_fetch.py").read_bytes()
     assert (
-        REPO_ROOT / "infrastructure" / "jenkins" / "agent-untrusted" / "aof_eval_runner.py"
-    ).read_bytes() == (
-        REPO_ROOT / "desktop" / "src-tauri" / "ci-stack" / "jenkins" / "agent-untrusted" / "aof_eval_runner.py"
-    ).read_bytes()
+        infra_jenkins / "agent-trusted" / "aof_snapshot_fetch.py"
+    ).read_bytes() == canonical_fetch
+
+    infra_untrusted_df = (infra_jenkins / "agent-untrusted" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    assert "protected_eval_runner.py" not in infra_untrusted_df
+    assert "aof_eval_runner.py" in infra_untrusted_df
+    assert "aof_snapshot_fetch.py" in infra_untrusted_df
+    assert "openssh-client" in infra_untrusted_df and "ca-certificates" in infra_untrusted_df
+
+    sidecar_script = (REPO_ROOT / "desktop" / "sidecar" / "build_sidecar.ps1").read_text(
+        encoding="utf-8"
+    )
+    assert "infrastructure\\jenkins" in sidecar_script
+    assert "desktop\\src-tauri\\ci-stack\\jenkins" in sidecar_script
+
+    if desktop_jenkins.exists():
+        for agent_dir in ("agent-untrusted", "agent-trusted"):
+            path = desktop_jenkins / agent_dir / "aof_snapshot_fetch.py"
+            assert path.read_bytes() == canonical_fetch, f"Out-of-sync: {path}"
+        desktop_untrusted_df = (desktop_jenkins / "agent-untrusted" / "Dockerfile").read_text(
+            encoding="utf-8"
+        )
+        assert infra_untrusted_df == desktop_untrusted_df
+        assert (
+            infra_jenkins / "agent-untrusted" / "aof_eval_runner.py"
+        ).read_bytes() == (
+            desktop_jenkins / "agent-untrusted" / "aof_eval_runner.py"
+        ).read_bytes()
 
     desktop_compose = yaml.safe_load(
         (REPO_ROOT / "desktop" / "src-tauri" / "ci-stack" / "ci-compose.yml").read_text(
