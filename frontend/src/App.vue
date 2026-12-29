@@ -16,9 +16,11 @@ import { pageTitleForPath, projectIdFromPath } from './navigation'
 import { useProjectContext } from './projectContext'
 import { useSession } from './session'
 import CiEngineDialog from './components/CiEngineDialog.vue'
+import ErrorTroubleshootDialog from './components/ErrorTroubleshootDialog.vue'
 import Sidebar from './components/Sidebar.vue'
 import QuickJump from './components/QuickJump.vue'
 import UserGuideDrawer from './components/UserGuideDrawer.vue'
+import { closeTroubleshoot } from './troubleshoot'
 import { openUserGuide, userGuideChapter, userGuideOpen } from './userGuide'
 import './shell.css'
 
@@ -39,6 +41,7 @@ watch(() => route.fullPath, () => {
   menuOpen.value = false
   jumpOpen.value = false
   userGuideOpen.value = false
+  closeTroubleshoot()
 })
 watch(() => route.path, path => {
   const id = projectIdFromPath(path)
@@ -127,6 +130,7 @@ onBeforeUnmount(() => {
           @open-ci-engine="ciDialogOpen = true"
         />
       </template>
+      <ErrorTroubleshootDialog />
       <div class="shell-body">
         <header class="topbar">
           <span v-if="isLogin" class="brand"><img src="/mark.svg" alt="" width="34" height="34">AgentOpsFlow</span>
@@ -182,7 +186,7 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </header>
-        <main id="main" class="content" tabindex="-1"><RouterView :key="route.fullPath.split('#')[0]" /></main>
+        <main id="main" class="content" tabindex="-1"><RouterView :key="route.path" /></main>
       </div>
     </div>
   </el-config-provider>
@@ -203,7 +207,7 @@ onBeforeUnmount(() => {
   border-radius: 9px;
   white-space: nowrap;
   cursor: pointer;
-  transition: border-color .15s, color .15s, background-color .15s;
+  transition: border-color .16s, color .16s, background-color .16s, transform .16s var(--ease);
 }
 
 .guide-trigger svg { color: var(--accent); }
@@ -212,6 +216,7 @@ onBeforeUnmount(() => {
   color: var(--accent);
   background: var(--active);
 }
+.guide-trigger:active { transform: scale(.98); }
 
 @media (width <= 1200px) {
   .guide-trigger {

@@ -271,9 +271,8 @@ describe('v1.5 / P10-C Local Dev Workspace UI & Project Context', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('http://127.0.0.1:8102')
 
-    // Open Project Context drawer
-    const ctxBtn = wrapper.findAll('button').find(b => b.text().includes('Project Context'))
-    await ctxBtn!.trigger('click')
+    // Open Project Context drawer from More Actions dropdown
+    await wrapper.get('[data-testid="project-context-btn"]').trigger('click')
     await flushPromises()
     const jsonBox = wrapper.find('[data-testid="project-context-json"]')
     expect(jsonBox.text()).toContain('"schema_version": 1')
@@ -491,7 +490,7 @@ describe('v1.5 / P10-C Local Dev Workspace UI & Project Context', () => {
 
     expect(wrapper.find('[data-testid="external-deps-bar"]').text()).toContain('mysql')
     expect(wrapper.find('[data-testid="unconfirmed-onboarding-guide"]').exists()).toBe(true)
-    await wrapper.findAll('button').find(b => b.text().includes('Check Ports'))!.trigger('click')
+    await wrapper.get('[data-testid="check-ports-btn"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('Port Occupied Externally')
 
@@ -581,7 +580,7 @@ describe('v1.5 / P10-C Local Dev Workspace UI & Project Context', () => {
     wrappers.push(wrapper)
     await flushPromises()
 
-    await wrapper.findAll('button').find(b => b.text().includes('Check Ports'))!.trigger('click')
+    await wrapper.get('[data-testid="check-ports-btn"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('nginx.exe')
 

@@ -378,6 +378,664 @@ def local_external_probe(project: str, compose_path: Path, service: str, cfg: di
     raise RuntimeError(f"Entry service '{service}' failed probe: {last_err}")
 
 
+_CUTOVER_ENGINE_SRC = r"""
+import json as _ce_json
+import os as _ce_os
+import re as _ce_re
+import subprocess as _ce_sp
+import sys as _ce_sys
+import time as _ce_time
+from pathlib import Path as _ce_Path
+
+_CE_SAFE_SVC_RE = _ce_re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$")
+_CE_KV_SECRET_RE = _ce_re.compile(
+    r"(?i)\b(PGPASSWORD|MYSQL_PWD|PASSWORD|PASSWD|SECRET|TOKEN|API_KEY)=([^\s'\"&]+)"
+)
+_CE_DSN_SECRET_RE = _ce_re.compile(r"://([^:/\s]+):([^@\s]+)@")
+
+_PG_DUMP_SH = (
+    'set -eu; '
+    'u="${POSTGRES_USER:-postgres}"; '
+    'd="${POSTGRES_DB:-$u}"; '
+    'if [ -n "${POSTGRES_PASSWORD_FILE:-}" ] && [ -f "$POSTGRES_PASSWORD_FILE" ]; then '
+    'export PGPASSWORD="$(cat "$POSTGRES_PASSWORD_FILE")"; '
+    'elif [ -n "${POSTGRES_PASSWORD:-}" ]; then '
+    'export PGPASSWORD="$POSTGRES_PASSWORD"; '
+    'fi; '
+    'exec pg_dump -U "$u" -d "$d" --no-owner --no-acl'
+)
+
+_MYSQL_DUMP_SH = (
+    'set -eu; '
+    'if command -v mariadb-dump >/dev/null 2>&1; then bin=mariadb-dump; else bin=mysqldump; fi; '
+    'db="${MYSQL_DATABASE:-${MARIADB_DATABASE:-}}"; '
+    'if [ -n "${MYSQL_ROOT_PASSWORD_FILE:-}" ] && [ -f "$MYSQL_ROOT_PASSWORD_FILE" ]; then '
+    'u="root"; export MYSQL_PWD="$(cat "$MYSQL_ROOT_PASSWORD_FILE")"; '
+    'elif [ -n "${MARIADB_ROOT_PASSWORD_FILE:-}" ] && [ -f "$MARIADB_ROOT_PASSWORD_FILE" ]; then '
+    'u="root"; export MYSQL_PWD="$(cat "$MARIADB_ROOT_PASSWORD_FILE")"; '
+    'elif [ -n "${MYSQL_ROOT_PASSWORD:-}" ]; then '
+    'u="root"; export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; '
+    'elif [ -n "${MARIADB_ROOT_PASSWORD:-}" ]; then '
+    'u="root"; export MYSQL_PWD="$MARIADB_ROOT_PASSWORD"; '
+    'else '
+    'u="${MYSQL_USER:-${MARIADB_USER:-root}}"; '
+    'if [ -n "${MYSQL_PASSWORD_FILE:-}" ] && [ -f "$MYSQL_PASSWORD_FILE" ]; then '
+    'export MYSQL_PWD="$(cat "$MYSQL_PASSWORD_FILE")"; '
+    'elif [ -n "${MARIADB_PASSWORD_FILE:-}" ] && [ -f "$MARIADB_PASSWORD_FILE" ]; then '
+    'export MYSQL_PWD="$(cat "$MARIADB_PASSWORD_FILE")"; '
+    'else '
+    'export MYSQL_PWD="${MYSQL_PASSWORD:-${MARIADB_PASSWORD:-}}"; '
+    'fi; '
+    'fi; '
+    'if [ -n "$db" ]; then exec "$bin" --single-transaction -u "$u" "$db"; '
+    'else exec "$bin" --single-transaction --all-databases -u "$u"; fi'
+)
+
+
+def _extract_dotenv_secrets(dotenv_bytes: bytes) -> list[str]:
+    text = dotenv_bytes.decode("utf-8", errors="ignore")
+    found: set[str] = set()
+    skip_keys = {"AOF_COMMIT_SHA", "AOF_RELEASE_ID", "AOF_CONTAINER_PORT"}
+    for line in text.splitlines():
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        key = k.strip()
+        if key in skip_keys:
+            continue
+        val = v.strip()
+        if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+            val = (
+                val[1:-1]
+                .replace('\\"', '"')
+                .replace("\\$", "$")
+                .replace("\\n", "\n")
+                .replace("\\\\", "\\")
+            )
+        if len(val) >= 6 and any(
+            tok in key.upper()
+            for tok in ("PASS", "SECRET", "TOKEN", "KEY", "DSN", "URL", "AUTH", "PWD")
+        ):
+            found.add(val)
+        for m in _CE_DSN_SECRET_RE.finditer(val):
+            if len(m.group(2)) >= 4:
+                found.add(m.group(2))
+    return sorted(found, key=len, reverse=True)
+
+
+def _redact_error_tail(text: str, secrets: list[str] | tuple[str, ...] = ()) -> str:
+    cleaned = text or ""
+    for sec in secrets:
+        if sec:
+            cleaned = cleaned.replace(sec, "********")
+    cleaned = _CE_KV_SECRET_RE.sub(r"\1=********", cleaned)
+    cleaned = _CE_DSN_SECRET_RE.sub(r"://\1:********@", cleaned)
+    return cleaned.strip()[-400:]
+
+
+def _compose_base_argv(
+    compose_bin: list[str],
+    project: str,
+    compose_file: str,
+    *,
+    has_override: bool = False,
+    profiles: list[str] | tuple[str, ...] = (),
+) -> list[str]:
+    argv = [*compose_bin, "-p", project, "-f", compose_file]
+    if has_override:
+        argv.extend(["-f", ".aof-override.yml"])
+    for prof in profiles:
+        argv.extend(["--profile", prof])
+    argv.extend(["--env-file", ".aof.env"])
+    return argv
+
+
+def _is_compose_service_running(project: str, service: str) -> bool:
+    ps = _ce_sp.run(
+        [
+            "docker",
+            "ps",
+            "-q",
+            "--filter",
+            f"label=com.docker.compose.project={project}",
+            "--filter",
+            f"label=com.docker.compose.service={service}",
+        ],
+        text=True,
+        capture_output=True,
+    )
+    if ps.returncode != 0:
+        return False
+    cids = [line.strip() for line in ps.stdout.splitlines() if line.strip()]
+    if not cids:
+        return False
+    insp = _ce_sp.run(["docker", "inspect", cids[0]], text=True, capture_output=True)
+    if insp.returncode != 0:
+        return False
+    try:
+        info = _ce_json.loads(insp.stdout)[0]
+    except (ValueError, IndexError, TypeError):
+        return False
+    state = (info.get("State") or {}) if isinstance(info, dict) else {}
+    return bool(state.get("Running")) and not bool(state.get("Restarting"))
+
+
+def _inspect_service_readiness(project: str, svc: str) -> tuple[bool, str]:
+    ps = _ce_sp.run(
+        [
+            "docker",
+            "ps",
+            "-a",
+            "-q",
+            "--filter",
+            f"label=com.docker.compose.project={project}",
+            "--filter",
+            f"label=com.docker.compose.service={svc}",
+        ],
+        text=True,
+        capture_output=True,
+    )
+    cids = (
+        [line.strip() for line in ps.stdout.splitlines() if line.strip()]
+        if ps.returncode == 0
+        else []
+    )
+    if not cids:
+        return False, "container_not_found"
+    insp = _ce_sp.run(["docker", "inspect", cids[0]], text=True, capture_output=True)
+    if insp.returncode != 0:
+        return False, "inspect_failed"
+    try:
+        info = _ce_json.loads(insp.stdout)[0]
+    except (ValueError, IndexError, TypeError):
+        return False, "inspect_malformed"
+    state = (info.get("State") or {}) if isinstance(info, dict) else {}
+    status = str(state.get("Status") or "").lower()
+    running = bool(state.get("Running"))
+    restarting = bool(state.get("Restarting"))
+    exit_code = state.get("ExitCode")
+    if status in ("exited", "dead") or (
+        not running and status not in ("created", "") and not restarting
+    ):
+        raise RuntimeError(
+            f"Infrastructure service '{svc}' exited before migration "
+            f"(status={status or 'stopped'}, exit_code={exit_code})"
+        )
+    health = state.get("Health")
+    if isinstance(health, dict) and health.get("Status"):
+        h_status = str(health["Status"]).lower()
+        if h_status == "healthy" and running and not restarting:
+            return True, "healthy"
+        return False, f"health={h_status}"
+    if running and not restarting:
+        return True, "running"
+    return False, f"status={status or 'starting'}, restarting={restarting}"
+
+
+def _wait_for_infra_services(project: str, infra_services: list[str]) -> None:
+    if not infra_services:
+        return
+    timeout_s = max(
+        0.1, float(_ce_os.environ.get("AOF_INFRA_WAIT_TIMEOUT_SECONDS", "45"))
+    )
+    poll_s = max(
+        0.02, float(_ce_os.environ.get("AOF_INFRA_POLL_INTERVAL_SECONDS", "1.0"))
+    )
+    deadline = _ce_time.monotonic() + timeout_s
+    while True:
+        pending: dict[str, str] = {}
+        for svc in infra_services:
+            ready, reason = _inspect_service_readiness(project, svc)
+            if not ready:
+                pending[svc] = reason
+        if not pending:
+            return
+        now = _ce_time.monotonic()
+        if now >= deadline:
+            details = ", ".join(f"{k} ({v})" for k, v in pending.items())
+            raise RuntimeError(
+                f"Infrastructure service(s) failed readiness check within {timeout_s:g}s: {details}"
+            )
+        _ce_time.sleep(min(poll_s, max(0.01, deadline - now)))
+
+
+def _run_rdbms_dump(
+    compose_base: list[str],
+    btype: str,
+    bpath: str,
+    ts: int,
+    backup_dir: _ce_Path,
+    compose_dir: _ce_Path,
+    secrets: list[str],
+) -> tuple[str | None, int, str]:
+    if not _CE_SAFE_SVC_RE.fullmatch(bpath):
+        raise RuntimeError(f"Invalid DB service name for {btype}: '{bpath}'")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        _ce_os.chmod(backup_dir, 0o700)
+    except OSError:
+        pass
+    sql_path = backup_dir / f"{btype}-{bpath}-{ts}.sql"
+    dump_sh = _PG_DUMP_SH if btype == "POSTGRES_DUMP" else _MYSQL_DUMP_SH
+    fd = _ce_os.open(
+        str(sql_path), _ce_os.O_WRONLY | _ce_os.O_CREAT | _ce_os.O_TRUNC, 0o600
+    )
+    with _ce_os.fdopen(fd, "wb") as out_fh:
+        proc = _ce_sp.run(
+            [*compose_base, "exec", "-T", bpath, "sh", "-c", dump_sh],
+            cwd=compose_dir,
+            stdout=out_fh,
+            stderr=_ce_sp.PIPE,
+        )
+    try:
+        _ce_os.chmod(sql_path, 0o600)
+    except OSError:
+        pass
+    if proc.returncode != 0:
+        sql_path.unlink(missing_ok=True)
+        err_text = (proc.stderr or b"").decode("utf-8", errors="replace")
+        return None, proc.returncode, _redact_error_tail(err_text, secrets)
+    return f"{btype.lower()}:{sql_path}", 0, ""
+
+
+def _orchestrate_pre_deploy_migration(
+    *,
+    mig: dict | None,
+    project: str,
+    deploy_mode: str,
+    compose_base: list[str],
+    compose_dir: _ce_Path,
+    backup_dir: _ce_Path,
+    infra_services: list[str],
+    no_build_infra: bool,
+    skip_mig_build: bool,
+    secrets: list[str],
+    runner,
+    result_writer,
+) -> dict | None:
+    if not isinstance(mig, dict) or not mig.get("enabled"):
+        return None
+    started = _ce_time.monotonic()
+    service = str(mig["service"])
+    argv = [str(x) for x in (mig.get("command") or [])]
+    timeout_s = max(10, min(600, int(mig.get("timeout_seconds") or 120)))
+    do_backup = bool(
+        mig.get("backup_before_run")
+        and mig.get("backup_target_type")
+        and mig.get("backup_target_type") != "NONE"
+    )
+    btype = str(mig.get("backup_target_type") or "NONE") if do_backup else "NONE"
+    bpath = str(mig.get("backup_target_path") or "").strip() if do_backup else ""
+
+    db_was_running_prior = False
+    if btype in ("POSTGRES_DUMP", "MYSQL_DUMP"):
+        if not _CE_SAFE_SVC_RE.fullmatch(bpath):
+            raise RuntimeError(f"Invalid backup DB service name '{bpath}'")
+        db_was_running_prior = _is_compose_service_running(project, bpath)
+
+    if deploy_mode == "REPO_COMPOSE" and infra_services:
+        infra_up = [
+            *compose_base,
+            "up",
+            "-d",
+            *(["--no-build"] if no_build_infra else []),
+            *infra_services,
+        ]
+        runner(infra_up, cwd=compose_dir)
+        _wait_for_infra_services(project, infra_services)
+
+    if deploy_mode == "REPO_COMPOSE" and not skip_mig_build:
+        runner([*compose_base, "build", service], cwd=compose_dir)
+
+    backup_ref = None
+    if do_backup:
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        ts = int(_ce_time.time())
+        if btype == "SQLITE_PATH":
+            bak_file = f"{bpath}.aof-bak-{ts}"
+            py_bak = (
+                "import os, sqlite3, sys; "
+                "src, dst = sys.argv[1], sys.argv[2]; "
+                "os.path.exists(src) or sys.exit(0); "
+                "s = sqlite3.connect(src); d = sqlite3.connect(dst); "
+                "s.backup(d); d.close(); s.close()"
+            )
+            runner(
+                [
+                    *compose_base,
+                    "run",
+                    "--rm",
+                    "--no-deps",
+                    "-T",
+                    service,
+                    "python3",
+                    "-c",
+                    py_bak,
+                    bpath,
+                    bak_file,
+                ],
+                cwd=compose_dir,
+            )
+            backup_ref = f"sqlite-wal-backup:{bak_file}"
+        elif btype == "VOLUME_DIR":
+            bak_tar = f"{bpath.rstrip('/')}.aof-bak-{ts}.tar.gz"
+            runner(
+                [
+                    *compose_base,
+                    "run",
+                    "--rm",
+                    "--no-deps",
+                    "-T",
+                    service,
+                    "tar",
+                    "-czf",
+                    bak_tar,
+                    "-C",
+                    bpath,
+                    ".",
+                ],
+                cwd=compose_dir,
+            )
+            backup_ref = f"volume-tar:{bak_tar}"
+        elif btype in ("POSTGRES_DUMP", "MYSQL_DUMP"):
+            if not db_was_running_prior:
+                backup_ref = f"initial-empty-skip:{btype.lower()}:{bpath}:{ts}"
+            else:
+                backup_ref, dump_rc, dump_err = _run_rdbms_dump(
+                    compose_base, btype, bpath, ts, backup_dir, compose_dir, secrets
+                )
+                if dump_rc != 0:
+                    elapsed_ms = int((_ce_time.monotonic() - started) * 1000)
+                    fail_summary = {
+                        "status": "FAILED",
+                        "command_sha256": mig.get("command_sha256"),
+                        "duration_ms": elapsed_ms,
+                        "backup_ref": None,
+                        "exit_code": dump_rc,
+                    }
+                    result_writer(fail_summary)
+                    raise RuntimeError(
+                        f"Pre-migration {btype} backup for '{bpath}' failed "
+                        f"(exit {dump_rc}); cutover aborted: {dump_err}"
+                    )
+
+    res = _ce_sp.run(
+        [*compose_base, "run", "--rm", "--no-deps", "-T", service, *argv],
+        cwd=compose_dir,
+        text=True,
+        capture_output=True,
+        timeout=timeout_s,
+    )
+    elapsed_ms = int((_ce_time.monotonic() - started) * 1000)
+    summary = {
+        "status": "SUCCEEDED" if res.returncode == 0 else "FAILED",
+        "command_sha256": mig.get("command_sha256"),
+        "duration_ms": elapsed_ms,
+        "backup_ref": backup_ref,
+        "exit_code": res.returncode,
+    }
+    result_writer(summary)
+    if res.returncode != 0:
+        combined = f"{res.stderr or ''}\n{res.stdout or ''}"
+        err = _redact_error_tail(combined, secrets)
+        raise RuntimeError(
+            f"Pre-deploy migration failed (exit {res.returncode}); cutover aborted: {err}"
+        )
+    return summary
+
+
+def _resolve_remote_compose_bin() -> list[str]:
+    probe = _ce_sp.run(["docker", "compose", "version"], capture_output=True)
+    if probe.returncode == 0:
+        return ["docker", "compose"]
+    return ["docker-compose"]
+
+
+def _execute_remote_cutover(payload: dict) -> None:
+    rdir = _ce_Path(payload["rdir"])
+    env_file = rdir / ".aof.env"
+    ovr_file = rdir / ".aof-override.yml"
+    try:
+        compose_bin = _resolve_remote_compose_bin()
+        compose_base = _compose_base_argv(
+            compose_bin,
+            payload["project"],
+            payload["compose_file"],
+            has_override=bool(payload.get("has_override")),
+            profiles=payload.get("compose_profiles") or [],
+        )
+
+        def _remote_runner(cmd, **kwargs):
+            return _ce_sp.run(cmd, check=True, **kwargs)
+
+        def _remote_writer(summary: dict) -> None:
+            _ce_sys.stdout.write("AOF_MIGRATION_RESULT:" + _ce_json.dumps(summary) + "\n")
+            _ce_sys.stdout.flush()
+
+        _orchestrate_pre_deploy_migration(
+            mig=payload.get("pre_deploy_migration"),
+            project=payload["project"],
+            deploy_mode=payload["deploy_mode"],
+            compose_base=compose_base,
+            compose_dir=rdir,
+            backup_dir=_ce_Path(payload["backup_dir"]),
+            infra_services=payload.get("infra_services") or [],
+            no_build_infra=bool(payload.get("no_build_up")),
+            skip_mig_build=True,
+            secrets=payload.get("secrets") or [],
+            runner=_remote_runner,
+            result_writer=_remote_writer,
+        )
+        if payload["deploy_mode"] == "REPO_COMPOSE":
+            up_cmd = [*compose_base, "up", "-d"]
+            if payload.get("no_build_up"):
+                up_cmd.append("--no-build")
+            up_cmd.append("--remove-orphans")
+            up_cmd.extend(payload.get("selected_services") or [])
+        else:
+            up_cmd = [*compose_base, "up", "-d", "app"]
+        _remote_runner(up_cmd, cwd=rdir)
+    finally:
+        env_file.unlink(missing_ok=True)
+        ovr_file.unlink(missing_ok=True)
+"""
+
+exec(_CUTOVER_ENGINE_SRC, globals())
+
+
+def _parse_compose_options(cfg: dict) -> tuple[list[str], list[str], dict[str, str]]:
+    if cfg.get("deploy_mode") != "REPO_COMPOSE":
+        return [], [], {}
+    raw = cfg.get("compose_options")
+    if not isinstance(raw, dict):
+        return [], [], {}
+    selected: list[str] = []
+    for item in raw.get("selected_services") or []:
+        svc = compose_guard.validate_service_name(str(item))
+        if svc not in selected:
+            selected.append(svc)
+    profiles: list[str] = []
+    for item in raw.get("compose_profiles") or []:
+        prof = compose_guard.validate_compose_profile(str(item))
+        if prof not in profiles:
+            profiles.append(prof)
+    overrides: dict[str, str] = {}
+    require_digest = bool(cfg.get("no_build"))
+    for k, v in (raw.get("image_overrides") or {}).items():
+        svc = compose_guard.validate_service_name(str(k))
+        overrides[svc] = compose_guard.validate_image_override_ref(
+            str(v), require_digest=require_digest
+        )
+    return selected, profiles, dict(sorted(overrides.items()))
+
+
+def _migration_backup_db_service(mig: object) -> str | None:
+    if not isinstance(mig, dict) or not mig.get("enabled") or not mig.get("backup_before_run"):
+        return None
+    btype = str(mig.get("backup_target_type") or "NONE")
+    bpath = str(mig.get("backup_target_path") or "").strip()
+    if btype in ("POSTGRES_DUMP", "MYSQL_DUMP") and bpath:
+        return compose_guard.validate_service_name(bpath)
+    return None
+
+
+def _select_remote_build_services(
+    compose_doc: dict,
+    selected_services: list[str],
+    compose_profiles: list[str],
+    mig: object,
+    no_build: bool,
+) -> list[str]:
+    if no_build:
+        return []
+    services_map = (compose_doc.get("services") or {}) if isinstance(compose_doc, dict) else {}
+    mig_svc = (
+        str(mig["service"])
+        if isinstance(mig, dict) and mig.get("enabled") and mig.get("service")
+        else None
+    )
+    active_profiles = set(compose_profiles)
+    selected_set = set(selected_services)
+    build_list: list[str] = []
+    for svc_name, svc_cfg in services_map.items():
+        sname = str(svc_name)
+        if not isinstance(svc_cfg, dict) or not svc_cfg.get("build"):
+            continue
+        if selected_set:
+            if sname not in selected_set and sname != mig_svc:
+                continue
+        else:
+            raw_profs = svc_cfg.get("profiles")
+            svc_profs = (
+                {raw_profs.strip()}
+                if isinstance(raw_profs, str) and raw_profs.strip()
+                else (
+                    {str(p).strip() for p in raw_profs if str(p).strip()}
+                    if isinstance(raw_profs, list)
+                    else set()
+                )
+            )
+            if svc_profs and not (svc_profs & active_profiles) and sname != mig_svc:
+                continue
+        build_list.append(sname)
+    return build_list
+
+
+def _capture_remote_migration_result(raw_out: object) -> None:
+    text = (
+        raw_out.decode("utf-8", errors="replace")
+        if isinstance(raw_out, bytes)
+        else str(raw_out or "")
+    )
+    for line in text.splitlines():
+        if line.startswith("AOF_MIGRATION_RESULT:"):
+            Path("migration_result.json").write_text(
+                line.removeprefix("AOF_MIGRATION_RESULT:").strip(),
+                encoding="utf-8",
+            )
+
+
+def _stage_remote_repo_source(
+    cfg: dict,
+    ssh_cmd: list[str],
+    rdir: str,
+    cfile: str,
+    snapshot_dir: Path,
+    snapshot_archive: Path | None,
+) -> bytes:
+    if cfg.get("source_mode") == "SNAPSHOT":
+        if snapshot_archive is None or not snapshot_archive.is_file():
+            raise RuntimeError("Verified snapshot archive missing for remote SSH deploy")
+        with snapshot_archive.open("rb") as arch_fh:
+            run(
+                [
+                    *ssh_cmd,
+                    f"tar --no-same-owner --no-same-permissions -xzf - -C '{rdir}'",
+                ],
+                stdin=arch_fh,
+            )
+        cpath = (snapshot_dir / cfile).resolve()
+        if not cpath.is_relative_to(snapshot_dir.resolve()) or not cpath.is_file():
+            raise RuntimeError(f"Compose file '{cfile}' not found in source snapshot")
+        committed_compose = cpath.read_bytes()
+    else:
+        tar_proc = subprocess.Popen(
+            ["git", "archive", "--format=tar", cfg["commit_sha"]],
+            cwd=snapshot_dir,
+            stdout=subprocess.PIPE,
+        )
+        assert tar_proc.stdout is not None
+        run([*ssh_cmd, f"tar -xf - -C '{rdir}'"], stdin=tar_proc.stdout)
+        if tar_proc.wait() != 0:
+            raise RuntimeError("git archive failed")
+        committed_compose = subprocess.check_output(
+            ["git", "show", f'{cfg["commit_sha"]}:{cfile}'], cwd=snapshot_dir
+        )
+    if cfg.get("expected_compose_sha256"):
+        import hashlib as _hl
+
+        if _hl.sha256(committed_compose).hexdigest() != cfg["expected_compose_sha256"]:
+            raise RuntimeError("Committed Compose file digest mismatch")
+    return committed_compose
+
+
+def _prebuild_and_stream_remote_images(
+    *,
+    project: str,
+    cfile: str,
+    snapshot_dir: Path,
+    dotenv_bytes: bytes,
+    override_yaml: str | None,
+    compose_profiles: list[str],
+    build_services: list[str],
+    ssh_cmd: list[str],
+) -> list[str]:
+    if not build_services:
+        return []
+    built_images: list[str] = []
+    local_env = snapshot_dir / ".aof.env"
+    local_ovr = snapshot_dir / ".aof-override.yml"
+    write_secret_file(local_env, dotenv_bytes)
+    if override_yaml is not None:
+        write_secret_file(local_ovr, override_yaml.encode("utf-8"))
+    local_base = _compose_base_argv(
+        ["docker-compose"],
+        project,
+        cfile,
+        has_override=(override_yaml is not None),
+        profiles=compose_profiles,
+    )
+    try:
+        run([*local_base, "build", *build_services], cwd=snapshot_dir)
+        cfg_out = run(
+            [*local_base, "config", "--format", "json"],
+            cwd=snapshot_dir,
+            text=True,
+            capture_output=True,
+        )
+        resolved = (json.loads(cfg_out.stdout).get("services") or {})
+        for sname in build_services:
+            img = str((resolved.get(sname) or {}).get("image") or f"{project}-{sname}")
+            if img not in built_images:
+                built_images.append(img)
+    finally:
+        local_env.unlink(missing_ok=True)
+        local_ovr.unlink(missing_ok=True)
+
+    save_proc = subprocess.Popen(["docker", "save", *built_images], stdout=subprocess.PIPE)
+    assert save_proc.stdout is not None
+    gzip_proc = subprocess.Popen(
+        ["gzip", "-1"], stdin=save_proc.stdout, stdout=subprocess.PIPE
+    )
+    save_proc.stdout.close()
+    assert gzip_proc.stdout is not None
+    run([*ssh_cmd, "gunzip | docker load"], stdin=gzip_proc.stdout)
+    gzip_proc.stdout.close()
+    if save_proc.wait() != 0 or gzip_proc.wait() != 0:
+        raise RuntimeError("Streaming built images over SSH failed")
+    return built_images
+
+
 def remote_ssh_deploy(
     cfg: dict,
     snapshot_dir: Path | None,
@@ -390,6 +1048,10 @@ def remote_ssh_deploy(
         project = cfg["compose_project_name"]
         cfile = "compose.json" if cfg["deploy_mode"] == "MANAGED_IMAGE" else cfg["compose_file"]
         dotenv_bytes = build_dotenv_bytes(cfg)
+        secrets = _extract_dotenv_secrets(dotenv_bytes)
+        selected_services, compose_profiles, image_overrides = _parse_compose_options(cfg)
+        override_yaml: str | None = None
+        infra_services: list[str] = []
         built_images: list[str] = []
         run([*ssh_cmd, f"mkdir -p -m 0700 '{rdir}'"])
         if cfg["deploy_mode"] == "MANAGED_IMAGE":
@@ -397,127 +1059,120 @@ def remote_ssh_deploy(
             run([*ssh_cmd, f"cat > '{rdir}/compose.json'"], input=managed_json.encode("utf-8"))
         else:
             assert snapshot_dir is not None
-            if cfg.get("source_mode") == "SNAPSHOT":
-                if snapshot_archive is None or not snapshot_archive.is_file():
-                    raise RuntimeError("Verified snapshot archive missing for remote SSH deploy")
-                with snapshot_archive.open("rb") as arch_fh:
-                    run(
-                        [
-                            *ssh_cmd,
-                            f"tar --no-same-owner --no-same-permissions -xzf - -C '{rdir}'",
-                        ],
-                        stdin=arch_fh,
-                    )
-                cpath = (snapshot_dir / cfile).resolve()
-                if not cpath.is_relative_to(snapshot_dir.resolve()) or not cpath.is_file():
-                    raise RuntimeError(f"Compose file '{cfile}' not found in source snapshot")
-                committed_compose = cpath.read_bytes()
-            else:
-                tar_proc = subprocess.Popen(
-                    ["git", "archive", "--format=tar", cfg["commit_sha"]],
-                    cwd=snapshot_dir,
-                    stdout=subprocess.PIPE,
-                )
-                assert tar_proc.stdout is not None
-                run([*ssh_cmd, f"tar -xf - -C '{rdir}'"], stdin=tar_proc.stdout)
-                if tar_proc.wait() != 0:
-                    raise RuntimeError("git archive failed")
-
-                committed_compose = subprocess.check_output(
-                    ["git", "show", f'{cfg["commit_sha"]}:{cfile}'], cwd=snapshot_dir
-                )
-            if cfg.get("expected_compose_sha256"):
-                import hashlib as _hl
-                if _hl.sha256(committed_compose).hexdigest() != cfg["expected_compose_sha256"]:
-                    raise RuntimeError("Committed Compose file digest mismatch")
-            compose_doc = compose_guard.yaml.safe_load(
-                committed_compose.decode("utf-8")
+            committed_compose = _stage_remote_repo_source(
+                cfg, ssh_cmd, rdir, cfile, snapshot_dir, snapshot_archive
             )
-            services_map = (compose_doc.get("services") or {}) if isinstance(compose_doc, dict) else {}
-            build_services = [
-                str(svc_name)
-                for svc_name, svc_cfg in services_map.items()
-                if isinstance(svc_cfg, dict) and svc_cfg.get("build")
-            ]
-            if build_services:
-                local_env = snapshot_dir / ".aof.env"
-                write_secret_file(local_env, dotenv_bytes)
-                try:
-                    run(
-                        [
-                            "docker-compose",
-                            "-p",
-                            project,
-                            "-f",
-                            cfile,
-                            "--env-file",
-                            ".aof.env",
-                            "build",
-                            *build_services,
-                        ],
-                        cwd=snapshot_dir,
-                    )
-                    cfg_out = run(
-                        [
-                            "docker-compose",
-                            "-p",
-                            project,
-                            "-f",
-                            cfile,
-                            "--env-file",
-                            ".aof.env",
-                            "config",
-                            "--format",
-                            "json",
-                        ],
-                        cwd=snapshot_dir,
-                        text=True,
-                        capture_output=True,
-                    )
-                    resolved = (json.loads(cfg_out.stdout).get("services") or {})
-                    for sname in build_services:
-                        img = str((resolved.get(sname) or {}).get("image") or f"{project}-{sname}")
-                        if img not in built_images:
-                            built_images.append(img)
-                finally:
-                    if local_env.exists():
-                        local_env.unlink()
-
-                save_proc = subprocess.Popen(
-                    ["docker", "save", *built_images],
-                    stdout=subprocess.PIPE,
+            effective_yaml, override_yaml = compose_guard.prepare_overridden_compose(
+                committed_compose.decode("utf-8"),
+                image_overrides,
+                require_digest=bool(cfg.get("no_build")),
+            )
+            parsed_raw = compose_guard.yaml.safe_load(effective_yaml)
+            raw_services = (parsed_raw.get("services") or {}) if isinstance(parsed_raw, dict) else {}
+            entry_for_guard = cfg.get("entry_service") or next(iter(raw_services), "")
+            compose_doc = (
+                compose_guard.validate_repo_compose(
+                    effective_yaml,
+                    str(entry_for_guard),
+                    cfg.get("allowed_bind_prefixes") or (),
+                    require_digest_locked=bool(cfg.get("no_build")),
                 )
-                assert save_proc.stdout is not None
-                gzip_proc = subprocess.Popen(
-                    ["gzip", "-1"],
-                    stdin=save_proc.stdout,
-                    stdout=subprocess.PIPE,
+                if entry_for_guard
+                else (parsed_raw if isinstance(parsed_raw, dict) else {})
+            )
+            mig = cfg.get("pre_deploy_migration")
+            if isinstance(mig, dict) and mig.get("enabled") and mig.get("service"):
+                infra_services = compose_guard.resolve_infra_bootstrap_services(
+                    compose_doc,
+                    cfg.get("entry_service"),
+                    str(mig["service"]),
+                    selected_services=selected_services,
+                    compose_profiles=compose_profiles,
+                    backup_db_service=_migration_backup_db_service(mig),
                 )
-                save_proc.stdout.close()
-                assert gzip_proc.stdout is not None
-                run([*ssh_cmd, "gunzip | docker load"], stdin=gzip_proc.stdout)
-                gzip_proc.stdout.close()
-                if save_proc.wait() != 0 or gzip_proc.wait() != 0:
-                    raise RuntimeError("Streaming built images over SSH failed")
+            build_services = _select_remote_build_services(
+                compose_doc,
+                selected_services,
+                compose_profiles,
+                mig,
+                bool(cfg.get("no_build")),
+            )
+            built_images = _prebuild_and_stream_remote_images(
+                project=project,
+                cfile=cfile,
+                snapshot_dir=snapshot_dir,
+                dotenv_bytes=dotenv_bytes,
+                override_yaml=override_yaml,
+                compose_profiles=compose_profiles,
+                build_services=build_services,
+                ssh_cmd=ssh_cmd,
+            )
 
         run(
             [*ssh_cmd, f"umask 077 && cat > '{rdir}/.aof.env'"],
             input=dotenv_bytes,
         )
-        if cfg["deploy_mode"] == "REPO_COMPOSE":
-            build_flag = "--no-build" if (built_images or cfg.get("no_build")) else ""
-            up_flags = (
-                f"-p '{project}' -f '{cfile}' --env-file .aof.env up -d {build_flag} --remove-orphans"
-            ).strip()
-        else:
-            up_flags = f"-p '{project}' -f compose.json --env-file .aof.env up -d app"
-        remote_sh = (
-            f"set -e; cd '{rdir}'; "
-            "trap 'rm -f .aof.env' EXIT; "
-            f"if docker compose version >/dev/null 2>&1; then docker compose {up_flags}; "
-            f"else docker-compose {up_flags}; fi"
+        if override_yaml is not None:
+            run(
+                [*ssh_cmd, f"umask 077 && cat > '{rdir}/.aof-override.yml'"],
+                input=override_yaml.encode("utf-8"),
+            )
+        remote_payload = {
+            "rdir": rdir,
+            "backup_dir": f'{cfg["remote_deploy_dir"]}/.aof-backups',
+            "project": project,
+            "compose_file": cfile,
+            "deploy_mode": cfg["deploy_mode"],
+            "has_override": override_yaml is not None,
+            "compose_profiles": compose_profiles,
+            "selected_services": selected_services,
+            "infra_services": infra_services,
+            "no_build_up": bool(built_images or cfg.get("no_build")),
+            "pre_deploy_migration": cfg.get("pre_deploy_migration"),
+            "secrets": secrets,
+        }
+        remote_script = (
+            _CUTOVER_ENGINE_SRC
+            + "\n_execute_remote_cutover(_ce_json.loads("
+            + repr(json.dumps(remote_payload))
+            + "))\n"
         )
-        run([*ssh_cmd, remote_sh])
+        remote_failed = False
+        try:
+            remote_res = run(
+                [*ssh_cmd, "python3", "-"],
+                input=remote_script.encode("utf-8"),
+                capture_output=True,
+            )
+            _capture_remote_migration_result(getattr(remote_res, "stdout", ""))
+        except subprocess.CalledProcessError as exc:
+            remote_failed = True
+            _capture_remote_migration_result(exc.stdout)
+            err_raw = (
+                exc.stderr.decode("utf-8", errors="replace")
+                if isinstance(exc.stderr, bytes)
+                else str(exc.stderr or "")
+            )
+            raise RuntimeError(
+                f"Remote SSH deploy failed (exit {exc.returncode}): "
+                f"{_redact_error_tail(err_raw, secrets)}"
+            ) from exc
+        except Exception:
+            remote_failed = True
+            raise
+        finally:
+            if remote_failed:
+                cleanup_py = (
+                    "from pathlib import Path\n"
+                    f"r = Path({rdir!r})\n"
+                    "(r / '.aof.env').unlink(missing_ok=True)\n"
+                    "(r / '.aof-override.yml').unlink(missing_ok=True)\n"
+                )
+                subprocess.run(
+                    [*ssh_cmd, "python3", "-"],
+                    input=cleanup_py.encode("utf-8"),
+                    capture_output=True,
+                )
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -645,17 +1300,114 @@ PYEOF"""
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def _run_pre_deploy_migration_local(
+    cfg: dict,
+    compose_dir: Path,
+    compose_file_arg: str,
+    *,
+    compose_base: list[str] | None = None,
+    infra_services: list[str] | None = None,
+    secrets: list[str] | None = None,
+) -> dict | None:
+    project = cfg["compose_project_name"]
+    base = compose_base or _compose_base_argv(
+        ["docker-compose"], project, compose_file_arg
+    )
+    backup_root = Path(os.environ.get("AOF_BACKUP_ROOT", "/tmp/aof-backups"))
+    return _orchestrate_pre_deploy_migration(
+        mig=cfg.get("pre_deploy_migration"),
+        project=project,
+        deploy_mode=cfg["deploy_mode"],
+        compose_base=base,
+        compose_dir=compose_dir,
+        backup_dir=backup_root / project,
+        infra_services=infra_services or [],
+        no_build_infra=bool(cfg.get("no_build")),
+        skip_mig_build=bool(cfg.get("no_build")),
+        secrets=secrets or [],
+        runner=run,
+        result_writer=lambda summary: Path("migration_result.json").write_text(
+            json.dumps(summary), encoding="utf-8"
+        ),
+    )
+
+
+def _deploy_local_repo_compose(
+    cfg: dict,
+    snapshot_dir: Path,
+    compose_doc: dict,
+    override_yaml: str | None,
+    selected_services: list[str],
+    compose_profiles: list[str],
+) -> None:
+    project = cfg["compose_project_name"]
+    dotenv_bytes = build_dotenv_bytes(cfg)
+    secrets = _extract_dotenv_secrets(dotenv_bytes)
+    env_path = snapshot_dir / ".aof.env"
+    ovr_path = snapshot_dir / ".aof-override.yml"
+    write_secret_file(env_path, dotenv_bytes)
+    if override_yaml is not None:
+        write_secret_file(ovr_path, override_yaml.encode("utf-8"))
+    compose_base = _compose_base_argv(
+        ["docker-compose"],
+        project,
+        cfg["compose_file"],
+        has_override=(override_yaml is not None),
+        profiles=compose_profiles,
+    )
+    mig = cfg.get("pre_deploy_migration")
+    infra_services: list[str] = []
+    if isinstance(mig, dict) and mig.get("enabled") and mig.get("service"):
+        infra_services = compose_guard.resolve_infra_bootstrap_services(
+            compose_doc,
+            cfg.get("entry_service"),
+            str(mig["service"]),
+            selected_services=selected_services,
+            compose_profiles=compose_profiles,
+            backup_db_service=_migration_backup_db_service(mig),
+        )
+    try:
+        _run_pre_deploy_migration_local(
+            cfg,
+            snapshot_dir,
+            cfg["compose_file"],
+            compose_base=compose_base,
+            infra_services=infra_services,
+            secrets=secrets,
+        )
+        build_opt = "--no-build" if cfg.get("no_build") else "--build"
+        run(
+            [
+                *compose_base,
+                "up",
+                "-d",
+                build_opt,
+                "--remove-orphans",
+                *selected_services,
+            ],
+            cwd=snapshot_dir,
+        )
+    finally:
+        env_path.unlink(missing_ok=True)
+        ovr_path.unlink(missing_ok=True)
+
+
 def main() -> None:
     action = sys.argv[1]
     cfg = json.loads(Path("aof_spec.json").read_text(encoding="utf-8"))
     project = cfg["compose_project_name"]
-    snapshot_dir = Path("/tmp/aof-releases") / project / cfg["commit_sha"]
+    configured_staging = os.environ.get("AOF_RELEASE_STAGING_DIR", "").strip()
+    staging_root = Path(configured_staging) if configured_staging else Path("/tmp/aof-releases")
+    snapshot_dir = staging_root / project / cfg["commit_sha"]
     managed_json = (
         Path("compose.json").read_text(encoding="utf-8")
         if cfg["deploy_mode"] == "MANAGED_IMAGE"
         else None
     )
     snapshot_archive: Path | None = None
+    selected_services, compose_profiles, image_overrides = _parse_compose_options(cfg)
+    override_yaml: str | None = None
+    compose_doc: dict = {}
     try:
         if action == "deploy" and cfg["deploy_mode"] == "REPO_COMPOSE":
             snapshot_archive = checkout_snapshot(cfg, snapshot_dir)
@@ -667,43 +1419,52 @@ def main() -> None:
                 import hashlib as _hl
                 if _hl.sha256(compose_bytes).hexdigest() != cfg["expected_compose_sha256"]:
                     raise RuntimeError("Compose file digest does not match authorized release snapshot")
-            compose_guard.validate_repo_compose(
-                compose_bytes.decode("utf-8"),
+            compose_text = compose_bytes.decode("utf-8")
+            effective_yaml, override_yaml = compose_guard.prepare_overridden_compose(
+                compose_text,
+                image_overrides,
+                require_digest=bool(cfg.get("no_build")),
+            )
+            compose_doc = compose_guard.validate_repo_compose(
+                effective_yaml,
                 cfg["entry_service"],
                 cfg["allowed_bind_prefixes"],
                 require_digest_locked=bool(cfg.get("no_build")),
             )
+            if cfg["target_type"] == "LOCAL_COMPOSE":
+                rel_binds = compose_guard.find_relative_bind_mounts(effective_yaml)
+                if rel_binds and not configured_staging:
+                    sample = ", ".join(
+                        f"{item['service']}:{item['source']}" for item in rel_binds[:5]
+                    )
+                    raise RuntimeError(
+                        "LOCAL_COMPOSE deployment cannot mount relative host bind path(s) "
+                        f"({sample}) in Docker-out-of-Docker without shared host staging. "
+                        "Configure AOF_RELEASE_STAGING_DIR mounted at an identical path on host "
+                        "and trusted-cd-1, bake files via Dockerfile COPY / named volumes, or "
+                        "deploy with REMOTE_SSH_COMPOSE."
+                    )
         if action == "deploy":
             if cfg["target_type"] == "REMOTE_SSH_COMPOSE":
                 remote_ssh_deploy(cfg, snapshot_dir, managed_json, snapshot_archive=snapshot_archive)
             elif cfg["deploy_mode"] == "REPO_COMPOSE":
-                env_path = snapshot_dir / ".aof.env"
-                write_secret_file(env_path, build_dotenv_bytes(cfg))
-                try:
-                    build_opt = "--no-build" if cfg.get("no_build") else "--build"
-                    run(
-                        [
-                            "docker-compose",
-                            "-p",
-                            project,
-                            "-f",
-                            cfg["compose_file"],
-                            "--env-file",
-                            ".aof.env",
-                            "up",
-                            "-d",
-                            build_opt,
-                            "--remove-orphans",
-                        ],
-                        cwd=snapshot_dir,
-                    )
-                finally:
-                    if env_path.exists():
-                        env_path.unlink()
+                _deploy_local_repo_compose(
+                    cfg,
+                    snapshot_dir,
+                    compose_doc,
+                    override_yaml,
+                    selected_services,
+                    compose_profiles,
+                )
             else:
+                dotenv_bytes = build_dotenv_bytes(cfg)
+                secrets = _extract_dotenv_secrets(dotenv_bytes)
                 env_path = Path(".aof.env")
-                write_secret_file(env_path, build_dotenv_bytes(cfg))
+                write_secret_file(env_path, dotenv_bytes)
                 try:
+                    _run_pre_deploy_migration_local(
+                        cfg, Path("."), "compose.json", secrets=secrets
+                    )
                     run(
                         [
                             "docker-compose",
@@ -719,8 +1480,7 @@ def main() -> None:
                         ]
                     )
                 finally:
-                    if env_path.exists():
-                        env_path.unlink()
+                    env_path.unlink(missing_ok=True)
         elif action == "verify":
             if cfg["target_type"] == "REMOTE_SSH_COMPOSE":
                 marker = remote_ssh_probe(cfg)
@@ -899,6 +1659,8 @@ class JenkinsComposeDeploymentAdapter(JenkinsAdapter):
             "remote_deploy_dir": spec.remote_deploy_dir,
             "expected_compose_sha256": spec.expected_compose_sha256,
             "no_build": bool(spec.no_build),
+            "pre_deploy_migration": spec.pre_deploy_migration,
+            "compose_options": spec.compose_options,
         }
         spec_b64 = base64.b64encode(
             json.dumps(cfg_payload).encode("utf-8")
@@ -961,7 +1723,7 @@ class JenkinsComposeDeploymentAdapter(JenkinsAdapter):
         stage('verify-health') {{
             steps {{
                 {verify_step}
-                archiveArtifacts artifacts: 'marker.txt', allowEmptyArchive: true
+                archiveArtifacts artifacts: 'marker.txt,migration_result.json', allowEmptyArchive: true
             }}
         }}
     }}
@@ -1028,6 +1790,7 @@ class JenkinsComposeDeploymentAdapter(JenkinsAdapter):
             spec.deploy_mode == "MANAGED_IMAGE"
             and spec.target_type == "LOCAL_COMPOSE"
             and not spec.env_credential_id
+            and not spec.pre_deploy_migration
         )
         submitting = False
         expected_ctrl = self._expected_controller(ctx, client_run_token)

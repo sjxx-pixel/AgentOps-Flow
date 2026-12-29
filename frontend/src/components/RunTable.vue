@@ -71,11 +71,13 @@ defineProps<{ rows: Run[]; blueprints?: Blueprint[]; projects?: Map<string, Proj
 
 .list-head { background: var(--subtle); color: var(--muted); font-weight: 600; font-size: 12px; border-radius: 8px; padding-block: 10px; }
 .list-head span { white-space: nowrap; }
+.run-record { transition: background-color .14s; }
 .run-record + .run-record { border-top: 1px solid var(--border); }
 .run-record:hover, .run-record:focus-within { background: var(--canvas); }
 .run-record time, .run-record > svg, .source a + .branch { color: var(--muted); font-size: 12px; }
 .run-record time, .trigger, .duration { white-space: nowrap; }
-.run-record > svg { justify-self: end; }
+.run-record > svg { justify-self: end; transition: transform .16s var(--ease), color .16s; }
+.run-record:hover > svg { transform: translateX(2px); color: var(--accent); }
 .run-id { font-size: 12.5px; font-weight: 500; color: var(--ink); white-space: nowrap; }
 .source { display: grid; justify-items: center; gap: 2px; min-width: 0; }
 .source-proj { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: center; }

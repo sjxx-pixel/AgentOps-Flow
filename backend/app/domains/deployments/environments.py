@@ -34,6 +34,11 @@ from app.schemas.deployments import (
     EnvironmentDecommission,
     EnvironmentPatch,
     EnvironmentView,
+    normalize_compose_options,
+)
+from app.domains.deployments.persistence_policy import (
+    extract_migration_digest,
+    normalize_persistence_policy,
 )
 from .cleanup import ACTIVE_RELEASE_STATUSES
 
@@ -47,14 +52,14 @@ def environment(db, ctx, identifier):
     )
 
 
-def _env_keys_for(
+def _open_env_bundle(
     db: Session,
     ctx: AccessContext,
     secrets: SecretProvider | None,
     env_credential_id: str | None,
-) -> list[str]:
+) -> dict[str, str]:
     if not env_credential_id or secrets is None:
-        return []
+        return {}
     row = db.execute(
         select(Credential.ciphertext, Credential.key_version).where(
             Credential.workspace_id == ctx.workspace_id,
@@ -63,7 +68,7 @@ def _env_keys_for(
         )
     ).one_or_none()
     if not row:
-        return []
+        return {}
     try:
         raw = (
             secrets.open(ctx, env_credential_id, SealedSecret(*row))
@@ -72,10 +77,99 @@ def _env_keys_for(
         )
         parsed = json.loads(raw)
         if isinstance(parsed, dict):
-            return sorted(str(k) for k in parsed.keys())
+            return {str(k): str(v) for k, v in parsed.items()}
     except (InvalidTag, ValueError):
-        return []
-    return []
+        return {}
+    return {}
+
+
+def _env_keys_for(
+    db: Session,
+    ctx: AccessContext,
+    secrets: SecretProvider | None,
+    env_credential_id: str | None,
+) -> list[str]:
+    return sorted(_open_env_bundle(db, ctx, secrets, env_credential_id).keys())
+
+
+def _merge_env_bundle_update(
+    existing: dict[str, str],
+    *,
+    env_vars: dict[str, str] | None,
+    mode: str,
+    remove_env_keys: list[str] | None,
+) -> dict[str, str]:
+    remove_set: set[str] = set()
+    if remove_env_keys is not None:
+        for raw_key in remove_env_keys:
+            if not isinstance(raw_key, str) or not raw_key.strip():
+                raise ValueError("remove_env_keys must contain non-empty variable names")
+            remove_set.add(raw_key.strip())
+    incoming = validate_env_vars(env_vars) if env_vars is not None else {}
+    overlap = sorted(remove_set.intersection(incoming.keys()))
+    if overlap:
+        raise ValueError(
+            f"Environment variable(s) cannot be both updated and removed: {', '.join(overlap)}"
+        )
+    merged = dict(incoming) if mode == "REPLACE" else dict(existing)
+    for key in remove_set:
+        merged.pop(key, None)
+    if mode != "REPLACE":
+        merged.update(incoming)
+    return validate_env_vars(merged)
+
+
+def _apply_compose_options_patch(
+    row: DeploymentEnvironment, data: EnvironmentPatch, fields: set[str]
+) -> None:
+    candidate = (
+        data.compose_options if "compose_options" in fields else row.compose_options_json
+    )
+    try:
+        row.compose_options_json = normalize_compose_options(
+            candidate,
+            deploy_mode=row.deploy_mode,
+            entry_service=row.entry_service,
+            protection_level=row.protection_level,
+        )
+    except ValueError as exc:
+        raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
+
+
+def _apply_env_bundle_patch(
+    db: Session,
+    ctx: AccessContext,
+    row: DeploymentEnvironment,
+    data: EnvironmentPatch,
+    fields: set[str],
+    secrets: SecretProvider | None,
+    artifacts_root: Path | None,
+) -> None:
+    has_env_vars = "env_vars" in fields and data.env_vars is not None
+    has_remove_keys = "remove_env_keys" in fields and bool(data.remove_env_keys)
+    if not has_env_vars and not has_remove_keys:
+        return
+    if secrets is None:
+        raise ServiceError(500, "INTERNAL_ERROR", "SecretProvider unavailable")
+    try:
+        existing = _open_env_bundle(db, ctx, secrets, row.env_credential_id)
+        merged = _merge_env_bundle_update(
+            existing,
+            env_vars=data.env_vars if has_env_vars else None,
+            mode=data.env_vars_mode,
+            remove_env_keys=data.remove_env_keys if has_remove_keys else None,
+        )
+        row.env_credential_id = _seal_env_bundle(
+            db,
+            ctx,
+            secrets,
+            artifacts_root,
+            row.compose_project_name[-20:],
+            row.env_credential_id,
+            merged,
+        )
+    except ValueError as exc:
+        raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
 
 
 def environment_view(
@@ -247,6 +341,25 @@ def create_environment(
             bool(data.allow_skipped_gate),
         )
     )
+    persistence_policy_json = None
+    if data.persistence_policy is not None:
+        try:
+            persistence_policy_json = normalize_persistence_policy(
+                data.persistence_policy, data.allowed_bind_prefixes
+            )
+        except ValueError as exc:
+            raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
+        if extract_migration_digest(persistence_policy_json) and ctx.principal.machine:
+            raise forbidden()
+    try:
+        compose_options_json = normalize_compose_options(
+            data.compose_options,
+            deploy_mode=data.deploy_mode,
+            entry_service=data.entry_service,
+            protection_level=protection_level,
+        )
+    except ValueError as exc:
+        raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
     row = DeploymentEnvironment(
         workspace_id=ctx.workspace_id,
         project_id=project_id,
@@ -272,6 +385,8 @@ def create_environment(
         minimum_evidence_trust=data.minimum_evidence_trust,
         require_evaluation=require_evaluation,
         allow_skipped_gate=allow_skipped_gate,
+        persistence_policy_json=persistence_policy_json,
+        compose_options_json=compose_options_json,
         compose_project_name=compose_project_name,
     )
     db.add(row)
@@ -426,21 +541,29 @@ def patch_environment(
         row.ssh_host, row.ssh_user, row.ssh_known_hosts = h, u, kh
         if not row.remote_deploy_dir:
             row.remote_deploy_dir = f"/opt/agentopsflow/{row.compose_project_name}"
-    if "env_vars" in fields and data.env_vars is not None:
-        if secrets is None:
-            raise ServiceError(500, "INTERNAL_ERROR", "SecretProvider unavailable")
+    if "persistence_policy" in fields:
         try:
-            row.env_credential_id = _seal_env_bundle(
-                db,
-                ctx,
-                secrets,
-                artifacts_root,
-                row.compose_project_name[-20:],
-                row.env_credential_id,
-                data.env_vars,
+            normalized_policy = normalize_persistence_policy(
+                data.persistence_policy,
+                list(row.allowed_bind_prefixes_json or []),
             )
         except ValueError as exc:
             raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
+        old_mig = extract_migration_digest(row.persistence_policy_json)
+        new_mig = extract_migration_digest(normalized_policy)
+        if old_mig != new_mig and ctx.principal.machine:
+            raise forbidden()
+        row.persistence_policy_json = normalized_policy
+    elif row.persistence_policy_json is not None and "allowed_bind_prefixes" in fields:
+        try:
+            row.persistence_policy_json = normalize_persistence_policy(
+                row.persistence_policy_json,
+                list(row.allowed_bind_prefixes_json or []),
+            )
+        except ValueError as exc:
+            raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
+    _apply_compose_options_patch(row, data, fields)
+    _apply_env_bundle_patch(db, ctx, row, data, fields, secrets, artifacts_root)
     row.version_no += 1
     append(db, ctx, "PATCH /environments/{id}", "deployment_environment", row.id)
     db.flush()
@@ -533,7 +656,7 @@ def locked():
 
 
 def check_owner(env, expected):
-    if env.locked_by_release_id != expected:
+    if env.locked_by_bootstrap_job_id is not None or env.locked_by_release_id != expected:
         raise locked()
 
 
@@ -542,3 +665,14 @@ def set_owner(env, expected, owner):
     check_owner(env, expected)
     env.locked_by_release_id = owner
     env.locked_until = utcnow() + timedelta(seconds=60) if owner else None
+
+
+def check_bootstrap_owner(env, expected):
+    if env.locked_by_release_id is not None or env.locked_by_bootstrap_job_id != expected:
+        raise locked()
+
+
+def set_bootstrap_owner(env, expected, owner):
+    check_bootstrap_owner(env, expected)
+    env.locked_by_bootstrap_job_id = owner
+    env.locked_until = utcnow() + timedelta(seconds=120) if owner else None

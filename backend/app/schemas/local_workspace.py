@@ -1,8 +1,10 @@
 from datetime import datetime
+import ipaddress
+import re
 from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, Field, field_validator, model_validator
 
 from app.schemas.governance import Input, Resource
 from app.schemas.projects import Name, ProjectCreate, Version
@@ -108,6 +110,99 @@ class LocalProjectBindingCreate(Input):
         return self
 
 
+_COMPOSE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.ya?ml$", re.IGNORECASE)
+_COMPOSE_SERVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _clean_compose_filename(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if ".." in cleaned or "/" in cleaned or "\\" in cleaned or not _COMPOSE_FILENAME_RE.fullmatch(cleaned):
+        raise ValueError("compose_file must be a safe Compose YAML filename in the project root")
+    return cleaned
+
+
+def _clean_compose_services(values: list[str] | None) -> list[str] | None:
+    if values is None:
+        return None
+    if len(values) > 32:
+        raise ValueError("At most 32 Compose services may be selected")
+    out: list[str] = []
+    for raw in values:
+        cleaned = str(raw).strip()
+        if not _COMPOSE_SERVICE_RE.fullmatch(cleaned):
+            raise ValueError(f"Invalid Compose service name '{raw}'")
+        if cleaned not in out:
+            out.append(cleaned)
+    return out
+
+
+class ComposeDepsConfig(BaseModel):
+    auto_start: bool = True
+    compose_file: str | None = None
+    selected_services: list[str] | None = None
+
+    @field_validator("compose_file")
+    @classmethod
+    def _validate_file(cls, value: str | None) -> str | None:
+        return _clean_compose_filename(value)
+
+    @field_validator("selected_services")
+    @classmethod
+    def _validate_services(cls, value: list[str] | None) -> list[str] | None:
+        return _clean_compose_services(value)
+
+
+class LocalBindingComposeDepsConfigUpdate(Input):
+    version_no: Version
+    auto_start: bool = True
+    compose_file: str | None = None
+    selected_services: list[str] | None = None
+
+    @field_validator("compose_file")
+    @classmethod
+    def _validate_file(cls, value: str | None) -> str | None:
+        return _clean_compose_filename(value)
+
+    @field_validator("selected_services")
+    @classmethod
+    def _validate_services(cls, value: list[str] | None) -> list[str] | None:
+        return _clean_compose_services(value)
+
+
+class ComposeDepsInspectInput(Input):
+    compose_file: str | None = None
+    selected_services: list[str] | None = None
+
+    @field_validator("compose_file")
+    @classmethod
+    def _validate_file(cls, value: str | None) -> str | None:
+        return _clean_compose_filename(value)
+
+    @field_validator("selected_services")
+    @classmethod
+    def _validate_services(cls, value: list[str] | None) -> list[str] | None:
+        return _clean_compose_services(value)
+
+
+class ComposeDepsActionInput(Input):
+    compose_file: str | None = None
+    services: list[str] | None = None
+
+    @field_validator("compose_file")
+    @classmethod
+    def _validate_file(cls, value: str | None) -> str | None:
+        return _clean_compose_filename(value)
+
+    @field_validator("services")
+    @classmethod
+    def _validate_services(cls, value: list[str] | None) -> list[str] | None:
+        return _clean_compose_services(value)
+
+
 class LocalProjectBindingView(VersionedResource):
     host_id: str
     authorized_root_id: str
@@ -117,6 +212,13 @@ class LocalProjectBindingView(VersionedResource):
     project_status: str | None = None
     discovery_digest: str | None
     local_stack_evidence_json: dict | None
+    compose_deps_config_json: ComposeDepsConfig | None = None
+
+
+class LocalBindingEvidenceUpdate(Input):
+    version_no: Version
+    discovery_digest: Digest | None = None
+    local_stack_evidence_json: dict
 
 
 class HealthProbeSpec(Input):
@@ -247,14 +349,52 @@ class BatchProjectRegisterResponse(BaseModel):
 StrictPort = Annotated[int, Field(strict=True, ge=1, le=65535)]
 
 
+def _validate_ip_literal(value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > 64 or "%" in cleaned or "/" in cleaned:
+        raise ValueError("Expected a valid IPv4 or IPv6 bind address")
+    addr = ipaddress.ip_address(cleaned)
+    if addr.is_multicast:
+        raise ValueError("Multicast bind addresses are not allowed")
+    return str(addr)
+
+
 class RuntimeActionInput(Input):
-    bind_address: Literal["127.0.0.1", "::1"] = "127.0.0.1"
+    bind_address: str | None = None
     override_port: StrictPort | None = None
+
+    @model_validator(mode="after")
+    def validate_address(self) -> Self:
+        if self.bind_address is not None:
+            self.bind_address = _validate_ip_literal(self.bind_address)
+        return self
+
+
+class ForceReleaseRuntimeInput(Input):
+    version_no: Version
+    reason: str = Field(
+        default="Operator forced release of UNKNOWN runtime",
+        min_length=3,
+        max_length=256,
+    )
+
+    @model_validator(mode="after")
+    def _clean_reason(self) -> Self:
+        cleaned = self.reason.strip()
+        if len(cleaned) < 3:
+            raise ValueError("Reason must contain at least 3 non-whitespace characters")
+        self.reason = cleaned
+        return self
 
 
 class CheckPortsInput(Input):
-    bind_address: Literal["127.0.0.1", "::1"] = "127.0.0.1"
+    bind_address: str = "127.0.0.1"
     extra_ports: list[StrictPort] = Field(default_factory=list, max_length=16)
+
+    @model_validator(mode="after")
+    def validate_address(self) -> Self:
+        self.bind_address = _validate_ip_literal(self.bind_address)
+        return self
 
 
 class PortOverrideCapabilityView(BaseModel):

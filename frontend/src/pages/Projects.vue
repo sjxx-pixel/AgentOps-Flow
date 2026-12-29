@@ -93,6 +93,10 @@ onBeforeUnmount(() => {
   window.removeEventListener('aof:open-local-discovery', onOpenDiscovery)
 })
 
+watch(() => route.query.discover, val => {
+  if (!isArchivedView.value && val === '1') discoveryOpen.value = true
+})
+
 watch([query, () => props.viewMode], () => {
   page.value = 1
   deletionNotice.value = ''
@@ -279,7 +283,7 @@ function openArchivedPage() {
       <p>{{ t('Archiving stops new runs and releases. History is preserved.') }}</p>
       <Failure :error="update.error.value" />
       <template #footer>
-        <div class="toolbar actions">
+        <div class="toolbar actions dialog-footer">
           <el-button :disabled="update.busy.value" @click="archiving = undefined">{{ t('Cancel') }}</el-button>
           <el-button type="warning" :loading="update.busy.value" @click="archiving && toggle(archiving)">{{ t('Archive') }}</el-button>
         </div>
@@ -292,7 +296,7 @@ function openArchivedPage() {
       <p>{{ t('Restore this archived project to resume daily operations? Original project ID, directory bindings, and history will be preserved.') }}</p>
       <Failure :error="update.error.value" />
       <template #footer>
-        <div class="toolbar actions">
+        <div class="toolbar actions dialog-footer">
           <el-button :disabled="update.busy.value" @click="restoring = undefined">{{ t('Cancel') }}</el-button>
           <el-button type="primary" :loading="update.busy.value" @click="restoring && toggle(restoring)">{{ t('Restore Project') }}</el-button>
         </div>
@@ -312,7 +316,9 @@ function openArchivedPage() {
   grid-template-columns: auto minmax(140px, 1fr) minmax(200px, 1.45fr) auto auto;
   border-top: 1px solid var(--border);
   padding: 17px 8px;
+  transition: background-color .14s;
 }
+.project-row:hover { background: color-mix(in srgb, var(--active) 32%, transparent); }
 
 .project-row:last-child { padding-bottom: 2px; }
 .project-name > a { color: var(--ink); font-size: 15px; font-weight: 650; overflow-wrap: break-word; }

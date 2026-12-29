@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any
 
 from app.core.db import one, scoped
 from app.core.errors import ServiceError
+from app.schemas.quality_gates import SUPPORTED_TEST_METRICS as SUPPORTED_TEST_METRICS
 from app.domains.evaluations.baseline import (
     is_baseline_eligible,
     validate_baseline_eligibility,
@@ -73,6 +74,26 @@ class CompiledGatePolicy:
             if isinstance(item, dict) and item.get("outcome") == "SKIPPED"
         }
         return bool(self.baseline_delta_rule_ids - skipped_ids)
+
+
+def validate_policy_rules(rules: Sequence[Any]) -> None:
+    """Validate QualityGatePolicy rules before persistence (e.g. canonical JUnit TEST metrics)."""
+    supported_text = ", ".join(SUPPORTED_TEST_METRICS)
+    for rule in rules:
+        source = rule.get("source") if isinstance(rule, Mapping) else getattr(rule, "source", None)
+        metric = rule.get("metric") if isinstance(rule, Mapping) else getattr(rule, "metric", None)
+        rule_id = rule.get("id") if isinstance(rule, Mapping) else getattr(rule, "id", None)
+        if source == "TEST" and metric not in SUPPORTED_TEST_METRICS:
+            raise ServiceError(
+                422,
+                "UNSUPPORTED_TEST_METRIC",
+                f"Unsupported TEST metric '{metric}'. Supported TEST metrics: {supported_text}",
+                details={
+                    "rule_id": rule_id,
+                    "metric": metric,
+                    "supported_metrics": list(SUPPORTED_TEST_METRICS),
+                },
+            )
 
 
 def compile_gate_policy(policy: QualityGatePolicy) -> CompiledGatePolicy:

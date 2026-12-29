@@ -25,7 +25,12 @@ from app.adapters.protocols import (
 from app.core.config import Settings
 from app.core.context import AccessContext
 from app.core.errors import ServiceError
-from app.core.eval_policy import encoded_config, eval_stage, resolve_profiles
+from app.core.eval_policy import (
+    encoded_config,
+    eval_stage,
+    normalize_stage_engines,
+    resolve_profiles,
+)
 from app.core.security_guards import (
     GitEndpointError,
     controller_identity,
@@ -651,7 +656,12 @@ class JenkinsAdapter:
             allowed = self._effective_eval_egress(db, ctx, blueprint, stage, parameters)
             raw = db.scalar(select(Workspace.model_settings_json).where(Workspace.id == ctx.workspace_id))
             try:
-                selected = resolve_profiles(config, ModelSettings.model_validate(raw or {}).by_id, allowed)
+                source = dict(config) if isinstance(config, dict) else {}
+                if stage.get("engines") is not None:
+                    source["engines"] = normalize_stage_engines(stage)
+                selected = resolve_profiles(
+                    source, ModelSettings.model_validate(raw or {}).by_id, allowed
+                )
                 encoded = encoded_config(config, selected)
             except ValueError:
                 raise DispatchRejected("Invalid evaluation profile or egress policy") from None

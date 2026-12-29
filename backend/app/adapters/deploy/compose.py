@@ -45,6 +45,7 @@ class ComposeReleaseSpec(ReleaseSpec):
     source_snapshot_id: str | None = None
     snapshot_fetch_token: str | None = None
     provider: str | None = None
+    pre_deploy_migration: dict | None = None
 
 
 def manifest(spec: ComposeReleaseSpec) -> str:

@@ -15,6 +15,7 @@ from aof_hostd.agent import HostAgent
 from aof_hostd.config import Config
 from aof_hostd.discovery import directory_identity
 from aof_hostd.snapshot import (
+    SnapshotLimitError,
     capture_and_upload_snapshot,
     is_secret_filename,
     package_local_directory,
@@ -326,3 +327,121 @@ def test_chunked_upload_and_host_agent_snapshot_command(tmp_path: Path):
     assert delivered[-1][1]["status"] == "SUCCEEDED"
     assert delivered[-1][1]["result_json"]["snapshot_id"] == "snap-123"
     assert delivered[-1][1]["result_json"]["mode"] == "snapshot"
+
+
+def test_secret_filter_env_templates_and_public_frontend_env_verification(tmp_path: Path):
+    for safe_tmpl in (
+        ".env.example",
+        ".env.prod.example",
+        ".env.beta.example",
+        ".env.staging.sample",
+        ".env.ci.template",
+    ):
+        assert is_secret_filename(safe_tmpl) is False
+    for blocked in (".env", ".env.local", ".env.prod", ".env.production.local", ".env.example.local"):
+        assert is_secret_filename(blocked) is True
+
+    root = tmp_path / "ws"
+    proj = root / "fullstack"
+    proj.mkdir(parents=True)
+    (proj / ".env.prod.example").write_text("DB_HOST=localhost\n", encoding="utf-8")
+    (proj / ".env.beta.example").write_text("API_PORT=8000\n", encoding="utf-8")
+    (proj / ".env").write_text("VITE_API_URL=/api\n", encoding="utf-8")
+
+    # Non-frontend dir with .env.production (no package.json) must stay excluded
+    (proj / "config").mkdir()
+    (proj / "config" / ".env.production").write_text("VITE_API_URL=/api\n", encoding="utf-8")
+
+    # Frontend package dir with clean public build env files
+    fe = proj / "frontend"
+    fe.mkdir()
+    (fe / "package.json").write_text('{"name":"ui"}\n', encoding="utf-8")
+    (fe / ".env.production").write_text(
+        "# public build config\nVITE_API_BASE_URL=/api\nNEXT_PUBLIC_APP_NAME=Demo\nPUBLIC_PATH=/\n",
+        encoding="utf-8",
+    )
+    (fe / ".env.development").write_text(
+        "REACT_APP_TITLE=Dev\nVUE_APP_MODE=dev\nNUXT_PUBLIC_API=http://127.0.0.1:8000\n",
+        encoding="utf-8",
+    )
+    # .env.local inside frontend must STILL be excluded even with VITE_* vars
+    (fe / ".env.local").write_text("VITE_API_BASE_URL=/local\n", encoding="utf-8")
+    # Secret-bearing .env.staging inside frontend must STILL be excluded
+    (fe / ".env.staging").write_text(
+        "VITE_API_BASE_URL=/api\nVITE_OPENAI_API_KEY=sk-proj-1234567890abcdef\n",
+        encoding="utf-8",
+    )
+
+    # Another frontend dir with secret value under innocent VITE_ key must be excluded
+    web = proj / "web"
+    web.mkdir()
+    (web / "package.json").write_text('{"name":"web"}\n', encoding="utf-8")
+    (web / ".env.production").write_text(
+        "VITE_ENDPOINT=https://admin:hunter2@db.example.com\n",
+        encoding="utf-8",
+    )
+
+    pack = package_local_directory(root, "fullstack")
+    try:
+        with tarfile.open(pack.archive_path, "r:gz") as tf:
+            names = set(tf.getnames())
+        assert ".env.prod.example" in names
+        assert ".env.beta.example" in names
+        assert "frontend/.env.production" in names
+        assert "frontend/.env.development" in names
+        assert ".env" not in names
+        assert "config/.env.production" not in names
+        assert "frontend/.env.local" not in names
+        assert "frontend/.env.staging" not in names
+        assert "web/.env.production" not in names
+    finally:
+        pack.archive_path.unlink(missing_ok=True)
+
+
+def test_aofignore_and_cap_overflow_reports_offending_path_and_size(tmp_path: Path):
+    root = tmp_path / "ws"
+    proj = root / "ai_app"
+    (proj / "models").mkdir(parents=True)
+    (proj / "outputs").mkdir()
+    (proj / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    (proj / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (proj / "models" / "weights.gguf").write_bytes(b"W" * 4096)
+    (proj / "outputs" / "result.bin").write_bytes(b"R" * 4096)
+    # .aofignore excludes large local artifacts; attempting !.env must NOT override secret exclusion
+    (proj / ".aofignore").write_text("*.gguf\noutputs/\n!.env\n", encoding="utf-8")
+
+    pack = package_local_directory(root, "ai_app", max_file_bytes=1024)
+    try:
+        assert pack.excluded_counts["aofignore"] >= 2
+        assert pack.excluded_counts["secret_files"] == 1
+        with tarfile.open(pack.archive_path, "r:gz") as tf:
+            names = set(tf.getnames())
+        assert "app.py" in names
+        assert "models/weights.gguf" not in names
+        assert "outputs/result.bin" not in names
+        assert ".env" not in names
+    finally:
+        pack.archive_path.unlink(missing_ok=True)
+
+    # Cap overflow reports exact offending relative path and size
+    (proj / "data").mkdir()
+    (proj / "data" / "oversized.bin").write_bytes(b"X" * 2048)
+    with pytest.raises(SnapshotLimitError) as exc_file:
+        package_local_directory(root, "ai_app", max_file_bytes=1024)
+    assert exc_file.value.code == "SNAPSHOT_FILE_TOO_LARGE"
+    assert exc_file.value.offending_path == "data/oversized.bin"
+    assert exc_file.value.size_bytes == 2048
+    assert "data/oversized.bin" in str(exc_file.value)
+    assert "2048" in str(exc_file.value)
+
+    with pytest.raises(SnapshotLimitError) as exc_total:
+        package_local_directory(root, "ai_app", max_file_bytes=4096, max_uncompressed_bytes=1500)
+    assert exc_total.value.code == "SNAPSHOT_UNCOMPRESSED_TOO_LARGE"
+    assert exc_total.value.offending_path == "data/oversized.bin"
+    assert "data/oversized.bin" in str(exc_total.value)
+
+    with pytest.raises(SnapshotLimitError) as exc_files:
+        package_local_directory(root, "ai_app", max_file_bytes=4096, max_files=1)
+    assert exc_files.value.code == "SNAPSHOT_TOO_MANY_FILES"
+    assert exc_files.value.offending_path is not None
+    assert exc_files.value.offending_path in str(exc_files.value)

@@ -39,7 +39,18 @@ MAX_SCANNED_ENTRIES = 2000
 
 
 def _assert_safe_entry(path: Path, *, expect_dir: bool) -> os.stat_result:
-    info = os.lstat(path)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        raise ServiceError(
+            404, "KNOWLEDGE_PATH_NOT_FOUND", "Target knowledge path does not exist"
+        ) from None
+    except NotADirectoryError:
+        raise ServiceError(422, "INVALID_PATH", "Target path is not a directory") from None
+    except PermissionError:
+        raise ServiceError(
+            422, "UNSAFE_PATH", "Permission denied accessing target knowledge path"
+        ) from None
     is_reparse = bool(getattr(info, "st_file_attributes", 0) & 0x0400)
     if stat.S_ISLNK(info.st_mode) or is_reparse:
         raise ServiceError(422, "UNSAFE_PATH", "Symlinks and junctions are forbidden")
@@ -68,7 +79,18 @@ def _safe_relative_parts(relative: str) -> tuple[str, ...]:
 
 
 def _jailed_resolve(root: Path, relative: str, *, expect_dir: bool) -> Path:
-    base = Path(os.path.realpath(root, strict=True))
+    try:
+        base = Path(os.path.realpath(root, strict=True))
+    except FileNotFoundError:
+        raise ServiceError(
+            404, "KNOWLEDGE_PATH_NOT_FOUND", "Target knowledge root does not exist"
+        ) from None
+    except NotADirectoryError:
+        raise ServiceError(422, "INVALID_PATH", "Target path is not a directory") from None
+    except PermissionError:
+        raise ServiceError(
+            422, "UNSAFE_PATH", "Permission denied accessing target knowledge root"
+        ) from None
     _assert_safe_entry(base, expect_dir=True)
     current = base
     parts = _safe_relative_parts(relative)
@@ -76,7 +98,16 @@ def _jailed_resolve(root: Path, relative: str, *, expect_dir: bool) -> Path:
         current = current / part
         is_last = idx == len(parts) - 1
         _assert_safe_entry(current, expect_dir=(expect_dir or not is_last))
-        resolved = Path(os.path.realpath(current, strict=True))
+        try:
+            resolved = Path(os.path.realpath(current, strict=True))
+        except FileNotFoundError:
+            raise ServiceError(
+                404, "KNOWLEDGE_PATH_NOT_FOUND", "Target knowledge path does not exist"
+            ) from None
+        except PermissionError:
+            raise ServiceError(
+                422, "UNSAFE_PATH", "Permission denied accessing target knowledge path"
+            ) from None
         if not resolved.is_relative_to(base):
             raise ServiceError(422, "UNSAFE_PATH", "Path escapes authorized root")
     return current
@@ -88,6 +119,79 @@ def _read_bounded_file(file_path: Path, max_item_bytes: int) -> tuple[bytes, boo
         file_size = os.fstat(fh.fileno()).st_size
         chunk = fh.read(max_item_bytes)
     return chunk, file_size > len(chunk)
+
+
+def _trim_trailing_utf8(data: bytes) -> bytes:
+    """Drop an incomplete trailing UTF-8 multibyte sequence caused by byte truncation."""
+    n = len(data)
+    if n == 0:
+        return data
+    i = n - 1
+    while i >= max(0, n - 4) and (data[i] & 0xC0) == 0x80:
+        i -= 1
+    if i < 0:
+        return data
+    lead = data[i]
+    if lead < 0x80:
+        expected = 1
+    elif 0xC2 <= lead <= 0xDF:
+        expected = 2
+    elif 0xE0 <= lead <= 0xEF:
+        expected = 3
+    elif 0xF0 <= lead <= 0xF4:
+        expected = 4
+    else:
+        return data
+    return data[:i] if (n - i) < expected else data
+
+
+def _truncate_utf8_text(text: str, max_utf8_bytes: int) -> tuple[str, bool]:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_utf8_bytes:
+        return text, False
+    if max_utf8_bytes <= 0:
+        return "", True
+    trimmed = _trim_trailing_utf8(encoded[:max_utf8_bytes])
+    return trimmed.decode("utf-8", errors="strict"), True
+
+
+def _decode_gb18030(raw: bytes, *, was_truncated: bool) -> tuple[str, bool] | None:
+    try:
+        return raw.decode("gb18030", errors="strict"), False
+    except UnicodeDecodeError:
+        if not was_truncated:
+            return None
+    for trim in (1, 2, 3):
+        if len(raw) <= trim:
+            break
+        try:
+            return raw[:-trim].decode("gb18030", errors="strict"), True
+        except UnicodeDecodeError:
+            continue
+    return None
+
+
+def _decode_bounded_text(
+    raw: bytes, *, was_truncated: bool, max_utf8_bytes: int
+) -> tuple[str, str, bool]:
+    """Decode UTF-8 (stripping BOM) or Windows GBK/CP936/GB18030 on valid char boundaries."""
+    has_bom = raw.startswith(b"\xef\xbb\xbf")
+    utf8_candidate = _trim_trailing_utf8(raw) if was_truncated else raw
+    encoding = "utf-8-sig" if has_bom else "utf-8"
+    text_truncated = was_truncated
+    try:
+        text = utf8_candidate.decode(encoding, errors="strict")
+    except UnicodeDecodeError:
+        gb_res = None if has_bom else _decode_gb18030(raw, was_truncated=was_truncated)
+        if gb_res is not None:
+            text, gb_trimmed = gb_res
+            encoding = "gb18030"
+            text_truncated = text_truncated or gb_trimmed
+        else:
+            text = utf8_candidate.decode("utf-8-sig", errors="replace")
+            encoding = "utf-8-replace"
+    text, cap_trimmed = _truncate_utf8_text(text, max_utf8_bytes)
+    return text, encoding, (text_truncated or cap_trimmed)
 
 
 def _scan_dir_bounded(
@@ -167,7 +271,7 @@ def _collect_control_plane_candidates(
             ):
                 continue
             if stat.S_ISDIR(info.st_mode):
-                if entry.name in SKIP_DIRS or entry.name.startswith("."):
+                if entry.name.casefold() in SKIP_DIRS or entry.name.startswith("."):
                     continue
                 if depth < max_depth:
                     subdirs.append((path, depth + 1))
@@ -239,7 +343,13 @@ def _read_control_plane_files(
         read_bytes_spent += len(raw_bytes)
         if b"\x00" in raw_bytes[:1024]:
             continue
-        text = raw_bytes.decode("utf-8", errors="replace")
+        utf8_budget = min(budget.max_item_bytes, budget.max_bytes - total_bytes)
+        text, detected_encoding, item_truncated = _decode_bounded_text(
+            raw_bytes, was_truncated=item_truncated, max_utf8_bytes=utf8_budget
+        )
+        if not text and raw_bytes:
+            truncated = True
+            break
         if query and query not in rel_posix.lower() and query not in text.lower():
             continue
         if matched_index < offset:
@@ -264,6 +374,7 @@ def _read_control_plane_files(
                     "extension": file_path.suffix.lower(),
                     "original_size_bytes": st.st_size,
                     "truncated": item_truncated,
+                    "encoding": detected_encoding,
                 },
             )
         )
@@ -316,6 +427,25 @@ class LocalFileKnowledgeConnector:
         self.shared_control_plane_roots = shared_control_plane_roots
         self.host_companion_reader = host_companion_reader
 
+    @staticmethod
+    def _resolve_workspace_subdir(root_dir: Path, workspace_id: str) -> Path:
+        try:
+            return _jailed_resolve(root_dir, workspace_id, expect_dir=True)
+        except FileNotFoundError:
+            raise ServiceError(
+                404,
+                "KNOWLEDGE_ROOT_NOT_FOUND",
+                "Workspace directory does not exist under control-plane knowledge root",
+            ) from None
+        except ServiceError as exc:
+            if exc.code == "KNOWLEDGE_PATH_NOT_FOUND":
+                raise ServiceError(
+                    404,
+                    "KNOWLEDGE_ROOT_NOT_FOUND",
+                    "Workspace directory does not exist under control-plane knowledge root",
+                ) from None
+            raise
+
     def _resolve_control_plane_root(
         self, ctx: AccessContext, config: dict[str, Any]
     ) -> tuple[Path, str, bool]:
@@ -334,14 +464,7 @@ class LocalFileKnowledgeConnector:
         if root_name:
             for candidate in ws_roots:
                 if candidate.name == root_name:
-                    try:
-                        ws_dir = _jailed_resolve(candidate, ctx.workspace_id, expect_dir=True)
-                    except FileNotFoundError:
-                        raise ServiceError(
-                            404,
-                            "KNOWLEDGE_ROOT_NOT_FOUND",
-                            "Workspace directory does not exist under control-plane knowledge root",
-                        ) from None
+                    ws_dir = self._resolve_workspace_subdir(candidate, ctx.workspace_id)
                     return ws_dir, candidate.name, True
             for candidate in shared_roots:
                 if candidate.name == root_name:
@@ -358,14 +481,7 @@ class LocalFileKnowledgeConnector:
             chosen = ws_roots[0]
             if not chosen.exists():
                 raise ServiceError(404, "KNOWLEDGE_ROOT_NOT_FOUND", "Configured control-plane root does not exist")
-            try:
-                ws_dir = _jailed_resolve(chosen, ctx.workspace_id, expect_dir=True)
-            except FileNotFoundError:
-                raise ServiceError(
-                    404,
-                    "KNOWLEDGE_ROOT_NOT_FOUND",
-                    "Workspace directory does not exist under control-plane knowledge root",
-                ) from None
+            ws_dir = self._resolve_workspace_subdir(chosen, ctx.workspace_id)
             return ws_dir, chosen.name, True
 
         chosen_shared = shared_roots[0]

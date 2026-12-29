@@ -19,6 +19,8 @@ from app.schemas.governance import (
     JenkinsSettings,
     Login,
     Me,
+    ModelConnectionTestRequest,
+    ModelConnectionTestView,
     ModelSettings,
     NewCredential,
     ObservabilityConnectionView,
@@ -181,6 +183,20 @@ def models(ctx: Admin, service: Service):
 @router.put("/settings/models", response_model=ModelSettings)
 def save_models(data: ModelSettings, ctx: Admin, service: Service):
     return service.settings(ctx, "models", data)
+
+
+@router.post("/settings/models/test", response_model=ModelConnectionTestView)
+def test_model_settings(
+    data: ModelConnectionTestRequest,
+    ctx: Admin,
+    request: Request,
+    service: Service,
+) -> ModelConnectionTestView:
+    return service.test_model_connection(
+        ctx,
+        data,
+        transport=getattr(request.app.state.llm, "transport", None),
+    )
 
 
 @router.get("/settings/observability", response_model=ObservabilitySettings)

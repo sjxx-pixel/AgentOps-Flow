@@ -8,10 +8,12 @@ from sqlalchemy.orm.exc import StaleDataError
 from app.adapters.ci import CIUnavailable, DispatchRejected, JenkinsAdapter
 from app.adapters.deploy import ComposeReleaseSpec
 from app.adapters.deploy.compose_guard import validate_repo_compose
+from app.adapters.deploy.provenance import canonical_compose_options
 from app.adapters.protocols import ExecutionRef, RepoRef
 from app.core.db import scoped
 from app.core.errors import ServiceError
 from app.core.context import Principal
+from app.core.redaction import Redactor
 from app.core.security_guards import controller_identity
 from app.domains.audit import append
 from app.domains.evaluations.runs import clean
@@ -190,6 +192,7 @@ def _verify_compose_outside_tx(state, ctx, pre_check) -> tuple[str | None, str |
         protection,
         pinned_digest,
         pinned_compose_sha,
+        image_overrides,
     ) = pre_check
     compose_bytes = None
     if kind == "SNAPSHOT_COMPOSE":
@@ -223,6 +226,7 @@ def _verify_compose_outside_tx(state, ctx, pre_check) -> tuple[str | None, str |
             entry_service,
             prefixes,
             require_digest_locked=(protection == "PROTECTED"),
+            image_overrides=image_overrides or None,
         )
     except (UnicodeDecodeError, ValueError):
         return "AUTHORIZATION_DRIFT", None, False
@@ -242,9 +246,23 @@ def _verify_compose_outside_tx(state, ctx, pre_check) -> tuple[str | None, str |
     return None, expected_compose_sha, False
 
 
+def _resolve_pre_deploy_migration(row, env) -> dict | None:
+    if row.is_rollback:
+        return None
+    policy = getattr(env, "persistence_policy_json", None)
+    if not isinstance(policy, dict):
+        return None
+    mig = policy.get("pre_deploy_migration")
+    if isinstance(mig, dict) and mig.get("enabled"):
+        return dict(mig)
+    return None
+
+
 def _build_release_spec(
     db, ctx, row, env, run, project, *, first: bool, expected_compose_sha: str | None
 ) -> ComposeReleaseSpec:
+    pre_mig = _resolve_pre_deploy_migration(row, env)
+    compose_opts = canonical_compose_options(getattr(env, "compose_options_json", None))
     if run.source_snapshot_id is not None:
         snap_token: str | None = None
         if first:
@@ -289,6 +307,8 @@ def _build_release_spec(
             source_snapshot_id=run.source_snapshot_id,
             snapshot_fetch_token=snap_token,
             provider=None,
+            pre_deploy_migration=pre_mig,
+            compose_options=compose_opts,
         )
     git_provider, url, default_branch = require_git_binding(project)
     return ComposeReleaseSpec(
@@ -322,6 +342,8 @@ def _build_release_spec(
         no_build=(env.protection_level == "PROTECTED"),
         source_mode="GIT",
         provider=git_provider,
+        pre_deploy_migration=pre_mig,
+        compose_options=compose_opts,
     )
 
 
@@ -398,6 +420,9 @@ def reconcile_release(state, ctx, identifier):
                     env.protection_level,
                     row.image_digest,
                     row.compose_content_sha256,
+                    dict(
+                        ((getattr(env, "compose_options_json", None) or {}).get("image_overrides") or {})
+                    ),
                 )
             else:
                 pre_check = (
@@ -411,6 +436,9 @@ def reconcile_release(state, ctx, identifier):
                     env.protection_level,
                     row.image_digest,
                     row.compose_content_sha256,
+                    dict(
+                        ((getattr(env, "compose_options_json", None) or {}).get("image_overrides") or {})
+                    ),
                 )
 
     # Phase 1b: Perform storage / Git content verification OUTSIDE any open DB transaction (F01, F13, N03).
@@ -578,7 +606,21 @@ def reconcile_release(state, ctx, identifier):
     if first:
         try:
             ref = provider.start(ctx, spec, token)
-        except DispatchRejected:
+        except DispatchRejected as exc:
+            redactor = (
+                redactor_for(state, ctx)
+                if hasattr(state, "secrets") and hasattr(state, "artifacts")
+                else None
+            )
+            raw_reason = str(exc).strip()
+            if raw_reason:
+                safe_reason = (
+                    redactor.redact(raw_reason)
+                    if redactor is not None
+                    else Redactor().redact(raw_reason)
+                )[:256]
+            else:
+                safe_reason = "Submission rejected before deployment"
             with state.sessions.begin() as db:
                 row = release(db, ctx, identifier)
                 env = environment(db, ctx, row.environment_id)
@@ -588,7 +630,7 @@ def reconcile_release(state, ctx, identifier):
                     ctx,
                     env,
                     row,
-                    "Submission rejected before deployment",
+                    safe_reason,
                     unsubmitted=True,
                 )
             return

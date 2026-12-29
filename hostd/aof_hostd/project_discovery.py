@@ -20,7 +20,31 @@ from pathlib import Path, PurePosixPath
 from time import monotonic
 from typing import Any
 
+from .compose_deps import extract_compose_infra_hints
+from .dep_catalog import (
+    JS_INFRA_PACKAGES,
+    PYTHON_INFRA_PACKAGES as CATALOG_PYTHON_INFRA_PACKAGES,
+)
 from .discovery import MAX_FILE_BYTES, NODE, PYTHON, SKIP, jailed
+from .env_matcher import (
+    collect_entry_core_requirements,
+    collect_project_python_requirements,
+    extract_launch_script_hints,
+    extract_launch_script_venv_paths,
+    match_python_environment,
+)
+from .network_addrs import detect_host_network_addresses
+from .port_inference import (
+    apply_project_port_inference,
+    extract_compose_app_ports,
+    extract_compose_python_targets,
+    extract_js_config_ports,
+    extract_node_entry_port,
+    extract_python_entry_port,
+    extract_script_soft_port,
+    scan_dir_port_hints,
+    strip_internal_service_keys,
+)
 
 PROJECT_MAX_DEPTH = 6
 MAX_DIRS = 2000
@@ -61,7 +85,6 @@ def _contains_absolute_path(cmd: str) -> bool:
 
 INTERNAL_CODE_DIRS = frozenset(
     {
-        "src",
         "mock",
         "mocks",
         "test",
@@ -139,25 +162,7 @@ INFRA_SERVICES = frozenset(
         "neo4j",
     }
 )
-PYTHON_INFRA_PACKAGES = {
-    "pymysql": "mysql",
-    "mysqlclient": "mysql",
-    "aiomysql": "mysql",
-    "mysql-connector-python": "mysql",
-    "psycopg": "postgresql",
-    "psycopg2": "postgresql",
-    "psycopg2-binary": "postgresql",
-    "asyncpg": "postgresql",
-    "redis": "redis",
-    "pymongo": "mongodb",
-    "motor": "mongodb",
-    "pymilvus": "milvus",
-    "qdrant-client": "qdrant",
-    "chromadb": "chromadb",
-    "pika": "rabbitmq",
-    "celery": "celery",
-    "elasticsearch": "elasticsearch",
-}
+PYTHON_INFRA_PACKAGES = dict(CATALOG_PYTHON_INFRA_PACKAGES)
 PYTHON_FRAMEWORKS = {
     "fastapi": "FastAPI",
     "flask": "Flask",
@@ -185,11 +190,6 @@ JS_FRAMEWORKS = {
     "astro": "Astro",
 }
 REQ_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*")
-VITE_PORT_RE = re.compile(r"\bserver\s*:\s*\{[^{}]{0,400}?\bport\s*:\s*(\d{2,5})", re.S)
-VITE_PROXY_TARGET_RE = re.compile(
-    r"(?:target\s*:\s*['\"]|https?://(?:localhost|127\.0\.0\.1):)(\d{2,5})"
-)
-UVICORN_PORT_RE = re.compile(r"uvicorn\.run\([^)]{0,300}?\bport\s*=\s*(\d{2,5})", re.S)
 DEV_SCRIPT_ORDER = ("dev", "serve", "start")
 SERVER_SCRIPT_HINTS = (
     "vite",
@@ -245,28 +245,21 @@ def _read_bounded(root: Path, relative: str) -> bytes | None:
 
 
 def _conda_env_names() -> list[str]:
-    roots: set[Path] = set()
-    for env_var in ("CONDA_PREFIX", "CONDA_EXE"):
-        raw = os.environ.get(env_var)
-        if not raw:
-            continue
-        p = Path(raw)
-        if env_var == "CONDA_EXE":
-            roots.add(p.parent.parent / "envs")
-        elif p.parent.name.lower() == "envs":
-            roots.add(p.parent)
-        else:
-            roots.add(p / "envs")
-    for cmd in ("conda", "python"):
-        found = shutil.which(cmd)
-        if not found:
-            continue
-        base = Path(found).resolve().parent
-        roots.add(base / "envs")
-        roots.add(base.parent / "envs")
+    from .process import _iter_conda_env_candidates
+
     names: set[str] = set()
     py_rel = Path("python.exe") if os.name == "nt" else Path("bin/python")
-    for envs_dir in roots:
+    direct_envs, roots = _iter_conda_env_candidates()
+    for cand in direct_envs:
+        if (
+            cand.name
+            and not cand.name.startswith(".")
+            and cand.parent.name.lower() == "envs"
+            and _safe_lstat_kind(cand) == "dir"
+            and _safe_lstat_kind(cand / py_rel) == "file"
+        ):
+            names.add(cand.name)
+    for envs_dir in set(roots):
         if _safe_lstat_kind(envs_dir) != "dir":
             continue
         try:
@@ -296,6 +289,12 @@ def _find_pm_available() -> list[str]:
     for pm in ("pnpm", "yarn"):
         if shutil.which(pm):
             available.append(pm)
+        elif pm == "pnpm" and os.name == "nt":
+            for env_key, rel in (("PNPM_HOME", "pnpm.exe"), ("LOCALAPPDATA", "pnpm/pnpm.exe")):
+                base = os.environ.get(env_key)
+                if base and _safe_lstat_kind(Path(base) / rel) == "file":
+                    available.append(pm)
+                    break
     return available
 
 
@@ -306,6 +305,7 @@ def detect_host_environments() -> dict[str, Any]:
         "has_uv": bool(shutil.which("uv")),
         "has_node": bool(shutil.which("node.exe" if os.name == "nt" else "node")),
         "package_managers": _find_pm_available(),
+        "network_addresses": detect_host_network_addresses(),
     }
 
 
@@ -354,11 +354,7 @@ _VENV_PYTHON_NAME_RE = re.compile(
 )
 
 
-def _venv_python_exists(venv_path: Path) -> bool:
-    bin_dir = venv_path / ("Scripts" if os.name == "nt" else "bin")
-    if _safe_lstat_kind(bin_dir) != "dir":
-        return False
-    exe_path = bin_dir / ("python.exe" if os.name == "nt" else "python")
+def _is_safe_python_exe(exe_path: Path) -> bool:
     try:
         info = os.lstat(exe_path)
     except OSError:
@@ -375,6 +371,18 @@ def _venv_python_exists(venv_path: Path) -> bool:
     if getattr(info, "st_file_attributes", 0) & 0x0400:
         return False
     return stat.S_ISREG(info.st_mode)
+
+
+def _venv_python_exists(venv_path: Path) -> bool:
+    bin_dir = venv_path / ("Scripts" if os.name == "nt" else "bin")
+    if _safe_lstat_kind(bin_dir) == "dir":
+        exe_path = bin_dir / ("python.exe" if os.name == "nt" else "python")
+        if _is_safe_python_exe(exe_path):
+            return True
+    # Windows Conda-in-prefix `.venv` places `python.exe` at the environment root.
+    if os.name == "nt":
+        return _is_safe_python_exe(venv_path / "python.exe")
+    return False
 
 
 def _scan_dir_markers_cached(
@@ -412,6 +420,36 @@ def _has_workspace_manifest(root: Path, rel: str, markers: dict[str, Any]) -> bo
     return isinstance(doc, dict) and bool(doc.get("workspaces"))
 
 
+_SHARED_ROOT_FILES = frozenset({".env", ".env.example", "Dockerfile", "Makefile", "README.md"})
+_SHARED_ROOT_SUFFIXES = (".bat", ".sh", ".ps1", ".py")
+
+
+def _has_shared_root_clue(markers: dict[str, Any]) -> bool:
+    if markers["has_venv"] or (_SHARED_ROOT_FILES & markers["files"]):
+        return True
+    return any(f.lower().endswith(_SHARED_ROOT_SUFFIXES) for f in markers["files"])
+
+
+def _is_multi_python_service_parent(
+    markers: dict[str, Any],
+    *,
+    git_children: int,
+    project_children: int,
+    py_service_dirs: set[str],
+    js_service_dirs: set[str],
+    py_dirs_with_manifest: set[str],
+    py_dirs_with_venv: set[str],
+) -> bool:
+    """Detect a multi-Python-service project (no JS, no nested git repos) without hardcoding names."""
+    if git_children != 0 or js_service_dirs or len(py_service_dirs) < 2:
+        return False
+    if project_children != len(py_service_dirs):
+        return False
+    if _has_shared_root_clue(markers) or len(py_dirs_with_manifest) < len(py_service_dirs):
+        return True
+    return len(py_service_dirs) <= 4 and not py_dirs_with_venv
+
+
 def _peek_children_structure(
     folder: Path,
     markers: dict[str, Any],
@@ -429,6 +467,8 @@ def _peek_children_structure(
     project_children = 0
     py_service_dirs: set[str] = set()
     js_service_dirs: set[str] = set()
+    py_dirs_with_manifest: set[str] = set()
+    py_dirs_with_venv: set[str] = set()
     truncated = False
     for idx, dname in enumerate(visible_dirs):
         if idx >= 48 or (deadline is not None and monotonic() >= deadline):
@@ -446,22 +486,35 @@ def _peek_children_structure(
             project_children += 1
             continue
         sub_has_js = "package.json" in sub_m["files"]
-        sub_has_py = bool(
-            ({"pyproject.toml", "requirements.txt"} | set(PYTHON)) & sub_m["files"]
-        )
+        sub_has_py_manifest = bool({"pyproject.toml", "requirements.txt"} & sub_m["files"])
+        sub_has_py = sub_has_py_manifest or bool(set(PYTHON) & sub_m["files"])
         if sub_m["has_compose"] or sub_has_js or sub_has_py or _has_own_entry(sub_m):
             project_children += 1
         if sub_has_js:
             js_service_dirs.add(dname)
         if sub_has_py:
             py_service_dirs.add(dname)
-    # Require distinct complementary directories for multi-service parent detection.
-    is_multi_service_parent = (
+            if sub_has_py_manifest:
+                py_dirs_with_manifest.add(dname)
+            if sub_m["has_venv"]:
+                py_dirs_with_venv.add(dname)
+    # Recognize both complementary (Python + JS) and multi-Python-service projects.
+    complementary_parent = (
         git_children == 0
         and bool(py_service_dirs)
         and bool(js_service_dirs)
         and any(p != j for p in py_service_dirs for j in js_service_dirs)
     )
+    multi_py_parent = _is_multi_python_service_parent(
+        markers,
+        git_children=git_children,
+        project_children=project_children,
+        py_service_dirs=py_service_dirs,
+        js_service_dirs=js_service_dirs,
+        py_dirs_with_manifest=py_dirs_with_manifest,
+        py_dirs_with_venv=py_dirs_with_venv,
+    )
+    is_multi_service_parent = complementary_parent or multi_py_parent
     return {
         "has_children": bool(visible_dirs),
         "git_children": git_children,
@@ -514,13 +567,20 @@ def _collect_directory_signals(
     duplicate_pkg_name: bool,
 ) -> tuple[list[str], bool, bool]:
     is_root = rel == "."
+    has_standalone_root_entry = _has_own_entry(markers) and (
+        not is_root
+        or (
+            child_summary["git_children"] == 0
+            and child_summary["project_children"] < 2
+        )
+    )
     has_own_project_signal = (
         bool(markers["has_git"])
         or bool(markers["has_compose"])
         or has_workspace_manifest
         or _has_own_manifest(markers)
         or bool(child_summary["is_multi_service_parent"])
-        or (_has_own_entry(markers) and not is_root)
+        or has_standalone_root_entry
     )
     flag_pairs = (
         (is_root, "AUTHORIZED_ROOT"),
@@ -721,27 +781,78 @@ def browse_directory(
     return result
 
 
+def _is_zero_arg_callable(fn: ast.FunctionDef) -> bool:
+    args = fn.args
+    if len(args.posonlyargs) + len(args.args) > len(args.defaults):
+        return False
+    return all(default is not None for default in args.kw_defaults)
+
+
+def _node_imports_subdir(node: ast.stmt, subdir: str | None) -> bool:
+    if not subdir:
+        return False
+    dotted = subdir.replace("/", ".")
+    top = subdir.split("/", 1)[0]
+    prefixes = {dotted, top}
+    if isinstance(node, ast.ImportFrom):
+        if node.level > 0:
+            return True
+        return bool(
+            node.module
+            and any(node.module == p or node.module.startswith(p + ".") for p in prefixes)
+        )
+    if isinstance(node, ast.Import):
+        return any(
+            alias.name == p or alias.name.startswith(p + ".")
+            for alias in node.names
+            for p in prefixes
+        )
+    return False
+
+
+def _entry_imports_top_pkg(raw: bytes, top_pkg: str) -> bool:
+    try:
+        tree = ast.parse(raw.decode("utf-8-sig", errors="replace"))
+    except (SyntaxError, RecursionError, ValueError):
+        return False
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            if node.module == top_pkg or node.module.startswith(top_pkg + "."):
+                return True
+        elif isinstance(node, ast.Import):
+            if any(
+                alias.name == top_pkg or alias.name.startswith(top_pkg + ".")
+                for alias in node.names
+            ):
+                return True
+    return False
+
+
 def _parse_python_entry(raw: bytes, subdir: str | None) -> dict[str, Any]:
     """Statically inspect a Python entrypoint with stdlib AST (zero execution)."""
     text = raw.decode("utf-8-sig", errors="replace")
+    has_health_route = '"/health"' in text or "'/health'" in text
     try:
         tree = ast.parse(text)
     except (SyntaxError, RecursionError, ValueError):
-        return {"kind": "script", "app_var": None, "imports_subdir": False, "port": None}
+        return {
+            "kind": "script",
+            "app_var": None,
+            "imports_subdir": False,
+            "port": extract_python_entry_port(text, None),
+            "has_health_route": has_health_route,
+        }
     fastapi_vars: list[str] = []
     factory_funcs: set[str] = set()
+    zero_arg_factories: list[str] = []
     imports_subdir = False
     for node in tree.body:
-        if isinstance(node, ast.ImportFrom) and node.module and subdir:
-            if node.module == subdir or node.module.startswith(subdir + "."):
-                imports_subdir = True
-        elif isinstance(node, ast.Import) and subdir:
-            for alias in node.names:
-                if alias.name == subdir or alias.name.startswith(subdir + "."):
-                    imports_subdir = True
-        elif isinstance(node, ast.FunctionDef):
-            if _func_creates_fastapi(node):
-                factory_funcs.add(node.name)
+        if _node_imports_subdir(node, subdir):
+            imports_subdir = True
+        elif isinstance(node, ast.FunctionDef) and _func_creates_fastapi(node):
+            factory_funcs.add(node.name)
+            if _is_zero_arg_callable(node):
+                zero_arg_factories.append(node.name)
         elif isinstance(node, ast.Assign):
             var = _assigned_fastapi_var(node, factory_funcs)
             if var:
@@ -753,20 +864,29 @@ def _parse_python_entry(raw: bytes, subdir: str | None) -> dict[str, Any]:
                 and node.value.func.id in factory_funcs
             ):
                 fastapi_vars.append(node.target.id)
-    port_match = UVICORN_PORT_RE.search(text)
-    port = int(port_match.group(1)) if port_match and 1 <= int(port_match.group(1)) <= 65535 else None
+    port = extract_python_entry_port(text, tree)
     if fastapi_vars:
         return {
             "kind": "uvicorn",
             "app_var": fastapi_vars[-1],
             "imports_subdir": imports_subdir,
             "port": port,
+            "has_health_route": has_health_route,
+        }
+    if zero_arg_factories:
+        return {
+            "kind": "uvicorn_factory",
+            "app_var": zero_arg_factories[-1],
+            "imports_subdir": imports_subdir,
+            "port": port,
+            "has_health_route": has_health_route,
         }
     return {
         "kind": "script",
         "app_var": None,
         "imports_subdir": imports_subdir,
         "port": port,
+        "has_health_route": has_health_route,
     }
 
 
@@ -799,62 +919,53 @@ def _assigned_fastapi_var(node: ast.Assign, factories: set[str]) -> str | None:
 
 
 def _parse_compose_services(text: str) -> list[dict[str, Any]]:
-    """Lightweight stdlib parser for docker-compose services: top-level keys."""
-    deps: list[dict[str, Any]] = []
-    in_services = False
-    service_indent: int | None = None
-    seen: set[str] = set()
-    for raw_line in text.splitlines():
-        stripped = raw_line.split("#", 1)[0].rstrip()
-        if not stripped.strip():
-            continue
-        indent = len(stripped) - len(stripped.lstrip(" "))
-        content = stripped.strip()
-        if indent == 0:
-            in_services = content == "services:"
-            service_indent = None
-            continue
-        if not in_services:
-            continue
-        if service_indent is None and content.endswith(":"):
-            service_indent = indent
-        if service_indent is not None and indent == service_indent and content.endswith(":"):
-            name = content[:-1].strip().strip("'\"")
-            low = name.lower()
-            if name and low not in seen and any(tok in low for tok in INFRA_SERVICES):
-                seen.add(low)
-                deps.append({"name": name, "kind": "COMPOSE_SERVICE"})
-    return deps
+    """Classify Compose services using 4-layer structural evidence (zero substring false positives)."""
+    return extract_compose_infra_hints(text)
+
+
+def _extract_pyproject_deps(text: str) -> tuple[set[str], set[str]]:
+    pkg_names: set[str] = set()
+    managers: set[str] = set()
+    try:
+        doc = tomllib.loads(text)
+    except ValueError:
+        return pkg_names, managers
+    tool = doc.get("tool") if isinstance(doc.get("tool"), dict) else {}
+    if "uv" in tool:
+        managers.add("uv")
+    if "poetry" in tool:
+        managers.add("poetry")
+    proj = doc.get("project") if isinstance(doc.get("project"), dict) else {}
+    dep_lists: list[Any] = []
+    if isinstance(proj.get("dependencies"), list):
+        dep_lists.append(proj["dependencies"])
+    opt = proj.get("optional-dependencies")
+    if isinstance(opt, dict):
+        dep_lists.extend(val for val in opt.values() if isinstance(val, list))
+    for items in dep_lists:
+        for item in items:
+            if isinstance(item, str) and (m := REQ_NAME_RE.match(item.strip())):
+                pkg_names.add(re.sub(r"[-_.]+", "-", m.group(0)).lower())
+    if proj and not managers:
+        managers.add("pip")
+    return pkg_names, managers
 
 
 def _extract_python_deps(filename: str, raw: bytes) -> tuple[set[str], set[str], set[str]]:
     """Return (frameworks, infra_deps, package_managers) from pyproject/requirements."""
     frameworks: set[str] = set()
     infra: set[str] = set()
-    managers: set[str] = set()
     text = raw.decode("utf-8-sig", errors="replace")
-    pkg_names: set[str] = set()
     if filename == "pyproject.toml":
-        try:
-            doc = tomllib.loads(text)
-        except ValueError:
-            doc = {}
-        tool = doc.get("tool") if isinstance(doc.get("tool"), dict) else {}
-        if "uv" in tool:
-            managers.add("uv")
-        if "poetry" in tool:
-            managers.add("poetry")
-        proj = doc.get("project") if isinstance(doc.get("project"), dict) else {}
-        raw_deps = proj.get("dependencies") if isinstance(proj.get("dependencies"), list) else []
-        for item in raw_deps:
-            if isinstance(item, str) and (m := REQ_NAME_RE.match(item.strip())):
-                pkg_names.add(re.sub(r"[-_.]+", "-", m.group(0)).lower())
+        pkg_names, managers = _extract_pyproject_deps(text)
     else:
-        managers.add("pip")
-        for line in text.splitlines():
-            clean = line.split("#", 1)[0].strip()
-            if clean and (m := REQ_NAME_RE.match(clean)):
-                pkg_names.add(re.sub(r"[-_.]+", "-", m.group(0)).lower())
+        managers = {"pip"}
+        pkg_names = {
+            re.sub(r"[-_.]+", "-", m.group(0)).lower()
+            for line in text.splitlines()
+            if (clean := line.split("#", 1)[0].strip())
+            if (m := REQ_NAME_RE.match(clean))
+        }
     for pkg in pkg_names:
         if pkg in PYTHON_FRAMEWORKS:
             frameworks.add(PYTHON_FRAMEWORKS[pkg])
@@ -873,25 +984,6 @@ def _detect_js_package_manager(files: set[str], doc: dict[str, Any]) -> str:
         if prefix in {"npm", "pnpm", "yarn"}:
             return prefix
     return "npm"
-
-
-def _detect_vite_hints(root: Path, dir_rel: str, files: set[str]) -> tuple[int | None, int | None]:
-    for cfg in ("vite.config.ts", "vite.config.js", "vite.config.mjs", "vite.config.cjs"):
-        if cfg not in files:
-            continue
-        rel = cfg if dir_rel == "." else f"{dir_rel}/{cfg}"
-        raw = _read_bounded(root, rel)
-        if not raw:
-            continue
-        text = raw.decode("utf-8-sig", errors="replace")
-        port_m = VITE_PORT_RE.search(text)
-        proxy_m = VITE_PROXY_TARGET_RE.search(text)
-        port = int(port_m.group(1)) if port_m and 1 <= int(port_m.group(1)) <= 65535 else None
-        proxy_port = (
-            int(proxy_m.group(1)) if proxy_m and 1 <= int(proxy_m.group(1)) <= 65535 else None
-        )
-        return port, proxy_port
-    return None, None
 
 
 def _select_dev_script(scripts: dict[str, Any], deps: set[str]) -> tuple[str, str] | None:
@@ -940,20 +1032,23 @@ def _explicit_vite_port(script_cmd: str) -> int | None:
     return None
 
 
-def _infer_js_port(script_cmd: str, deps: set[str], vite_port: int | None) -> int:
+def _infer_js_port(script_cmd: str, deps: set[str], config_port: int | None) -> tuple[int, bool]:
     explicit = _explicit_vite_port(script_cmd)
     if explicit is not None:
-        return explicit
-    if vite_port is not None:
-        return vite_port
+        return explicit, True
+    soft = extract_script_soft_port(script_cmd)
+    if soft is not None:
+        return soft, True
+    if config_port is not None:
+        return config_port, True
     low = script_cmd.lower()
     if "vite" in low or "vite" in deps:
-        return 5173
+        return 5173, False
     if "vue-cli-service" in low or "@vue/cli-service" in deps:
-        return 8080
+        return 8080, False
     if "astro" in low:
-        return 4321
-    return 3000
+        return 4321, False
+    return 3000, False
 
 
 def _inspect_js_dir(
@@ -967,14 +1062,14 @@ def _inspect_js_dir(
     pkg_rel = "package.json" if dir_rel == "." else f"{dir_rel}/package.json"
     raw = _read_bounded(root, pkg_rel)
     if not raw:
-        return {"services": [], "languages": set(), "frameworks": set(), "package_managers": set(), "proxy_port": None, "pkg_name": None, "has_workspaces": False}
+        return {"services": [], "languages": set(), "frameworks": set(), "package_managers": set(), "proxy_ports": [], "pkg_name": None, "has_workspaces": False}
     hashes[pkg_rel] = hashlib.sha256(raw).hexdigest()
     try:
         doc = json.loads(raw.decode("utf-8-sig", errors="replace"))
     except ValueError:
-        return {"services": [], "languages": set(), "frameworks": set(), "package_managers": set(), "proxy_port": None, "pkg_name": None, "has_workspaces": False}
+        return {"services": [], "languages": set(), "frameworks": set(), "package_managers": set(), "proxy_ports": [], "pkg_name": None, "has_workspaces": False}
     if not isinstance(doc, dict):
-        return {"services": [], "languages": set(), "frameworks": set(), "package_managers": set(), "proxy_port": None, "pkg_name": None, "has_workspaces": False}
+        return {"services": [], "languages": set(), "frameworks": set(), "package_managers": set(), "proxy_ports": [], "pkg_name": None, "has_workspaces": False}
     deps = set()
     for section in ("dependencies", "devDependencies", "peerDependencies"):
         sec = doc.get(section)
@@ -982,10 +1077,17 @@ def _inspect_js_dir(
             deps.update(str(k) for k in sec)
     langs = {"TypeScript"} if "typescript" in deps else {"JavaScript"}
     fws = {JS_FRAMEWORKS[d] for d in deps if d in JS_FRAMEWORKS}
+    js_infra = {
+        JS_INFRA_PACKAGES[d.lower()]
+        for d in deps
+        if d.lower() in JS_INFRA_PACKAGES
+    }
     pm = _detect_js_package_manager(markers["files"], doc)
     scripts = doc.get("scripts") if isinstance(doc.get("scripts"), dict) else {}
     chosen = _select_dev_script(scripts, deps)
-    vite_port, proxy_port = _detect_vite_hints(root, dir_rel, markers["files"])
+    config_port, proxy_ports = extract_js_config_ports(
+        lambda rel: _read_bounded(root, rel), dir_rel, markers["files"], doc
+    )
     services: list[dict[str, Any]] = []
     extra_signals: list[str] = []
     if chosen:
@@ -998,7 +1100,7 @@ def _inspect_js_dir(
             )
             is_be = bool(deps & NODE_BACKEND_DEPS)
             kind = "FULLSTACK" if (is_fe and is_be) else ("FRONTEND" if is_fe else "BACKEND")
-            port = _infer_js_port(script_cmd, deps, vite_port)
+            port, port_explicit = _infer_js_port(script_cmd, deps, config_port)
             base = sub_rel.replace("/", "-")
             role = kind.lower()
             svc_name = (
@@ -1022,54 +1124,262 @@ def _inspect_js_dir(
                     },
                     "health_probe_json": {"kind": "TCP", "interval_seconds": 5, "timeout_seconds": 2},
                     "has_node_modules": "node_modules" in markers["dirs"],
+                    "_port_explicit": port_explicit,
+                    "_source_dir": sub_rel,
                 }
             )
     else:
         entry = next((n for n in NODE if n in markers["files"]), None)
         if entry:
+            entry_rel = entry if dir_rel == "." else f"{dir_rel}/{entry}"
+            entry_raw = _read_bounded(root, entry_rel)
+            entry_port = (
+                extract_node_entry_port(entry_raw.decode("utf-8-sig", errors="replace"))
+                if entry_raw
+                else None
+            )
+            is_node_be = bool(deps & NODE_BACKEND_DEPS) and not bool(deps & FRONTEND_DEPS)
             services.append(
                 {
                     "name": f"{sub_rel.replace('/', '-')}-node" if sub_rel != "." else "node",
-                    "service_kind": "FRONTEND",
+                    "service_kind": "BACKEND" if is_node_be else "FRONTEND",
                     "relative_root": sub_rel,
                     "launch_profile_json": {
                         "executable": "node",
                         "args": [entry],
-                        "port": 3000,
+                        "port": entry_port or 3000,
                         "shell": False,
                     },
                     "health_probe_json": {"kind": "TCP", "interval_seconds": 5, "timeout_seconds": 2},
+                    "_port_explicit": entry_port is not None,
+                    "_source_dir": sub_rel,
                 }
             )
     return {
         "services": services,
         "languages": langs,
         "frameworks": fws,
+        "infra": js_infra,
+        "source_label": "package.json" if sub_rel == "." else f"{sub_rel}/package.json",
         "package_managers": {pm},
-        "proxy_port": proxy_port,
+        "proxy_ports": proxy_ports,
         "pkg_name": doc.get("name") if isinstance(doc.get("name"), str) else None,
         "has_workspaces": bool(doc.get("workspaces")) or "pnpm-workspace.yaml" in markers["files"],
         "extra_signals": extra_signals,
     }
 
 
-def _choose_python_env(
+def _peek_module_main_port(
+    root: Path, dir_rel: str, files: set[str], hashes: dict[str, str]
+) -> tuple[int | None, bool]:
+    """Read sibling `__main__.py` (bounded) to extract CLI port default and server hint."""
+    if "__main__.py" not in files:
+        return None, False
+    mrel = "__main__.py" if dir_rel == "." else f"{dir_rel}/__main__.py"
+    raw = _read_bounded(root, mrel)
+    if raw is None:
+        return None, False
+    hashes[mrel] = hashlib.sha256(raw).hexdigest()
+    text = raw.decode("utf-8-sig", errors="replace")
+    try:
+        tree: ast.AST | None = ast.parse(text)
+    except (SyntaxError, RecursionError, ValueError):
+        tree = None
+    port = extract_python_entry_port(text, tree)
+    low = text.lower()
+    is_server = any(
+        tok in low for tok in ("uvicorn", "fastapi", "flask", "starlette", "aiohttp", "tornado", "serve(", ".run(")
+    )
+    return port, is_server
+
+
+def _build_python_launch(
+    parsed: dict[str, Any],
+    script: str,
+    sub_rel: str,
+    effective_root: str,
+) -> tuple[list[str], dict[str, Any]]:
+    tcp_probe = {"kind": "TCP", "interval_seconds": 5, "timeout_seconds": 2}
+    http_probe = {"kind": "HTTP", "path": "/health", "interval_seconds": 5, "timeout_seconds": 2}
+    if effective_root == ".":
+        rel_from_cwd = sub_rel
+    elif sub_rel == effective_root:
+        rel_from_cwd = "."
+    elif sub_rel.startswith(effective_root + "/"):
+        rel_from_cwd = sub_rel[len(effective_root) + 1 :]
+    else:
+        rel_from_cwd = "."
+    if parsed["kind"] in ("uvicorn", "uvicorn_factory") and parsed["app_var"]:
+        mod_base = (
+            f"{rel_from_cwd.replace('/', '.')}.{script[:-3]}"
+            if rel_from_cwd != "."
+            else script[:-3]
+        )
+        args = ["-m", "uvicorn", f"{mod_base}:{parsed['app_var']}"]
+        if parsed["kind"] == "uvicorn_factory":
+            args.append("--factory")
+        return args, (http_probe if parsed.get("has_health_route") else tcp_probe)
+    if parsed["kind"] == "module":
+        mod_target = rel_from_cwd.replace("/", ".") if rel_from_cwd != "." else sub_rel.replace("/", ".")
+        return ["-m", mod_target], tcp_probe
+    script_arg = f"{rel_from_cwd}/{script}" if rel_from_cwd != "." else script
+    return [script_arg], tcp_probe
+
+
+def _is_python_backend_service(svc: dict[str, Any]) -> bool:
+    return svc.get("service_kind") == "BACKEND" and (svc.get("launch_profile_json") or {}).get(
+        "executable"
+    ) in ("python", "python3")
+
+
+def _service_matches_declared_target(svc: dict[str, Any], target_spec: dict[str, Any]) -> bool:
+    args = (svc.get("launch_profile_json") or {}).get("args") or []
+    kind = target_spec.get("kind")
+    target = target_spec.get("target")
+    if not isinstance(target, str) or not target:
+        return False
+    if kind == "uvicorn":
+        return len(args) >= 3 and args[0] == "-m" and args[1] == "uvicorn" and args[2] == target
+    if kind == "module":
+        return args == ["-m", target]
+    if kind == "script":
+        return len(args) == 1 and str(args[0]).replace("\\", "/").lstrip("./") == target
+    return False
+
+
+def _collect_declared_python_targets(
+    launch_hints: dict[str, Any], state: dict[str, Any]
+) -> list[dict[str, Any]]:
+    declared: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(item: dict[str, Any]) -> None:
+        kind = str(item.get("kind") or "")
+        target = str(item.get("target") or "")
+        if not kind or not target or (kind, target) in seen:
+            return
+        seen.add((kind, target))
+        declared.append(item)
+
+    if launch_hints:
+        if isinstance(launch_hints.get("uvicorn_target"), str) and launch_hints["uvicorn_target"]:
+            _add(
+                {
+                    "kind": "uvicorn",
+                    "target": launch_hints["uvicorn_target"],
+                    "factory": bool(launch_hints.get("uvicorn_factory")),
+                    "port": launch_hints.get("port"),
+                }
+            )
+        elif isinstance(launch_hints.get("module"), str) and launch_hints["module"]:
+            _add(
+                {
+                    "kind": "module",
+                    "target": launch_hints["module"],
+                    "factory": False,
+                    "port": launch_hints.get("port"),
+                }
+            )
+    root_df_targets = (state.get("dir_port_hints") or {}).get(".", {}).get("dockerfile_targets") or []
+    for item in root_df_targets:
+        _add(item)
+    for item in state.get("compose_python_targets") or []:
+        _add(item)
+    return declared
+
+
+def _match_service_to_declared(
+    svc: dict[str, Any], declared: list[dict[str, Any]]
+) -> tuple[int, dict[str, Any]] | None:
+    for idx, spec in enumerate(declared):
+        if _service_matches_declared_target(svc, spec):
+            return idx, spec
+    return None
+
+
+def _apply_declared_python_targets(
+    services: list[dict[str, Any]], hints: dict[str, Any], state: dict[str, Any]
+) -> None:
+    declared = _collect_declared_python_targets(hints, state)
+    py_services = [svc for svc in services if _is_python_backend_service(svc)]
+    if not py_services:
+        return
+
+    matched_by_id: dict[int, tuple[int, dict[str, Any]]] = {}
+    matched_roots: set[str] = set()
+    for svc in py_services:
+        hit = _match_service_to_declared(svc, declared)
+        if hit is None:
+            continue
+        matched_by_id[id(svc)] = hit
+        matched_roots.add(str(svc.get("relative_root") or "."))
+        spec = hit[1]
+        if spec.get("port") is not None and not svc.get("_port_explicit"):
+            svc["launch_profile_json"]["port"] = int(spec["port"])
+            svc["_port_inferred"] = True
+
+    # Prune unreferenced same-root sibling/legacy entrypoints when authoritative manifests
+    # explicitly declare active Python entrypoint(s) for that root.
+    if matched_roots:
+        kept: list[dict[str, Any]] = []
+        for svc in services:
+            if (
+                _is_python_backend_service(svc)
+                and str(svc.get("relative_root") or ".") in matched_roots
+                and id(svc) not in matched_by_id
+                and not svc.get("_has_own_manifest")
+            ):
+                continue
+            kept.append(svc)
+        services[:] = kept
+
+    # Promote matched services to the front in declared priority order.
+    if matched_by_id:
+        matched_svcs = [svc for svc in services if id(svc) in matched_by_id]
+        matched_svcs.sort(key=lambda s: matched_by_id[id(s)][0])
+        others = [svc for svc in services if id(svc) not in matched_by_id]
+        services[:] = [*matched_svcs, *others]
+
+    # Single-Python-service launch-script port fallback when script omitted explicit target.
+    hint_port = hints.get("port") if hints else None
+    remaining_py = [svc for svc in services if _is_python_backend_service(svc)]
+    if hint_port is not None and len(remaining_py) == 1:
+        sole = remaining_py[0]
+        if not sole.get("_port_explicit") and not sole.get("_port_inferred"):
+            sole["launch_profile_json"]["port"] = hint_port
+            sole["_port_inferred"] = True
+
+
+def _resolve_python_effective_root(
+    sub_rel: str,
+    parsed: dict[str, Any],
     root_markers: dict[str, Any],
     sub_markers: dict[str, Any],
-    sub_rel: str,
-    managers: set[str],
-    has_python_deps: bool,
-) -> tuple[dict[str, Any], str]:
-    if sub_rel != "." and sub_markers["venv_dirs"]:
-        return {
-            "kind": "project_venv",
-            "relative_dir": f"{sub_rel}/{sub_markers['venv_dirs'][0]}",
-        }, "AUTO"
-    if root_markers["venv_dirs"]:
-        return {"kind": "project_venv", "relative_dir": root_markers["venv_dirs"][0]}, "AUTO"
-    if "uv" in managers:
-        return {"kind": "uv"}, "AUTO"
-    return {"kind": "host_default"}, ("NEEDS_SELECTION" if has_python_deps else "AUTO")
+    *,
+    entry_raw: bytes | None = None,
+    parent_rel: str | None = None,
+    parent_markers: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any], str]:
+    """Return (effective_root, env_sub_markers, env_sub_rel) for depth-1 or depth-2 Python services."""
+    sub_has_own_manifest = bool({"pyproject.toml", "requirements.txt"} & sub_markers["files"]) or sub_markers["has_venv"]
+    root_has_manifest = bool({"pyproject.toml", "requirements.txt"} & root_markers["files"]) or root_markers["has_venv"]
+    if parent_rel and parent_markers is not None:
+        parent_has_manifest = (
+            bool({"pyproject.toml", "requirements.txt"} & parent_markers["files"])
+            or parent_markers["has_venv"]
+        )
+        imports_parent = bool(entry_raw and _entry_imports_top_pkg(entry_raw, parent_rel))
+        if parent_has_manifest and not imports_parent:
+            return parent_rel, parent_markers, parent_rel
+        return ".", (parent_markers if parent_markers["has_venv"] else sub_markers), (
+            parent_rel if parent_markers["has_venv"] else sub_rel
+        )
+    run_from_root = sub_rel != "." and (
+        parsed["imports_subdir"]
+        or parsed["kind"] == "module"
+        or (root_has_manifest and not sub_has_own_manifest)
+    )
+    return ("." if run_from_root else sub_rel), sub_markers, sub_rel
 
 
 def _inspect_python_dir(
@@ -1081,34 +1391,77 @@ def _inspect_python_dir(
     managers: set[str],
     has_python_deps: bool,
     hashes: dict[str, str],
+    *,
+    external_venv_paths: list[Path] | tuple[Path, ...] = (),
+    parent_rel: str | None = None,
+    parent_markers: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    script = next((n for n in PYTHON if n in sub_markers["files"]), None)
-    if not script:
-        return []
     dir_rel = project_rel if sub_rel == "." else (sub_rel if project_rel == "." else f"{project_rel}/{sub_rel}")
-    file_rel = script if dir_rel == "." else f"{dir_rel}/{script}"
-    raw = _read_bounded(root, file_rel)
-    if raw is None:
-        return []
-    hashes[file_rel] = hashlib.sha256(raw).hexdigest()
-    parsed = _parse_python_entry(raw, sub_rel if sub_rel != "." else None)
-    sub_has_own_manifest = bool({"pyproject.toml", "requirements.txt"} & sub_markers["files"]) or sub_markers["has_venv"]
-    root_has_manifest = bool({"pyproject.toml", "requirements.txt"} & root_markers["files"]) or root_markers["has_venv"]
-    run_from_root = sub_rel != "." and (
-        parsed["imports_subdir"] or (root_has_manifest and not sub_has_own_manifest)
+    script = next((n for n in PYTHON if n in sub_markers["files"]), None)
+    main_port, main_is_server = _peek_module_main_port(root, dir_rel, sub_markers["files"], hashes)
+    entry_raw: bytes | None = None
+    is_valid_pkg = (
+        sub_rel != "."
+        and "__init__.py" in sub_markers["files"]
+        and all(part.isidentifier() for part in sub_rel.split("/"))
     )
-    effective_root = "." if run_from_root else sub_rel
-    py_env, env_conf = _choose_python_env(
-        root_markers, sub_markers, sub_rel, managers, has_python_deps
-    )
-    if parsed["kind"] == "uvicorn" and parsed["app_var"]:
-        mod_base = f"{sub_rel.replace('/', '.')}.{script[:-3]}" if run_from_root else script[:-3]
-        args = ["-m", "uvicorn", f"{mod_base}:{parsed['app_var']}"]
-        probe_spec = {"kind": "HTTP", "path": "/health", "interval_seconds": 5, "timeout_seconds": 2}
+    if script:
+        file_rel = script if dir_rel == "." else f"{dir_rel}/{script}"
+        entry_raw = _read_bounded(root, file_rel)
+        if entry_raw is None:
+            return []
+        hashes[file_rel] = hashlib.sha256(entry_raw).hexdigest()
+        parsed = _parse_python_entry(entry_raw, sub_rel if sub_rel != "." else None)
+        if parsed["port"] is None and main_port is not None:
+            parsed["port"] = main_port
+        # A package entrypoint with relative imports and a server __main__.py cannot run as a bare script.
+        if parsed["kind"] == "script" and parsed["imports_subdir"] and is_valid_pkg and main_is_server:
+            parsed["kind"] = "module"
+    elif is_valid_pkg and main_is_server:
+        script = "__main__.py"
+        entry_raw = _read_bounded(root, f"{dir_rel}/__main__.py")
+        parsed = {"kind": "module", "app_var": None, "imports_subdir": True, "port": main_port}
     else:
-        script_arg = f"{sub_rel}/{script}" if run_from_root else script
-        args = [script_arg]
-        probe_spec = {"kind": "TCP", "interval_seconds": 5, "timeout_seconds": 2}
+        return []
+    effective_root, env_sub_markers, env_sub_rel = _resolve_python_effective_root(
+        sub_rel,
+        parsed,
+        root_markers,
+        sub_markers,
+        entry_raw=entry_raw,
+        parent_rel=parent_rel,
+        parent_markers=parent_markers,
+    )
+    req_sub_rel = parent_rel if (parent_rel and parent_markers is not None) else sub_rel
+    req_sub_files = parent_markers["files"] if (parent_rel and parent_markers is not None) else sub_markers["files"]
+    reqs = collect_project_python_requirements(
+        lambda rel: _read_bounded(root, rel),
+        project_rel,
+        root_markers["files"],
+        root_markers["dirs"],
+        req_sub_rel,
+        req_sub_files,
+        entry_raw,
+    )
+    core_reqs = collect_entry_core_requirements(
+        root_markers["files"],
+        root_markers["dirs"],
+        sub_rel,
+        entry_raw,
+    )
+    project_folder = jailed(root, project_rel)
+    py_env, env_conf, env_match = match_python_environment(
+        project_folder,
+        root_markers,
+        env_sub_markers,
+        env_sub_rel,
+        managers,
+        has_python_deps,
+        reqs,
+        external_venv_paths=external_venv_paths,
+        core_requirements=core_reqs,
+    )
+    args, probe_spec = _build_python_launch(parsed, script, sub_rel, effective_root)
     profile: dict[str, Any] = {
         "executable": "python",
         "args": args,
@@ -1117,7 +1470,13 @@ def _inspect_python_dir(
     }
     if py_env["kind"] != "host_default":
         profile["python_env"] = py_env
-    svc_name = "backend" if sub_rel in (".", "api", "backend", "server", "app") else f"{sub_rel.replace('/', '-')}-python"
+    leaf = sub_rel.rsplit("/", 1)[-1]
+    svc_name = "backend" if leaf in (".", "api", "backend", "server", "app") else f"{sub_rel.replace('/', '-')}-python"
+    detected_fws = ["FastAPI"] if parsed["kind"] in ("uvicorn", "uvicorn_factory") else []
+    own_markers = parent_markers if (parent_rel and parent_markers is not None) else sub_markers
+    has_own_manifest = sub_rel != "." and (
+        bool({"pyproject.toml", "requirements.txt"} & own_markers["files"]) or own_markers["has_venv"]
+    )
     return [
         {
             "name": svc_name,
@@ -1126,6 +1485,11 @@ def _inspect_python_dir(
             "launch_profile_json": profile,
             "health_probe_json": probe_spec,
             "env_confidence": env_conf,
+            "env_match": env_match,
+            "_port_explicit": parsed["port"] is not None,
+            "_source_dir": sub_rel,
+            "_detected_frameworks": detected_fws,
+            "_has_own_manifest": has_own_manifest,
         }
     ]
 
@@ -1154,7 +1518,7 @@ def _scan_manifests_into(
             break
         frel = fname if dir_rel == "." else f"{dir_rel}/{fname}"
         source_label = f"{prefix}{fname}"
-        if fname in ("pyproject.toml", "requirements.txt"):
+        if fname == "pyproject.toml" or (fname.startswith("requirements") and fname.endswith(".txt")):
             raw = _read_bounded(root, frel)
             if raw is None:
                 continue
@@ -1172,8 +1536,18 @@ def _scan_manifests_into(
             if raw is None:
                 continue
             hashes[frel] = hashlib.sha256(raw).hexdigest()
-            for item in _parse_compose_services(raw.decode("utf-8-sig", errors="replace")):
+            compose_text = raw.decode("utf-8-sig", errors="replace")
+            for item in _parse_compose_services(compose_text):
                 _add_infra(state["external_deps"], state["seen_infra"], item["name"], item["kind"], source_label)
+            for app_svc, app_port in extract_compose_app_ports(compose_text, INFRA_SERVICES):
+                state["compose_app_ports"].append((app_svc, app_port))
+            state["compose_python_targets"].extend(
+                extract_compose_python_targets(compose_text, INFRA_SERVICES)
+            )
+    dir_key = prefix.rstrip("/") if prefix else "."
+    state["dir_port_hints"][dir_key] = scan_dir_port_hints(
+        lambda rel: _read_bounded(root, rel), dir_rel, files, hashes, PER_PROJECT_MAX_FILES
+    )
 
 
 def _merge_js_into(js_info: dict[str, Any], state: dict[str, Any]) -> None:
@@ -1181,13 +1555,73 @@ def _merge_js_into(js_info: dict[str, Any], state: dict[str, Any]) -> None:
     state["languages"].update(js_info["languages"])
     state["frameworks"].update(js_info["frameworks"])
     state["package_managers"].update(js_info["package_managers"])
-    if js_info["proxy_port"]:
-        state["proxy_ports"].append(js_info["proxy_port"])
+    src_label = str(js_info.get("source_label") or "package.json")
+    for inf in sorted(js_info.get("infra") or ()):
+        _add_infra(state["external_deps"], state["seen_infra"], inf, "NODE_DEPENDENCY", src_label)
+    for port in js_info.get("proxy_ports") or []:
+        if port not in state["proxy_ports"]:
+            state["proxy_ports"].append(port)
     if js_info.get("has_workspaces"):
         state["has_workspaces"] = True
     for sig in js_info.get("extra_signals") or []:
         if sig not in state["extra_signals"]:
             state["extra_signals"].append(sig)
+
+
+def _inspect_depth2_python_subdirs(
+    root: Path,
+    project_rel: str,
+    dname: str,
+    root_markers: dict[str, Any],
+    sub_markers: dict[str, Any],
+    excluded: set[str],
+    sub_has_py: bool,
+    state: dict[str, Any],
+    external_venv_paths: list[Path] | tuple[Path, ...],
+) -> None:
+    """Structurally inspect depth-2 Python packages (<dir>/<pkg>/<entry>.py)."""
+    if "package.json" in sub_markers["files"] and not sub_has_py:
+        return
+    scanned = 0
+    for child_name in sorted(sub_markers["dirs"], key=str.casefold):
+        if scanned >= 16 or len(state["hashes"]) >= PER_PROJECT_MAX_FILES:
+            break
+        low = child_name.casefold()
+        if (
+            child_name.startswith(".")
+            or low in SKIP
+            or low in INTERNAL_CODE_DIRS
+            or low in AUXILIARY_DIR_TOKENS
+        ):
+            continue
+        nested_sub = f"{dname}/{child_name}"
+        full_rel = nested_sub if project_rel == "." else f"{project_rel}/{nested_sub}"
+        if any(_is_under(full_rel, ex) for ex in excluded):
+            continue
+        try:
+            nested_path = jailed(root, full_rel)
+        except ValueError:
+            continue
+        scanned += 1
+        nested_markers = _scan_dir_markers(nested_path)
+        if nested_markers["has_git"]:
+            continue
+        nested_py = _inspect_python_dir(
+            root,
+            project_rel,
+            nested_sub,
+            root_markers,
+            nested_markers,
+            state["package_managers"],
+            sub_has_py,
+            state["hashes"],
+            external_venv_paths=external_venv_paths,
+            parent_rel=dname,
+            parent_markers=sub_markers,
+        )
+        if nested_py:
+            state["languages"].add("Python")
+            state["services"].extend(nested_py)
 
 
 def _inspect_service_subdir(
@@ -1198,6 +1632,7 @@ def _inspect_service_subdir(
     excluded: set[str],
     has_root_py_deps: bool,
     state: dict[str, Any],
+    external_venv_paths: list[Path] | tuple[Path, ...] = (),
 ) -> None:
     sub_rel = dname if project_rel == "." else f"{project_rel}/{dname}"
     if any(_is_under(sub_rel, ex) for ex in excluded):
@@ -1216,11 +1651,31 @@ def _inspect_service_subdir(
         _merge_js_into(_inspect_js_dir(root, project_rel, dname, sub_markers, state["hashes"]), state)
     sub_has_py = has_root_py_deps or bool({"pyproject.toml", "requirements.txt"} & sub_markers["files"])
     sub_py = _inspect_python_dir(
-        root, project_rel, dname, root_markers, sub_markers, state["package_managers"], sub_has_py, state["hashes"]
+        root,
+        project_rel,
+        dname,
+        root_markers,
+        sub_markers,
+        state["package_managers"],
+        sub_has_py,
+        state["hashes"],
+        external_venv_paths=external_venv_paths,
     )
     if sub_py:
         state["languages"].add("Python")
         state["services"].extend(sub_py)
+    else:
+        _inspect_depth2_python_subdirs(
+            root,
+            project_rel,
+            dname,
+            root_markers,
+            sub_markers,
+            excluded,
+            sub_has_py,
+            state,
+            external_venv_paths,
+        )
 
 
 def _is_fixed_script_port(svc: dict[str, Any]) -> bool:
@@ -1231,13 +1686,31 @@ def _is_fixed_script_port(svc: dict[str, Any]) -> bool:
     )
 
 
+def _assign_dedup_port(svc: dict[str, Any], used_ports: set[int]) -> None:
+    port = int(svc["launch_profile_json"]["port"])
+    while port in used_ports and port < 65535:
+        port += 1
+    if port in used_ports:
+        for cand in range(1024, 65536):
+            if cand not in used_ports:
+                port = cand
+                break
+    svc["launch_profile_json"]["port"] = port
+    used_ports.add(port)
+
+
+def _port_priority(svc: dict[str, Any]) -> int:
+    if svc.get("_port_explicit"):
+        return 0
+    if svc.get("_port_inferred"):
+        return 1
+    return 2
+
+
 def _deduplicate_services(services: list[dict[str, Any]]) -> None:
     used_names: set[str] = set()
     used_ports: set[int] = set()
     # Reserve explicitly fixed script ports first without mutating them (F04).
-    for svc in services:
-        if _is_fixed_script_port(svc):
-            used_ports.add(int(svc["launch_profile_json"]["port"]))
     for svc in services:
         base_name = svc["name"]
         name = base_name
@@ -1248,17 +1721,11 @@ def _deduplicate_services(services: list[dict[str, Any]]) -> None:
         svc["name"] = name
         used_names.add(name)
         if _is_fixed_script_port(svc):
-            continue
-        port = int(svc["launch_profile_json"]["port"])
-        while port in used_ports and port < 65535:
-            port += 1
-        if port in used_ports:
-            for cand in range(1024, 65536):
-                if cand not in used_ports:
-                    port = cand
-                    break
-        svc["launch_profile_json"]["port"] = port
-        used_ports.add(port)
+            used_ports.add(int(svc["launch_profile_json"]["port"]))
+    # Assign non-fixed ports by confidence priority so fallback defaults never bump explicit ports.
+    non_fixed = [svc for svc in services if not _is_fixed_script_port(svc)]
+    for svc in sorted(non_fixed, key=_port_priority):
+        _assign_dedup_port(svc, used_ports)
 
 
 def inspect_project(
@@ -1299,13 +1766,20 @@ def inspect_project(
         "seen_infra": set(),
         "services": [],
         "proxy_ports": [],
+        "dir_port_hints": {},
+        "compose_app_ports": [],
+        "compose_python_targets": [],
         "has_workspaces": has_ws,
         "extra_signals": [],
         "subdir_venvs": [],
     }
     pkg_name: str | None = None
+    external_venv_paths: list[Path] = []
     # Do not aggregate unrelated child services when the folder is classified as a container.
     if pre_cls["classification"] != "CONTAINER":
+        external_venv_paths = extract_launch_script_venv_paths(
+            root, project_rel, root_markers["files"], folder
+        )
         _scan_manifests_into(root, project_rel, "", root_markers["files"], state, include_compose=True)
         for lock_name, pm in PYTHON_LOCKS:
             if lock_name in root_markers["files"]:
@@ -1319,7 +1793,15 @@ def inspect_project(
 
         has_py_deps = bool({"pyproject.toml", "requirements.txt"} & root_markers["files"])
         root_py = _inspect_python_dir(
-            root, project_rel, ".", root_markers, root_markers, state["package_managers"], has_py_deps, state["hashes"]
+            root,
+            project_rel,
+            ".",
+            root_markers,
+            root_markers,
+            state["package_managers"],
+            has_py_deps,
+            state["hashes"],
+            external_venv_paths=external_venv_paths,
         )
         if root_py:
             state["languages"].add("Python")
@@ -1331,10 +1813,29 @@ def inspect_project(
             low = dname.casefold()
             if low in SKIP or low in INTERNAL_CODE_DIRS or low in AUXILIARY_DIR_TOKENS:
                 continue
-            _inspect_service_subdir(root, project_rel, dname, root_markers, excluded, has_py_deps, state)
+            _inspect_service_subdir(
+                root,
+                project_rel,
+                dname,
+                root_markers,
+                excluded,
+                has_py_deps,
+                state,
+                external_venv_paths,
+            )
 
     services = state["services"]
+    for svc in services:
+        for fw in svc.pop("_detected_frameworks", ()):
+            state["frameworks"].add(fw)
+    _apply_declared_python_targets(
+        services,
+        extract_launch_script_hints(root, project_rel, root_markers["files"]),
+        state,
+    )
+    apply_project_port_inference(services, state)
     _deduplicate_services(services)
+    strip_internal_service_keys(services)
     fe_names = [s["name"] for s in services if s["service_kind"] == "FRONTEND"]
     be_names = [s["name"] for s in services if s["service_kind"] == "BACKEND"]
     proxy_hint = state["proxy_ports"][0] if state["proxy_ports"] else None
@@ -1343,6 +1844,8 @@ def inspect_project(
         {"kind": "project_venv", "relative_dir": v}
         for v in (*root_markers["venv_dirs"], *state["subdir_venvs"])
     ]
+    for ext_venv in external_venv_paths:
+        python_envs.append({"kind": "external_venv", "venv_path": str(ext_venv)})
     if "uv" in state["package_managers"]:
         python_envs.append({"kind": "uv"})
 
@@ -1489,12 +1992,20 @@ def _is_project_root_candidate(
     has_ws = _has_workspace_manifest(root, rel, markers) if root is not None else (
         "pnpm-workspace.yaml" in markers["files"]
     )
+    child_summary = _peek_children_structure(folder, markers, cache=cache)
+    has_standalone_entry = has_entry and (
+        rel != "."
+        or (
+            child_summary["git_children"] == 0
+            and child_summary["project_children"] < 2
+        )
+    )
     return (
         markers["has_compose"]
         or has_ws
         or has_manifest
-        or _peek_children_structure(folder, markers, cache=cache)["is_multi_service_parent"]
-        or (has_entry and rel != ".")
+        or child_summary["is_multi_service_parent"]
+        or has_standalone_entry
     )
 
 

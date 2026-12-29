@@ -5,7 +5,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { Activity, Boxes, Cpu, History, KeyRound, Laptop, Network, RefreshCw, Server, ShieldCheck } from 'lucide-vue-next'
 import { useApi } from '../api'
 import { useAction } from '../async'
-import type { AuditEntry, BillingCurrency, Credential, Dependency, DiagnosticRouting, GitSettings, JenkinsSettings, ModelProfile, ModelProtocol, ModelSettings, ObservabilityConnectionView, ObservabilitySettings, Page, ThinkingMode } from '../contracts'
+import type { AuditEntry, BillingCurrency, Credential, Dependency, DiagnosticRouting, GitSettings, JenkinsSettings, ModelConnectionTestRequest, ModelConnectionTestResult, ModelProfile, ModelProtocol, ModelSettings, ObservabilityConnectionView, ObservabilitySettings, Page, ThinkingMode } from '../contracts'
 import { isDesktopRuntime } from '../desktop'
 import { t, time } from '../i18n'
 import AccountLoginPanel from '../components/AccountLoginPanel.vue'
@@ -50,7 +50,7 @@ function selectSection(next: string) {
 const api = useApi()
 const jenkinsLoad = useAction(), jenkinsSave = useAction(), dependency = useAction()
 const gitLoad = useAction(), gitSave = useAction()
-const modelLoad = useAction(), modelSave = useAction(), obsLoad = useAction(), obsSave = useAction(), obsTest = useAction()
+const modelLoad = useAction(), modelSave = useAction(), modelTest = useAction(), obsLoad = useAction(), obsSave = useAction(), obsTest = useAction()
 const vault = useAction(), credentialSave = useAction(), auditLoad = useAction()
 const jenkins = ref<JenkinsSettings>(), model = ref<ModelSettings>(), obs = ref<ObservabilitySettings>(), obsTestResult = ref<ObservabilityConnectionView>()
 const gitLoaded = ref(false), gitSaved = ref(false)
@@ -67,6 +67,11 @@ const operation = ref(''), correlation = ref('')
 let auditFilters = new URLSearchParams()
 const jenkinsSaved = ref(false), modelSaved = ref(false), obsSaved = ref(false)
 const profiles = ref<ModelProfile[]>([]), selectedProfile = ref(0), defaultProfile = ref<string | null>(null)
+const savedProfileIds = ref<Set<string>>(new Set())
+const modelTestResults = ref<Record<string, ModelConnectionTestResult>>({})
+const currentModelTestResult = computed(() =>
+  currentProfile.value ? modelTestResults.value[currentProfile.value.id] : undefined,
+)
 const diagnosticRouting = reactive<DiagnosticRouting>({ fast_profile_id: null, deep_profile_id: null })
 const routingChanged = ref(false)
 const routingFields = { fast_profile_id: 'Fast Diagnostic Profile', deep_profile_id: 'Deep Diagnostic Profile' } as const
@@ -352,8 +357,28 @@ function loadModel(settings: ModelSettings) {
   diagnosticRouting.deep_profile_id = settings.diagnostic_routing?.deep_profile_id ?? null
   routingChanged.value = false
   profiles.value = (settings.profiles ?? []).map(normalizeProfile)
+  savedProfileIds.value = new Set(profiles.value.map(profile => profile.id))
+  modelTestResults.value = {}
+  modelTest.error.value = undefined
   defaultProfile.value = settings.default_profile_id ?? null
   selectedProfile.value = Math.max(0, profiles.value.findIndex(profile => profile.id === defaultProfile.value))
+}
+function testModelProfile() {
+  return modelTest.run(async () => {
+    const profile = currentProfile.value
+    if (!profile || !profile.endpoint.trim()) return
+    const body: ModelConnectionTestRequest = {
+      ...(savedProfileIds.value.has(profile.id) ? { profile_id: profile.id } : {}),
+      protocol: profile.protocol,
+      endpoint: profile.endpoint.trim(),
+      ...(profile.model.trim() ? { model: profile.model.trim() } : {}),
+      credential_id: profile.credential_id || null,
+      is_local: Boolean(profile.is_local),
+      vendor: profile.vendor,
+    }
+    const result = await api.json<ModelConnectionTestResult>('/settings/models/test', { method: 'POST', body })
+    modelTestResults.value = { ...modelTestResults.value, [profile.id]: result }
+  })
 }
 function addProfile() {
   const existing = new Set(profiles.value.map(p => p.id))
@@ -511,7 +536,7 @@ function saveCredential() {
         <component :is="item.icon" :size="16" />{{ t(item.label) }}
       </button>
     </nav>
-    <section v-show="section === 'jenkins'" class="panel jenkins" v-loading="jenkinsLoad.busy.value">
+    <section v-show="section === 'jenkins'" class="panel jenkins" v-loading="jenkinsLoad.busy.value && !jenkins">
       <div class="section-head">
         <h2>{{ t('Jenkins Execution Engine') }}</h2>
         <div class="toolbar"><Status v-if="dependencyRows?.find(item => item.name.toLowerCase() === 'jenkins')" :value="dependencyRows.find(item => item.name.toLowerCase() === 'jenkins')!.status" /><el-button size="small" :loading="dependency.busy.value" @click="dependencies"><RefreshCw v-if="!dependency.busy.value" :size="14" />{{ t('Refresh') }}</el-button></div>
@@ -525,7 +550,7 @@ function saveCredential() {
           <el-button type="primary" native-type="submit" :loading="jenkinsSave.busy.value">{{ t('Save') }}</el-button><span v-if="jenkinsSaved" role="status">{{ t('Saved') }}</span></div>
       </form>
     </section>
-    <section v-show="section === 'git'" class="panel git-network" data-testid="git-network-settings" v-loading="gitLoad.busy.value">
+    <section v-show="section === 'git'" class="panel git-network" data-testid="git-network-settings" v-loading="gitLoad.busy.value && !gitLoaded">
       <div class="section-head">
         <h2>{{ t('Git & Network Policy') }}</h2>
         <el-button size="small" :loading="gitLoad.busy.value" @click="loadGitSettings">
@@ -595,7 +620,7 @@ function saveCredential() {
     <LocalHostsPanel v-if="section === 'local-hosts'" />
     <AgentTokensPanel v-if="section === 'agent-tokens'" />
     <AccountLoginPanel v-if="section === 'account'" />
-    <section v-show="section === 'models'" class="panel" v-loading="modelLoad.busy.value">
+    <section v-show="section === 'models'" class="panel" v-loading="modelLoad.busy.value && !model">
       <div class="section-head"><h2>{{ t('Model Endpoints & Multi-Vendor Profiles') }}</h2>
         <el-button :disabled="!model || modelSave.busy.value" @click="addProfile">{{ t('Add Model Profile') }}</el-button>
       </div>
@@ -713,7 +738,31 @@ function saveCredential() {
               </div>
             </div>
 
+            <Failure :error="modelTest.error.value" />
+            <el-alert
+              v-if="currentModelTestResult"
+              :type="currentModelTestResult.ok ? 'success' : 'error'"
+              show-icon
+              :closable="true"
+              data-testid="model-test-result"
+              :title="`${t(currentModelTestResult.ok ? 'Connection OK' : 'Connection Failed')} · ${currentModelTestResult.message}`"
+              @close="if (currentProfile) { const next = { ...modelTestResults }; delete next[currentProfile.id]; modelTestResults = next }"
+            >
+              <div class="meta model-test-meta">
+                <span>{{ t('Latency') }}: {{ currentModelTestResult.latency_ms }} ms</span>
+                <span v-if="currentModelTestResult.status_code != null">· {{ t('HTTP Status') }}: {{ currentModelTestResult.status_code }}</span>
+                <span v-if="currentModelTestResult.resolved_endpoint">· {{ t('Resolved Endpoint') }}: <code>{{ currentModelTestResult.resolved_endpoint }}</code></span>
+              </div>
+            </el-alert>
             <div class="profile-footer">
+              <el-button
+                plain
+                type="primary"
+                data-testid="model-test-btn"
+                :loading="modelTest.busy.value"
+                :disabled="!currentProfile.endpoint.trim() || modelSave.busy.value"
+                @click="testModelProfile"
+              >{{ t('Test Model Connection') }}</el-button>
               <el-button type="danger" plain :disabled="modelSave.busy.value" @click="removeProfile">{{ t('Remove Model Profile') }}</el-button>
             </div>
           </fieldset>
@@ -733,7 +782,7 @@ function saveCredential() {
         <div class="toolbar"><el-button type="primary" native-type="submit" :loading="modelSave.busy.value" :disabled="!validProfiles">{{ t('Save') }}</el-button><span v-if="modelSaved" role="status">{{ t('Saved') }}</span></div>
       </form>
     </section>
-    <section v-show="section === 'observability'" class="panel jenkins" v-loading="obsLoad.busy.value">
+    <section v-show="section === 'observability'" class="panel jenkins" v-loading="obsLoad.busy.value && !obs">
       <div class="section-head">
         <h2>{{ t('Observability (Langfuse)') }}</h2>
         <div class="toolbar">
@@ -785,7 +834,7 @@ function saveCredential() {
         </div>
       </form>
     </section>
-    <section v-show="section === 'credentials'" class="panel" v-loading="vault.busy.value">
+    <section v-show="section === 'credentials'" class="panel" v-loading="vault.busy.value && !credentials">
       <div class="section-head"><h2>{{ t('Credentials Vault') }}</h2><el-button :disabled="!credentials" @click="open()">{{ t('New Credential') }}</el-button></div>
       <Failure :error="vault.error.value" />
       <el-table v-if="credentials" :data="credentials" :empty-text="t('No Credentials found')" size="small">
@@ -795,7 +844,7 @@ function saveCredential() {
         <CredentialColumn :label="t('Action')" width="110"><template #default="{ row }"><el-button text @click="open(row)">{{ t('Rotate') }}</el-button></template></CredentialColumn>
       </el-table>
     </section>
-    <section v-show="section === 'audit'" class="panel" v-loading="auditLoad.busy.value">
+    <section v-show="section === 'audit'" class="panel" v-loading="auditLoad.busy.value && !entries">
       <div class="section-head"><h2>{{ t('Immutable Audit Log') }}</h2></div>
       <form class="filters section-gap" @submit.prevent="audit(1, true)">
         <label class="filter-label">{{ t('Operation') }}<el-input v-model="operation" /></label>
@@ -841,7 +890,7 @@ function saveCredential() {
 </template>
 
 <style scoped>
-.panel { animation: appear .18s var(--ease); }
+.panel { animation: appear .18s var(--ease-out); }
 .jenkins .form-stack, .git-network .form-stack { max-width: 720px; }
 .mono-input :deep(textarea), .mono-input :deep(input) { font-family: var(--mono); font-size: 13px; }
 .profile-options { display: flex; flex-wrap: wrap; gap: 18px; align-items: center; align-self: end; min-height: var(--el-component-size); }
@@ -861,7 +910,8 @@ function saveCredential() {
 .field-hint { display: block; margin-top: 2px; font-size: 11.5px; line-height: 1.45; font-weight: 400; color: var(--el-text-color-secondary); }
 .field-error { display: block; margin-top: 2px; font-size: 11.5px; line-height: 1.45; font-weight: 500; color: var(--el-color-danger); }
 .pricing-tier-toggle { padding-top: 2px; }
-.profile-footer { display: flex; justify-content: flex-end; padding-top: 4px; }
+.profile-footer { display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap; padding-top: 4px; }
+.model-test-meta { display: flex; flex-wrap: wrap; gap: 4px 8px; font-size: 12px; margin-top: 2px; }
 @media (width <= 680px) {
   .profile-fields, .profile-grid { grid-template-columns: minmax(0, 1fr); }
 }

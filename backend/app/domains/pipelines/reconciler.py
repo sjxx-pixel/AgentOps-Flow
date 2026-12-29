@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import hashlib
 from io import BytesIO
 import logging
+import re
 from typing import Any
 from uuid import UUID
 
@@ -83,6 +84,34 @@ MAX_MISSED_OBSERVATIONS = 30
 _OBSERVED_STATUSES = frozenset(
     {"QUEUED", "RUNNING", "SUCCESS", "UNSTABLE", "FAILURE", "ABORTED", "NOT_BUILT"}
 )
+_MAX_FAILURE_REASON_LEN = 500
+_SECRET_INLINE_RE = re.compile(
+    r"(?i)(?:bearer\s+[A-Za-z0-9._~+/=-]{6,}|(?:token|password|passwd|secret|api[_-]?key)\s*[:=]\s*\S+)"
+)
+
+
+def _sanitize_failure_reason(
+    state: Any, ctx: Any, raw: object, fallback: str
+) -> str:
+    text = str(raw or "").strip()
+    if text:
+        try:
+            if (
+                state is not None
+                and getattr(state, "sessions", None) is not None
+                and getattr(state, "secrets", None) is not None
+                and getattr(state, "artifacts", None) is not None
+            ):
+                text = redactor_for(state, ctx).redact(text)
+        except Exception:
+            text = ""
+    if text:
+        text = _SECRET_INLINE_RE.sub("********", text)
+        text = "".join(ch if ch.isprintable() else " " for ch in text)
+        text = " ".join(text.split())
+    if not text:
+        return fallback
+    return text[:_MAX_FAILURE_REASON_LEN]
 
 
 @dataclass(frozen=True)
@@ -446,10 +475,20 @@ def _prepare_pre_dispatch(state, ctx, identifier) -> _PreDispatchPrep:
         except ServiceError as exc:
             if exc.status >= 500:
                 raise CIUnavailable("Transient Git inspection failure") from exc
+            reason = _sanitize_failure_reason(
+                state, ctx, str(exc), "Untrusted execution authority"
+            )
             with state.sessions.begin() as db:
                 row = load_run(db, ctx, identifier)
                 if row.status == "CREATED" and row.version_no == expected_ver:
-                    advance(db, ctx, row, "ABORTED", "untrusted_execution_authority")
+                    advance(
+                        db,
+                        ctx,
+                        row,
+                        "ABORTED",
+                        "untrusted_execution_authority",
+                        failure_reason=reason,
+                    )
             return _PreDispatchPrep(aborted=True)
     return _PreDispatchPrep(
         pre_ver=pre_ver,
@@ -477,7 +516,14 @@ def _claim_created_run(
             or run.commit_sha != pinned_sha
             or pinned_snap != run.source_snapshot_id
         ):
-            advance(db, ctx, run, "ABORTED", "untrusted_execution_authority")
+            advance(
+                db,
+                ctx,
+                run,
+                "ABORTED",
+                "untrusted_execution_authority",
+                failure_reason="Repository Jenkinsfile differs from the pinned revision",
+            )
             return None
     if prep.pre_ver is not None and run.version_no != prep.pre_ver:
         return None
@@ -495,7 +541,17 @@ def _claim_created_run(
         if exc.status not in (403, 404, 409, 422):
             raise
         # Workspace profiles or source snapshots can become unavailable after acceptance.
-        advance(db, ctx, run, "ABORTED", "evaluation_binding_rejected")
+        reason = _sanitize_failure_reason(
+            state, ctx, str(exc), "Evaluation binding rejected before dispatch"
+        )
+        advance(
+            db,
+            ctx,
+            run,
+            "ABORTED",
+            "evaluation_binding_rejected",
+            failure_reason=reason,
+        )
         return None
     ws_settings = (
         db.scalar(
@@ -565,7 +621,10 @@ def _submit_and_correlate(state, ctx, identifier, run_ctx: _RunContext) -> None:
             ref = state.ci.dispatch(ctx, run_ctx.spec, run_ctx.token)
         except UnknownOutcome:
             return
-        except (DispatchRejected, CIUnavailable):
+        except (DispatchRejected, CIUnavailable) as exc:
+            reason = _sanitize_failure_reason(
+                state, ctx, str(exc), "Submission rejected before execution"
+            )
             with state.sessions.begin() as db:
                 advance(
                     db,
@@ -573,6 +632,7 @@ def _submit_and_correlate(state, ctx, identifier, run_ctx: _RunContext) -> None:
                     load_run(db, ctx, identifier),
                     "FAILED",
                     "dispatch_rejected_before_acceptance",
+                    failure_reason=reason,
                 )
             return
     else:
@@ -908,6 +968,7 @@ def reconcile_pipelines(state, ctx) -> bool:
                             load_run(db, ctx, identifier),
                             "SYNC_ERROR",
                             "exhausted_reconciliation",
+                            failure_reason="Exhausted CI reconciliation retries",
                         )
             sync_events(state, ctx, identifier, journal)
         except StaleDataError:

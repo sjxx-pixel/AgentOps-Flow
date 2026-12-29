@@ -63,8 +63,8 @@ const chapters: ChapterDef[] = [
   },
   {
     id: 'troubleshooting',
-    title: 'Troubleshooting FAQ',
-    subtitle: 'Authorized folders, UNSAFE_ROOT, password & Docker',
+    title: 'Troubleshooting & AI Diagnosis',
+    subtitle: 'Auto root-cause popups, local Ollama vs cloud AI, & FAQ',
     icon: HelpCircle,
   },
 ]
@@ -164,7 +164,7 @@ function reopenQuickStartOnDashboard() {
           </button>
         </nav>
 
-        <article class="chapter-body" role="tabpanel" :data-testid="'guide-panel-' + currentChapter.id">
+        <article :key="currentChapter.id" class="chapter-body" role="tabpanel" :data-testid="'guide-panel-' + currentChapter.id">
           <header class="chapter-header">
             <div class="chapter-icon"><component :is="currentChapter.icon" :size="20" /></div>
             <div>
@@ -207,9 +207,9 @@ function reopenQuickStartOnDashboard() {
               <li>
                 <div class="guide-step-num">3</div>
                 <div class="guide-step-body">
-                  <h3>{{ t('Launch Local Services or Run CI/CD Pipelines') }}</h3>
+                  <h3>{{ t('Launch Local Services, Troubleshoot with AI, or Run CI/CD') }}</h3>
                   <p>
-                    {{ t('Open your Project Overview to manage local Development Services, capture/upload a Source Snapshot for 1-click Snapshot & Run CI, or save a Pipeline Blueprint revision and trigger deterministic CI + AI Evaluation + Quality Gate runs.') }}
+                    {{ t('Open your Project Overview to manage local Development Services, capture/upload a Source Snapshot for 1-click Snapshot & Run CI, or trigger CI + AI Evaluation + Quality Gate runs. Whenever any error or service crash occurs, the unified Root Cause & Troubleshooting Guide dialog opens automatically with root cause, steps, and optional AI Root-Cause Diagnosis (local Ollama recommended for zero privacy risk).') }}
                   </p>
                 </div>
               </li>
@@ -256,9 +256,12 @@ function reopenQuickStartOnDashboard() {
               </section>
 
               <section class="info-card">
-                <h3><Wrench :size="16" /> {{ t('Safe Service Confirmation & Port Leases') }}</h3>
+                <h3><Wrench :size="16" /> {{ t('Authoritative Discovery, Re-detect & Safe Port Leases') }}</h3>
                 <p>
-                  {{ t('Every newly discovered service starts unconfirmed. Click Review & Confirm to verify its Python environment (.venv / Conda / uv) or package.json script (pinned by SHA-256, shell=False). Exclusive Port Leases prevent collisions, and the platform never kills external processes.') }}
+                  {{ t('Static discovery reconciles Python/Node entrypoints and ports against Dockerfile CMD/ENTRYPOINT, docker-compose command, Vite/Next proxy configs, and launch scripts so legacy duplicate entrypoints are not falsely listed. Use More -> Re-detect anytime to Apply or Apply & Start updated configs (stale crash errors clear automatically once updated). Exclusive Port Leases prevent collisions, and the platform never kills external processes.') }}
+                </p>
+                <p>
+                  {{ t('4-layer Compose dependency recognition automatically identifies 50+ middleware engines (databases, caches, vector stores, queues, object storage, local LLMs, OTLP) while excluding app/gateway containers and skipping ports already satisfied by external containers or native host services.') }}
                 </p>
               </section>
             </div>
@@ -337,6 +340,7 @@ function reopenQuickStartOnDashboard() {
                   <li>{{ t('Local project discovery, datasets, knowledge snapshots, and zero-port MCP all run with 0 Docker containers.') }}</li>
                   <li>{{ t('When you want isolated Jenkins builds, container evaluation, or managed/Compose deployments, open the CI Engine dialog from the top bar to preflight Docker Desktop, start the built-in stack, and auto-bind encrypted workspace credentials.') }}</li>
                   <li>{{ t('Stop the CI Engine anytime to release RAM. Deployments acquire an exclusive environment mutex lock and preserve persistent volumes on rollback.') }}</li>
+                  <li>{{ t('Customize first-deploy dependencies & versions via Starter Compose Customizer in Onboarding Readiness, or configure per-environment service subsets, Compose profiles, and image version overrides in Deployments.') }}</li>
                 </ul>
               </section>
 
@@ -363,9 +367,26 @@ function reopenQuickStartOnDashboard() {
             </div>
           </template>
 
-          <!-- Chapter 5: Troubleshooting FAQ -->
+          <!-- Chapter 5: Troubleshooting & AI Diagnosis -->
           <template v-else>
             <div class="faq-list">
+              <section class="faq-item" data-testid="faq-ai-root-cause-diagnosis">
+                <h3>{{ t('How to Configure AI Root-Cause Diagnosis (Local Ollama vs Cloud Models)') }}</h3>
+                <p>
+                  {{ t('Whenever an operation fails or a local service crashes, AgentOpsFlow opens the Root Cause & Troubleshooting Guide dialog with deterministic causes and steps. For complex tracebacks, click AI Root-Cause Diagnosis inside the dialog:') }}
+                </p>
+                <ul class="guide-list">
+                  <li><strong>{{ t('Recommended — Local Model (Ollama / vLLM / LM Studio)') }}</strong>: {{ t('Install Ollama locally (e.g. ollama pull qwen2.5-coder:7b), then add a profile in Settings -> Models with endpoint http://127.0.0.1:11434/v1 and Local Model enabled. All logs stay 100% on your PC with zero privacy risk and work even on RESTRICTED projects.') }}</li>
+                  <li><strong>{{ t('Optional — Cloud Model (OpenAI / DeepSeek / Anthropic / Gemini)') }}</strong>: {{ t('Add a cloud profile with an encrypted API key credential. Before sending anything outside your machine, AgentOpsFlow automatically masks secrets, strips host absolute paths to <HOST_PATH>, excludes .env files, shows the exact redacted preview, and asks for your explicit confirmation.') }}</li>
+                  <li><strong>{{ t('No Model Configured Yet') }}</strong>: {{ t('Deterministic root-cause guidance still works out of the box, and the troubleshooting dialog will remind you with a 1-click button to set up a local or cloud model when you need AI diagnosis.') }}</li>
+                </ul>
+                <div class="faq-actions">
+                  <el-button size="small" type="primary" plain data-testid="faq-action-models" @click="jumpTo('/settings', { section: 'models' })">
+                    <Sparkles :size="14" />{{ t('Configure Local / Cloud AI Model') }}
+                  </el-button>
+                </div>
+              </section>
+
               <section class="faq-item">
                 <h3>{{ t('Cannot find my project or Authorized Directory list is empty') }}</h3>
                 <p>
@@ -420,6 +441,17 @@ function reopenQuickStartOnDashboard() {
                     <KeyRound :size="14" />{{ t('Credentials Vault') }}
                   </el-button>
                 </div>
+              </section>
+
+              <section class="faq-item" data-testid="faq-cd-compose-customization">
+                <h3>{{ t('How to customize database/middleware dependencies, versions, or use external cloud RDS in Compose CD') }}</h3>
+                <p>
+                  {{ t('You can tailor infrastructure dependencies and image tags both before creating a docker-compose.yml and per deployment environment without rewriting repository manifests:') }}
+                </p>
+                <ul class="guide-list">
+                  <li><strong>{{ t('New Projects — Starter Compose Customizer') }}</strong>: {{ t('In Project Overview -> CI/CD Onboarding Readiness (Compose CD stage), expand First-Deploy Dependencies & Versions to toggle auto-detected or catalog services (PostgreSQL, MySQL, MariaDB, Redis, MongoDB, MinIO, Qdrant, RabbitMQ), switch each between Run in Compose (persistent volume + healthcheck) and External / Cloud Service (env_bundle URL only), pick an image tag or @sha256 digest, and generate a compose_guard-compliant docker-compose.yml & .env.example.') }}</li>
+                  <li><strong>{{ t('Per-Environment Overrides in Deployments') }}</strong>: {{ t('In Deployments -> New / Edit Environment (REPO_COMPOSE), uncheck local infra containers (such as postgres when pointing production at cloud RDS while keeping entry_service locked), enable Compose profiles, and set Custom Image / Version Overrides (PROTECTED environments enforce @sha256 digests).') }}</li>
+                </ul>
               </section>
 
               <section class="faq-item">
@@ -551,6 +583,7 @@ function reopenQuickStartOnDashboard() {
   display: grid;
   gap: 16px;
   min-width: 0;
+  animation: appear .18s var(--ease-out);
 }
 
 .chapter-header {
@@ -711,6 +744,7 @@ function reopenQuickStartOnDashboard() {
     position: static;
     display: flex;
     overflow-x: auto;
+    scrollbar-width: thin;
     gap: 8px;
     padding-bottom: 4px;
   }

@@ -1264,3 +1264,147 @@ def test_readiness_snapshot_scanned_host_not_allowed_context_and_mcp(tmp_path, m
         sc_trig = mcp_trig.json()["result"]["structuredContent"]
         assert sc_trig["source_snapshot_id"] == snap["id"]
         assert sc_trig["source_kind"] == "SNAPSHOT"
+
+
+def test_canonicalizer_env_templates_public_frontend_envs_and_cap_details(tmp_path):
+    tmp_dir = tmp_path / ".tmp"
+    limits = SnapshotLimits()
+
+    # 1. .env.*.example/.sample/.template + verified public frontend envs (even when env appears BEFORE package.json!)
+    clean_entries = [
+        (".env.prod.example", b"DB_HOST=localhost\n", 0o644),
+        (".env.beta.example", b"API_PORT=8000\n", 0o644),
+        (".env.staging.sample", b"MODE=staging\n", 0o644),
+        (".env.ci.template", b"CI=1\n", 0o644),
+        ("frontend/.env.development", b"VITE_API_BASE_URL=/api\nREACT_APP_NAME=UI\n", 0o644),
+        ("frontend/.env.production", b"VITE_API_BASE_URL=/prod-api\nNEXT_PUBLIC_SITE=ok\n", 0o644),
+        ("frontend/package.json", b'{"name":"ui"}\n', 0o644),
+    ]
+    for ext, builder in (("tar.gz", _make_tar_gz), ("zip", _make_zip)):
+        p = tmp_path / f"clean.{ext}"
+        p.write_bytes(builder(clean_entries))
+        canon = canonicalize_archive(p, tmp_dir, limits)
+        try:
+            assert canon.file_count == len(clean_entries)
+            with tarfile.open(canon.archive_path, "r:gz") as tf:
+                names = set(tf.getnames())
+            assert ".env.prod.example" in names
+            assert ".env.beta.example" in names
+            assert "frontend/.env.production" in names
+            assert "frontend/.env.development" in names
+        finally:
+            canon.archive_path.unlink(missing_ok=True)
+
+    # 2. Secret-bearing frontend env, .env.local, and non-frontend .env.production MUST be hard-rejected
+    rejected_cases = [
+        (
+            "secret_key",
+            [
+                ("frontend/.env.production", b"VITE_API_KEY=sk-proj-1234567890abcdef\n", 0o644),
+                ("frontend/package.json", b'{"name":"ui"}\n', 0o644),
+            ],
+            "frontend/.env.production",
+        ),
+        (
+            "secret_non_public_var",
+            [
+                ("frontend/.env.production", b"DB_PASSWORD=supersecret\n", 0o644),
+                ("frontend/package.json", b'{"name":"ui"}\n', 0o644),
+            ],
+            "frontend/.env.production",
+        ),
+        (
+            "frontend_local",
+            [
+                ("frontend/.env.local", b"VITE_API_BASE_URL=/local\n", 0o644),
+                ("frontend/package.json", b'{"name":"ui"}\n', 0o644),
+            ],
+            "frontend/.env.local",
+        ),
+        (
+            "no_package_json",
+            [
+                ("config/.env.production", b"VITE_API_BASE_URL=/api\n", 0o644),
+                ("app.py", b"x=1\n", 0o644),
+            ],
+            "config/.env.production",
+        ),
+    ]
+    for label, entries, expected_bad in rejected_cases:
+        p = tmp_path / f"rej_{label}.tar.gz"
+        p.write_bytes(_make_tar_gz(entries))
+        with pytest.raises(ServiceError) as exc_info:
+            canonicalize_archive(p, tmp_dir, limits)
+        assert exc_info.value.status == 422, label
+        assert exc_info.value.code == "SECRET_FILE_DETECTED", label
+        assert expected_bad in exc_info.value.details["secret_paths"], label
+
+    # 3. Cap overflow reports offending path and size in message and details
+    tight = SnapshotLimits(max_file_bytes=1024, max_uncompressed_bytes=2048, max_files=2)
+    p_big = tmp_path / "cap_file.tar.gz"
+    p_big.write_bytes(_make_tar_gz([("weights/model.bin", b"A" * 1500, 0o644)]))
+    with pytest.raises(ServiceError) as exc_cap:
+        canonicalize_archive(p_big, tmp_dir, tight)
+    assert exc_cap.value.status == 413
+    assert exc_cap.value.details["offending_path"] == "weights/model.bin"
+    assert exc_cap.value.details["size_bytes"] >= 1500
+    assert "weights/model.bin" in str(exc_cap.value)
+
+
+def test_git_and_snapshot_scanner_prioritizes_manifests_tests_and_structural_packages(tmp_path):
+    from app.adapters.detector import RuleBasedProjectDetector
+    from app.adapters.git.files import MAX_FILES, Blob, scan_files
+    from app.domains.projects.snapshot_archive import SnapshotSourceReader
+
+    # Simulate a large multi-package repo where alphabetical app/ & src/ exceed MAX_FILES=64
+    entries: list[tuple[str, bytes, int]] = [
+        ("pyproject.toml", b'[project]\nname="large-agent"\ndependencies=["fastapi"]\n', 0o644),
+        ("web/package.json", b'{"name":"web","dependencies":{"vue":"^3.4.0"}}\n', 0o644),
+        (
+            "api/routes/health.py",
+            b'from fastapi import APIRouter\nrouter = APIRouter()\n@router.get("/health")\ndef h(): return {"ok": True}\n',
+            0o644,
+        ),
+        ("custom_pkg/__init__.py", b"", 0o644),
+        (
+            "custom_pkg/app.py",
+            b"from fastapi import FastAPI\napp = FastAPI()\n",
+            0o644,
+        ),
+    ]
+    for i in range(80):
+        entries.append((f"app/mod_{i:03d}.py", b"x = 1\n", 0o644))
+    for i in range(60):
+        entries.append((f"src/svc_{i:03d}.py", b"y = 2\n", 0o644))
+    for i in range(100):
+        entries.append((f"tests/test_case_{i:03d}.py", b"import pytest\ndef test_ok(): assert True\n", 0o644))
+
+    # 1. Direct Git scan_files()
+    blobs = [Blob(path=name, oid=name, size=len(data)) for name, data, _ in entries]
+    body_map = {name: data for name, data, _ in entries}
+    git_scan = scan_files(blobs, lambda b: body_map.get(b.path))
+    git_paths = {f.path for f in git_scan.files}
+    assert git_scan.truncated is True
+    assert len(git_scan.files) == MAX_FILES
+    assert "pyproject.toml" in git_paths
+    assert "web/package.json" in git_paths
+    assert "api/routes/health.py" in git_paths
+    assert "custom_pkg/app.py" in git_paths
+    assert any(p.startswith("tests/test_case_") for p in git_paths)
+
+    # 2. SnapshotSourceReader.scan_manifests() on canonical .tar.gz archive
+    snap_path = tmp_path / "large.tar.gz"
+    snap_path.write_bytes(_make_tar_gz(entries))
+    with snap_path.open("rb") as fh:
+        snap_scan = SnapshotSourceReader.scan_manifests(fh)
+    snap_paths = {f.path for f in snap_scan.files}
+    assert snap_scan.truncated is True
+    assert len(snap_scan.files) == MAX_FILES
+    assert snap_paths == git_paths
+
+    # 3. RuleBasedProjectDetector detects FastAPI, Vue, and Pytest despite >240 files
+    ctx = AccessContext(Principal("u1", "ws1"), "ws1", "admin", new_id())
+    profile = RuleBasedProjectDetector().detect(ctx, snap_scan.files)
+    assert "FastAPI" in profile.frameworks
+    assert "Vue" in profile.frameworks
+    assert "Pytest" in profile.test_runners

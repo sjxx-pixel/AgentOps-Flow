@@ -30,7 +30,7 @@ import sys
 import tempfile
 import time
 from typing import Any, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 import urllib.error
 import urllib.request
 
@@ -532,13 +532,56 @@ def _detect_package_version(provider: str, override: str | None) -> str:
 # ---------------------------------------------------------------------------
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _docker_host_alias() -> str | None:
+    """Return Docker host alias when running inside a container, else None."""
+    override = (os.environ.get("AOF_DOCKER_HOST_ALIAS") or "").strip()
+    if override:
+        return override
+    if Path("/.dockerenv").exists():
+        return "host.docker.internal"
+    return None
+
+
+def rewrite_docker_loopback_url(url: str, *, host_alias: str | None = None) -> str:
+    """Rewrite loopback model endpoints to host.docker.internal inside Docker containers."""
+    alias = host_alias if host_alias is not None else _docker_host_alias()
+    if not alias or not isinstance(url, str) or not url.strip():
+        return url
+    parsed = urlsplit(url.strip())
+    host = (parsed.hostname or "").strip().lower()
+    if parsed.scheme not in ("http", "https") or host not in _LOOPBACK_HOSTS:
+        return url
+    try:
+        port = parsed.port
+    except ValueError:
+        return url
+    userinfo = ""
+    if parsed.username is not None:
+        userinfo = parsed.username
+        if parsed.password is not None:
+            userinfo += f":{parsed.password}"
+        userinfo += "@"
+    alias_host = f"[{alias}]" if ":" in alias and not alias.startswith("[") else alias
+    netloc = f"{userinfo}{alias_host}" + (f":{port}" if port is not None else "")
+    return urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+
+
 def _load_llm_config_from_env() -> dict[str, Any]:
     raw = os.environ.get("AOF_EVAL_LLM_CONFIG_B64", "").strip()
     if not raw:
         return {}
     try:
         decoded = json.loads(base64.b64decode(raw.encode("ascii")).decode("utf-8"))
-        return decoded if isinstance(decoded, dict) else {}
+        if not isinstance(decoded, dict):
+            return {}
+        for role in ("judge", "target"):
+            entry = decoded.get(role)
+            if isinstance(entry, dict) and isinstance(entry.get("endpoint"), str):
+                entry["endpoint"] = rewrite_docker_loopback_url(entry["endpoint"])
+        return decoded
     except (ValueError, UnicodeDecodeError):
         return {}
 
@@ -557,7 +600,7 @@ def _engine_subprocess_env(llm_cfg: Mapping[str, Any]) -> dict[str, str]:
     judge = llm_cfg.get("judge") if isinstance(llm_cfg.get("judge"), Mapping) else {}
     if isinstance(judge, Mapping):
         if judge.get("endpoint") and not env.get("OPENAI_BASE_URL"):
-            env["OPENAI_BASE_URL"] = str(judge["endpoint"])
+            env["OPENAI_BASE_URL"] = rewrite_docker_loopback_url(str(judge["endpoint"]))
         if judge.get("model") and not env.get("AOF_JUDGE_MODEL"):
             env["AOF_JUDGE_MODEL"] = str(judge["model"])
         if judge.get("vendor") and not env.get("AOF_JUDGE_VENDOR"):
@@ -568,6 +611,8 @@ def _engine_subprocess_env(llm_cfg: Mapping[str, Any]) -> dict[str, str]:
             "AOF_JUDGE_THINKING_MODE"
         ):
             env["AOF_JUDGE_THINKING_MODE"] = str(judge["thinking_mode"])
+    if env.get("OPENAI_BASE_URL"):
+        env["OPENAI_BASE_URL"] = rewrite_docker_loopback_url(env["OPENAI_BASE_URL"])
     if env.get("AOF_JUDGE_LLM_API_KEY") and not env.get("OPENAI_API_KEY"):
         env["OPENAI_API_KEY"] = env["AOF_JUDGE_LLM_API_KEY"]
     return env

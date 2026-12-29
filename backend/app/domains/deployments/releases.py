@@ -5,11 +5,13 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 
 from app.adapters.deploy.compose_guard import validate_repo_compose
+from app.adapters.deploy.provenance import canonical_compose_options
 from app.adapters.protocols import ArtifactRef, RepoRef
 from app.core.context import AccessContext
 from app.core.db import one, page_rows, record, scoped
 from app.core.errors import ServiceError, forbidden, missing
 from app.core.idempotency import Acceptance, IdempotencyService
+from app.core.redaction import Redactor
 from app.core.security_guards import canonical_digest
 from app.domains.audit import append
 from app.domains.evaluations.baseline import TRUST_RANK
@@ -46,6 +48,7 @@ from app.schemas.deployments import ReleaseView
 from app.schemas.projects import SourceSnapshotView
 from app.schemas.runs import DecisionView, RunView, WaiverView
 from .environments import check_owner, environment, environment_view, locked, set_owner
+from .persistence_policy import extract_migration_digest
 from .state_machine import transition
 
 
@@ -115,6 +118,10 @@ def environment_config_digest(env, *, db=None, ctx=None) -> str:
             "minimum_evidence_trust": env.minimum_evidence_trust,
             "require_evaluation": env.require_evaluation,
             "allow_skipped_gate": env.allow_skipped_gate,
+            "persistence_policy_json": getattr(env, "persistence_policy_json", None),
+            "compose_options_json": canonical_compose_options(
+                getattr(env, "compose_options_json", None)
+            ),
             "compose_project_name": env.compose_project_name,
         }
     )
@@ -166,6 +173,9 @@ def authorization_snapshot_digest(
         "project_credential_sha256": proj_cred_sha,
         "deploy_mode": env.deploy_mode,
         "environment_config_sha256": environment_config_digest(env, db=db, ctx=ctx),
+        "compose_options_json": canonical_compose_options(
+            getattr(env, "compose_options_json", None)
+        ),
         "automation_policy_sha256": automation_policy_sha256,
         "compose_content_sha256": compose_content_sha256,
         "image_tag": tag,
@@ -546,13 +556,25 @@ def active_project(db, ctx, project_id):
         raise ServiceError(409, "CONFLICT", "Project is archived")
 
 
-def command(db, ctx, operation, identifier, data, key, execute):
+def command(
+    db,
+    ctx,
+    operation,
+    identifier,
+    data,
+    key,
+    execute,
+    *,
+    status_code: int = 202,
+    audit_details=None,
+):
     def accept():
         row = execute()
         db.flush()
-        append(db, ctx, operation, "release", row.id)
+        details = audit_details(row) if callable(audit_details) else audit_details
+        append(db, ctx, operation, "release", row.id, details)
         return Acceptance(
-            row.id, 202, ReleaseView.model_validate(row).model_dump(mode="json")
+            row.id, status_code, ReleaseView.model_validate(row).model_dump(mode="json")
         )
 
     try:
@@ -599,6 +621,11 @@ def new_release(
         authorization_snapshot_sha256=auth_snapshot_sha,
         automation_policy_sha256=automation_policy_sha,
         compose_content_sha256=compose_content_sha,
+        migration_command_sha256=(
+            None
+            if subject is not None
+            else extract_migration_digest(getattr(env, "persistence_policy_json", None))
+        ),
     )
     db.add(row)
     db.flush()
@@ -656,6 +683,7 @@ def create(
         entry_service: str | None,
         allowed_prefixes: list[str],
         protection_level: str,
+        image_overrides: dict[str, str] | None = None,
     ) -> bytes | None:
         if raw is None:
             if protection_level == "PROTECTED":
@@ -672,6 +700,7 @@ def create(
                 entry_service or "",
                 allowed_prefixes,
                 require_digest_locked=(protection_level == "PROTECTED"),
+                image_overrides=image_overrides,
             )
         except (UnicodeDecodeError, ValueError) as exc:
             raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
@@ -687,6 +716,7 @@ def create(
         entry_service: str | None,
         allowed_prefixes: list[str],
         protection_level: str,
+        image_overrides: dict[str, str] | None = None,
     ) -> bytes | None:
         if snap_id is not None:
             cache_key = ("SNAPSHOT", snap_id, commit_sha, compose_file)
@@ -699,7 +729,13 @@ def create(
                 else None
             )
             return _validate_and_cache_compose(
-                cache_key, raw, compose_file, entry_service, allowed_prefixes, protection_level
+                cache_key,
+                raw,
+                compose_file,
+                entry_service,
+                allowed_prefixes,
+                protection_level,
+                image_overrides=image_overrides,
             )
         assert repo is not None
         cache_key = ("GIT", repo.url, commit_sha, compose_file)
@@ -714,7 +750,13 @@ def create(
                     raise
                 raw = None
         return _validate_and_cache_compose(
-            cache_key, raw, compose_file, entry_service, allowed_prefixes, protection_level
+            cache_key,
+            raw,
+            compose_file,
+            entry_service,
+            allowed_prefixes,
+            protection_level,
+            image_overrides=image_overrides,
         )
 
     # Pre-read external inputs (stored OCI bytes or committed Compose file) outside the mutating tx.
@@ -739,6 +781,9 @@ def create(
     pre_entry = pre_env_row.entry_service
     pre_prefixes = list(pre_env_row.allowed_bind_prefixes_json or [])
     pre_protection = pre_env_row.protection_level
+    pre_image_overrides = dict(
+        ((getattr(pre_env_row, "compose_options_json", None) or {}).get("image_overrides") or {})
+    ) or None
     pre_artifact_ref = None
     if pre_mode != "REPO_COMPOSE" and data.image_tag and data.image_digest:
         existing_art = image_manifest(db, ctx, pre_run, data.image_tag, data.image_digest)
@@ -756,6 +801,7 @@ def create(
             pre_entry,
             pre_prefixes,
             pre_protection,
+            image_overrides=pre_image_overrides,
         )
     elif pre_artifact_ref is not None and pre_commit and manifests is not None:
         if manifests.verify_stored(
@@ -799,6 +845,28 @@ def create(
                     "VALIDATION_ERROR",
                     "Protected REPO_COMPOSE release requires verified committed Compose content",
                 )
+            if compose_bytes is not None:
+                live_overrides = (
+                    dict(
+                        (
+                            (getattr(env, "compose_options_json", None) or {}).get(
+                                "image_overrides"
+                            )
+                            or {}
+                        )
+                    )
+                    or None
+                )
+                try:
+                    validate_repo_compose(
+                        compose_bytes.decode("utf-8"),
+                        env.entry_service or "",
+                        list(env.allowed_bind_prefixes_json or []),
+                        require_digest_locked=(env.protection_level == "PROTECTED"),
+                        image_overrides=live_overrides,
+                    )
+                except (UnicodeDecodeError, ValueError) as exc:
+                    raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
             resolved_digest, compose_sha = resolve_compose_digest(
                 run.commit_sha,
                 env.compose_file,
@@ -1030,6 +1098,55 @@ def approve(db, ctx, identifier, data, key, manifests=None):
     return command(db, ctx, "release.approve", identifier, data, key, execute)
 
 
+def cancel(db, ctx, identifier: str, data, key: str | None = None):
+    """Admin-only audited cancellation for PENDING_APPROVAL releases."""
+    if ctx.role != "admin" or ctx.principal.machine:
+        raise forbidden()
+    cleaned_reason = (data.reason or "").strip()
+    safe_reason = Redactor().redact(cleaned_reason[:256]) if cleaned_reason else ""
+
+    def execute():
+        row = release(db, ctx, identifier)
+        if row.version_no != data.version_no:
+            raise ServiceError(409, "STALE_VERSION", "Release changed")
+        if row.status != "PENDING_APPROVAL":
+            raise ServiceError(
+                409,
+                "INVALID_STATE",
+                "Only PENDING_APPROVAL releases can be cancelled",
+            )
+        env = environment(db, ctx, row.environment_id)
+        transition(row, "FAILED")
+        recovery_msg = (
+            f"CANCELLED: {safe_reason}" if safe_reason else "CANCELLED_BEFORE_APPROVAL"
+        )
+        row.health_check_json = {
+            **(row.health_check_json or {}),
+            "recovery": recovery_msg,
+        }
+        if env.locked_by_release_id == row.id:
+            set_owner(env, row.id, None)
+        return row
+
+    return command(
+        db,
+        ctx,
+        "release.cancel",
+        identifier,
+        data,
+        key,
+        execute,
+        status_code=200,
+        audit_details=lambda row: {
+            "project_id": row.project_id,
+            "environment_id": row.environment_id,
+            "reason": safe_reason or "cancelled_before_approval",
+            "previous_status": "PENDING_APPROVAL",
+            "terminal_status": "FAILED",
+        },
+    )
+
+
 def _select_rollback_target(db, ctx, env, subject):
     query = scoped(ctx, Release).where(
         Release.environment_id == env.id,
@@ -1149,7 +1266,27 @@ def rollback(db, ctx, identifier, data, key, manifests=None):
         env = environment(db, ctx, subject.environment_id)
         check_owner(env, None)
         active_project(db, ctx, subject.project_id)
-        return prepare_rollback(
+        target = _select_rollback_target(db, ctx, env, subject)
+        schema_warning: str | None = None
+        if (
+            target is not None
+            and subject.migration_command_sha256
+            and subject.migration_command_sha256 != target.migration_command_sha256
+        ):
+            confirmed = bool(getattr(data, "confirm_schema_compatibility", False))
+            if not confirmed:
+                raise ServiceError(
+                    409,
+                    "SCHEMA_MIGRATION_COMPATIBILITY_CONFIRM_REQUIRED",
+                    "Rollback target has a different schema migration history than the current release. "
+                    "Persistent volumes are preserved and downgrade migrations are never auto-executed; "
+                    "re-submit with confirm_schema_compatibility=true after confirming forward schema compatibility.",
+                )
+            schema_warning = (
+                "Rolled back across differing schema migration digests with explicit compatibility confirmation; "
+                "persistent data volumes were preserved without running downgrade scripts."
+            )
+        row = prepare_rollback(
             db,
             ctx,
             env,
@@ -1158,6 +1295,12 @@ def rollback(db, ctx, identifier, data, key, manifests=None):
             verified_manifest_key=verified_key,
             require_manifest_verified=manifests is not None,
         )
+        if schema_warning:
+            row.health_check_json = {
+                **(row.health_check_json or {}),
+                "schema_compatibility_warning": schema_warning,
+            }
+        return row
 
     return command(db, ctx, "release.rollback", identifier, data, key, execute)
 

@@ -3,25 +3,35 @@ import { ElTable, ElTableColumn } from 'element-plus'
 import { computed, ref } from 'vue'
 import { useApi } from '../api'
 import { useAction } from '../async'
-import { isMissingEvaluationDecision, projectPath, runPath, type GateEvidence, type GateWaiver, type Project } from '../contracts'
-import { useIdempotencyKey } from '../evaluation'
+import { isMissingEvaluationDecision, projectPath, runPath, type GateEvidence, type GateHumanReview, type GateWaiver, type Project, type RunStatus } from '../contracts'
+import { evaluationPath, useIdempotencyKey } from '../evaluation'
 import { t, time } from '../i18n'
+import { useProjectContext } from '../projectContext'
 import Failure from './Failure.vue'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   runId: string
   evidence: GateEvidence
   projectId?: string
   evalRunId?: string | null
   evalRunStatus?: string | null
-  isAdmin?: boolean
+  isAdmin?: boolean | null
   currentBaselineId?: string | null
-}>()
+  runStatus?: RunStatus | null
+  triggerType?: string | null
+  gateReviewStatus?: GateHumanReview['status'] | null
+}>(), {
+  isAdmin: null,
+  runStatus: null,
+  triggerType: null,
+  gateReviewStatus: null,
+})
 const emit = defineEmits<{
   waived: [waiver: GateWaiver]
   baselineUpdated: [evalRunId: string]
 }>()
 const api = useApi(), submit = useAction(), pinBaseline = useAction(), idempotency = useIdempotencyKey()
+const projectContext = useProjectContext()
 const dialog = ref(false), reason = ref('')
 const decision = computed(() => props.evidence.decision)
 const notEvaluated = computed(() => decision.value.verdict === 'ERROR' && (isMissingEvaluationDecision(decision.value) ||
@@ -62,7 +72,52 @@ const canPinAsBaseline = computed(() =>
 const alreadyPinned = computed(() =>
   Boolean(baselineIssue.value && targetEvalRunId.value && props.currentBaselineId === targetEvalRunId.value),
 )
-const eligible = computed(() => !props.evidence.waiver && ['FAIL', 'WARNING'].includes(decision.value.verdict))
+const eligible = computed(() =>
+  !props.evidence.waiver
+  && ['FAIL', 'WARNING'].includes(decision.value.verdict)
+  && props.isAdmin !== false
+  && (props.runStatus == null || props.runStatus === 'GATE_BLOCKED')
+  && props.triggerType !== 'REMEDIATION'
+  && (!props.gateReviewStatus || props.gateReviewStatus === 'APPROVED'),
+)
+const waiverIneligibleHint = computed(() => {
+  if (eligible.value || props.evidence.waiver || !['FAIL', 'WARNING'].includes(decision.value.verdict)) return ''
+  if (props.isAdmin === false) return t('Only workspace admins can approve gate waivers.')
+  return t('Waivers are only available for GATE_BLOCKED non-remediation runs without a rejected or timed-out human review.')
+})
+const errorGuidance = computed(() => {
+  if (decision.value.verdict !== 'ERROR' || baselineIssue.value) return null
+  const code = decision.value.error_classification ?? ''
+  const links: { to: string; label: string }[] = []
+  let description = ''
+  if (code === 'MISSING_REPORT') {
+    description = 'No valid evaluation or test report was produced for this run. Check pipeline stages or Quality Gate settings.'
+    if (props.projectId) {
+      links.push({ to: projectPath(props.projectId) + '/pipeline', label: 'Open Pipeline Designer' })
+      links.push({ to: projectPath(props.projectId) + '/quality-gate', label: 'Open Quality Gates' })
+    }
+  } else if (['EVALUATOR_FAILED', 'EVALUATOR_CRASHED', 'MODEL_UNAVAILABLE'].includes(code)) {
+    description = 'The evaluator failed or the configured model was unavailable. Inspect the evaluation detail or model settings.'
+    if (targetEvalRunId.value) links.push({ to: evaluationPath(targetEvalRunId.value), label: 'Open Evaluation Detail' })
+    links.push({ to: '/settings?section=models', label: 'Open Model Settings' })
+  } else if (code === 'UNCOMPUTABLE_METRIC') {
+    description = 'A gate rule references a metric that could not be computed from the report. Verify rule metrics in Quality Gates.'
+    if (props.projectId) links.push({ to: projectPath(props.projectId) + '/quality-gate', label: 'Open Quality Gates' })
+  } else if (code === 'EMPTY_DATASET') {
+    description = 'The bound evaluation dataset version contains no cases. Add or publish test cases in Datasets.'
+    links.push({ to: '/datasets', label: 'Open Datasets' })
+  } else if (['HUMAN_REVIEW_TIMEOUT', 'HUMAN_REVIEW_REJECTED'].includes(code)) {
+    description = 'Mandatory human review was rejected or timed out and cannot be waived. Fix issues and start a new Pipeline Run.'
+    if (props.projectId) links.push({ to: projectPath(props.projectId) + '/quality-gate', label: 'Open Quality Gates' })
+  } else if (code === 'EGRESS_DENIED') {
+    description = 'Dataset egress policy blocked an external LLM call. Use a local model profile or adjust dataset egress settings.'
+    links.push({ to: '/datasets', label: 'Open Datasets' })
+    links.push({ to: '/settings?section=models', label: 'Open Model Settings' })
+  } else if (props.projectId) {
+    links.push({ to: projectPath(props.projectId) + '/quality-gate', label: 'Open Quality Gates' })
+  }
+  return { description, links }
+})
 const verdictType = { PASS: 'success', FAIL: 'danger', WARNING: 'warning', SKIPPED: 'info', ERROR: 'danger' } as const
 function waive() {
   return submit.run(async () => {
@@ -82,10 +137,11 @@ function setAsBaseline() {
     if (!props.projectId || !targetEvalRunId.value) return
     const endpoint = projectPath(props.projectId)
     const project = await api.json<Project>(endpoint)
-    await api.json<Project>(endpoint, {
+    const updated = await api.json<Project>(endpoint, {
       method: 'PATCH',
       body: { baseline_eval_run_id: targetEvalRunId.value, version_no: project.version_no },
     })
+    projectContext.rememberProject(updated, props.projectId)
     emit('baselineUpdated', targetEvalRunId.value)
   })
 }
@@ -94,7 +150,7 @@ function setAsBaseline() {
 <template>
   <section class="panel">
     <div class="section-head"><h2>{{ t('Quality Gate Decision') }}</h2>
-      <el-button v-if="!evidence.waiver" data-testid="approve-waiver" :disabled="!eligible" @click="dialog = true">{{ t('Approve Gate Waiver') }}</el-button>
+      <el-button v-if="!evidence.waiver" data-testid="approve-waiver" :disabled="!eligible" :title="waiverIneligibleHint || undefined" @click="dialog = true">{{ t('Approve Gate Waiver') }}</el-button>
     </div>
     <div class="badge-row">
       <el-tag :type="verdictType[decision.verdict]" :data-verdict="decision.verdict">{{ t(decision.verdict) }}</el-tag>
@@ -117,9 +173,15 @@ function setAsBaseline() {
       </div>
       <Failure :error="pinBaseline.error.value" />
     </el-alert>
-    <el-alert v-else-if="decision.verdict === 'ERROR'" type="error" :closable="false"
+    <el-alert v-else-if="decision.verdict === 'ERROR'" data-testid="gate-error-guidance" type="error" :closable="false"
       :title="t('ERROR requires corrected evidence in a new Pipeline Run')">
-      <code v-if="decision.error_classification">{{ decision.error_classification }}</code>
+      <p v-if="errorGuidance?.description" class="baseline-guidance-text">{{ t(errorGuidance.description) }}</p>
+      <div class="toolbar baseline-guidance-actions">
+        <code v-if="decision.error_classification">{{ decision.error_classification }}</code>
+        <RouterLink v-for="link in errorGuidance?.links ?? []" :key="link.to" :to="link.to" class="nav-btn nav-btn--subtle nav-btn--sm">
+          {{ t(link.label) }}
+        </RouterLink>
+      </div>
     </el-alert>
     <el-table v-if="decision.rule_results_json?.length" :data="decision.rule_results_json" size="small">
       <el-table-column prop="id" :label="t('Rule ID')" />

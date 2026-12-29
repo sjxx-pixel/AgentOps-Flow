@@ -29,6 +29,7 @@ from .evaluation import TestGenerationRun as TestGenerationRun
 from .evaluation import EvaluationCandidate as EvaluationCandidate
 from .delivery import DeploymentEnvironment as DeploymentEnvironment
 from .delivery import Release as Release
+from .delivery import DataBootstrapJob as DataBootstrapJob
 from .delivery import DiagnosticReport as DiagnosticReport
 from .local_workspace import DevelopmentHost as DevelopmentHost
 from .local_workspace import AuthorizedRoot as AuthorizedRoot

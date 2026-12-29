@@ -24,13 +24,39 @@ function writeStoredId(id: string) {
   }
 }
 
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      err => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    )
+  })
+}
+
 export const useProjectContext = defineStore('projectContext', () => {
   const activeId = ref<string>(readStoredId())
   const projects = ref<Project[]>([])
   const loaded = ref(false)
   const busy = ref(false)
   let inflight: Promise<Project[]> | null = null
-  let generation = 0
+  let resetGeneration = 0
+  let loadSeq = 0
+  const pendingRemembers = new Map<string, Project>()
+  const pendingRemoves = new Set<string>()
 
   const activeProjects = computed(() =>
     projects.value.filter(item => item.status === 'ACTIVE'),
@@ -88,8 +114,11 @@ export const useProjectContext = defineStore('projectContext', () => {
   function rememberProject(project: Project, fallbackId?: string) {
     const id = project?.id || fallbackId || ''
     if (!id) return
-    generation += 1
     const normalized = project.id ? project : { ...project, id }
+    pendingRemoves.delete(id)
+    if (inflight) {
+      pendingRemembers.set(id, normalized)
+    }
     const index = projects.value.findIndex(item => item.id === id)
     if (index >= 0) {
       const copy = [...projects.value]
@@ -107,7 +136,10 @@ export const useProjectContext = defineStore('projectContext', () => {
 
   function removeProject(projectId: string) {
     if (!projectId) return
-    generation += 1
+    pendingRemembers.delete(projectId)
+    if (inflight) {
+      pendingRemoves.add(projectId)
+    }
     projects.value = projects.value.filter(item => item.id !== projectId)
     if (activeId.value === projectId || !activeProjects.value.some(item => item.id === activeId.value)) {
       _reconcileActive()
@@ -116,27 +148,60 @@ export const useProjectContext = defineStore('projectContext', () => {
 
   function loadProjects(api: ApiClient, options: { force?: boolean; signal?: AbortSignal } = {}): Promise<Project[]> {
     const { force = false, signal } = options
-    if (!force && loaded.value) return Promise.resolve(projects.value)
-    if (!force && inflight) return inflight
+    if (!force && loaded.value) return raceWithAbort(Promise.resolve(projects.value), signal)
+    if (!force && inflight) return raceWithAbort(inflight, signal)
     busy.value = true
-    const reqGen = generation
-    const request = api.all<Project>('/projects', signal)
+    const reqReset = resetGeneration
+    const reqSeq = ++loadSeq
+    // Decouple shared inflight fetch from any single caller's AbortSignal so closing
+    // one caller (e.g. QuickJump) cannot abort concurrent callers (e.g. Sidebar).
+    const request = api.all<Project>('/projects')
       .then(list => {
-        if (reqGen === generation) {
-          rememberProjects(list)
+        if (reqReset === resetGeneration && reqSeq === loadSeq) {
+          const merged: Project[] = []
+          const seenIds = new Set<string>()
+          for (const item of list) {
+            if (pendingRemoves.has(item.id)) continue
+            const remembered = pendingRemembers.get(item.id)
+            if (remembered) {
+              const keepRemembered =
+                typeof remembered.version_no !== 'number'
+                || typeof item.version_no !== 'number'
+                || remembered.version_no >= item.version_no
+              merged.push(keepRemembered ? remembered : item)
+            } else {
+              merged.push(item)
+            }
+            seenIds.add(item.id)
+          }
+          for (const [id, remembered] of pendingRemembers.entries()) {
+            if (!seenIds.has(id) && !pendingRemoves.has(id)) {
+              merged.unshift(remembered)
+            }
+          }
+          pendingRemembers.clear()
+          pendingRemoves.clear()
+          rememberProjects(merged)
         }
         return projects.value
       })
       .finally(() => {
-        if (inflight === request) inflight = null
-        busy.value = false
+        if (inflight === request) {
+          inflight = null
+          pendingRemembers.clear()
+          pendingRemoves.clear()
+          busy.value = false
+        }
       })
     inflight = request
-    return request
+    return raceWithAbort(request, signal)
   }
 
   function reset() {
-    generation += 1
+    resetGeneration += 1
+    loadSeq += 1
+    pendingRemembers.clear()
+    pendingRemoves.clear()
     projects.value = []
     loaded.value = false
     busy.value = false

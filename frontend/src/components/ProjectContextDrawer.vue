@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
-import { Check, Copy, FileCode2, Plus, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-vue-next'
-import { useApi } from '../api'
+import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
+import { Check, Copy, FileCode2, Pencil, Plus, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-vue-next'
+import { ApiError, useApi } from '../api'
 import { useAction } from '../async'
 import {
   projectPath,
@@ -17,13 +17,27 @@ const props = defineProps<{ modelValue: boolean; projectId: string }>()
 const emit = defineEmits<{ (event: 'update:modelValue', value: boolean): void }>()
 
 const api = useApi()
-const loading = useAction()
+const loadingBusy = ref(false)
+const loadError = shallowRef<ApiError>()
+let loadController: AbortController | null = null
+let loadSeq = 0
 const noteAction = useAction()
+const actingNoteId = ref('')
 const role = ref<'local_dev_workspace' | 'test_design' | 'diagnostics'>('local_dev_workspace')
 const context = ref<ProjectContextView>()
 const notes = ref<ProjectContextNote[]>([])
 const copied = ref(false)
 const createNoteOpen = ref(false)
+const editingNote = ref<ProjectContextNote | null>(null)
+const deletingNote = ref<ProjectContextNote | null>(null)
+
+const IO_CONTRACT_TEMPLATE = JSON.stringify({
+  endpoint_path: '/invoke',
+  question_path: 'question',
+  fixed_fields: {},
+  answer_path: 'answer',
+  sources_path: 'sources',
+}, null, 2)
 
 const noteKinds: ProjectContextNote['kind'][] = [
   'SPEC', 'RULE', 'LESSON', 'CONSTRAINT', 'TOOL_CONTRACT', 'STATE_MACHINE', 'IO_CONTRACT',
@@ -37,81 +51,246 @@ const noteForm = reactive({
   allow_external_llm: false,
 })
 
+const ioContractValidationError = computed(() => {
+  if (noteForm.kind !== 'IO_CONTRACT') return ''
+  const raw = noteForm.summary.trim()
+  if (!raw) return ''
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return t('Enter a valid JSON object.')
+    }
+    const obj = parsed as Record<string, unknown>
+    const endpoint = obj.endpoint_path
+    const question = obj.question_path
+    const answer = obj.answer_path
+    if (
+      typeof endpoint !== 'string' || !endpoint.trim().startsWith('/')
+      || typeof question !== 'string' || !question.trim()
+      || typeof answer !== 'string' || !answer.trim()
+    ) {
+      return t('IO_CONTRACT requires JSON object fields: endpoint_path (starting with /), question_path, and answer_path.')
+    }
+    return ''
+  } catch {
+    return t('Enter a valid JSON object.')
+  }
+})
+
 const formattedJson = computed(() => (context.value ? JSON.stringify(context.value, null, 2) : ''))
 
-function load() {
-  return loading.run(async () => {
+async function load() {
+  loadController?.abort()
+  const controller = new AbortController()
+  loadController = controller
+  const seq = ++loadSeq
+  loadingBusy.value = true
+  loadError.value = undefined
+  try {
     const query = role.value === 'local_dev_workspace' ? '' : `?role=${encodeURIComponent(role.value)}`
     const [ctx, noteList] = await Promise.all([
-      api.json<ProjectContextView>(projectPath(props.projectId) + '/context' + query),
-      api.json<ProjectContextNote[]>(projectPath(props.projectId) + '/context-notes'),
+      api.json<ProjectContextView>(projectPath(props.projectId) + '/context' + query, { signal: controller.signal }),
+      api.json<ProjectContextNote[]>(projectPath(props.projectId) + '/context-notes', { signal: controller.signal }),
     ])
+    if (controller.signal.aborted || seq !== loadSeq) return
     context.value = ctx
     notes.value = Array.isArray(noteList) ? noteList : []
-  })
+  } catch (cause) {
+    if (controller.signal.aborted || seq !== loadSeq) return
+    loadError.value = cause instanceof ApiError
+      ? cause
+      : new ApiError(0, 'CLIENT_ERROR', cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : '')
+  } finally {
+    if (seq === loadSeq) loadingBusy.value = false
+  }
 }
 
 watch(() => props.modelValue, open => {
   if (open) void load()
+  else {
+    loadController?.abort()
+    loadController = null
+  }
 }, { immediate: true })
 
 watch(role, () => {
   if (props.modelValue) void load()
 })
 
+onBeforeUnmount(() => {
+  loadController?.abort()
+  loadController = null
+})
+
 function onNoteSensitivityChange() {
   if (noteForm.sensitivity_level === 'RESTRICTED') noteForm.allow_external_llm = false
 }
 
-async function createNote() {
+function onNoteKindChange(nextKind: ProjectContextNote['kind']) {
+  if (nextKind === 'IO_CONTRACT' && !noteForm.summary.trim()) {
+    noteForm.summary = IO_CONTRACT_TEMPLATE
+  }
+}
+
+function insertIoContractTemplate() {
+  noteForm.summary = IO_CONTRACT_TEMPLATE
+}
+
+function resetNoteForm() {
+  editingNote.value = null
+  noteForm.kind = 'RULE'
+  noteForm.title = ''
+  noteForm.summary = ''
+  noteForm.sensitivity_level = 'INTERNAL'
+  noteForm.allow_external_llm = false
+  noteAction.error.value = undefined
+}
+
+function toggleCreateNote() {
+  if (createNoteOpen.value && !editingNote.value) {
+    createNoteOpen.value = false
+    return
+  }
+  resetNoteForm()
+  createNoteOpen.value = true
+}
+
+function startEditNote(note: ProjectContextNote) {
+  editingNote.value = note
+  noteForm.kind = note.kind
+  noteForm.title = note.title
+  noteForm.summary = note.kind === 'IO_CONTRACT'
+    ? JSON.stringify(note.body_json, null, 2)
+    : typeof note.body_json.summary === 'string'
+      ? note.body_json.summary
+      : JSON.stringify(note.body_json, null, 2)
+  noteForm.sensitivity_level = note.sensitivity_level
+  noteForm.allow_external_llm = note.allow_external_llm
+  noteAction.error.value = undefined
+  createNoteOpen.value = true
+}
+
+function cancelNoteForm() {
+  createNoteOpen.value = false
+  resetNoteForm()
+}
+
+function parseNoteBody(): Record<string, unknown> {
+  const raw = noteForm.summary.trim()
+  if (noteForm.kind !== 'IO_CONTRACT') {
+    if (editingNote.value && editingNote.value.kind !== 'IO_CONTRACT') {
+      return { ...editingNote.value.body_json, summary: raw }
+    }
+    return { summary: raw }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw new ApiError(422, 'INVALID_JSON', t('Enter a valid JSON object.'))
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new ApiError(422, 'INVALID_JSON', t('Enter a valid JSON object.'))
+  }
+  const obj = parsed as Record<string, unknown>
+  if (
+    typeof obj.endpoint_path !== 'string' || !obj.endpoint_path.trim().startsWith('/')
+    || typeof obj.question_path !== 'string' || !obj.question_path.trim()
+    || typeof obj.answer_path !== 'string' || !obj.answer_path.trim()
+  ) {
+    throw new ApiError(
+      422,
+      'INVALID_IO_CONTRACT',
+      t('IO_CONTRACT requires JSON object fields: endpoint_path (starting with /), question_path, and answer_path.'),
+    )
+  }
+  return obj
+}
+
+async function saveNote() {
   if (!noteForm.title.trim() || !noteForm.summary.trim()) return
   await noteAction.run(async () => {
-    const body =
-      noteForm.kind === 'IO_CONTRACT'
-        ? JSON.parse(noteForm.summary.trim())
-        : { summary: noteForm.summary.trim() }
-    await api.json<ProjectContextNote>(projectPath(props.projectId) + '/context-notes', {
-      method: 'POST',
-      body: {
-        kind: noteForm.kind,
-        title: noteForm.title.trim(),
-        body_json: body,
-        sensitivity_level: noteForm.sensitivity_level,
-        allow_external_llm: noteForm.allow_external_llm,
-      },
-    })
-    noteForm.title = ''
-    noteForm.summary = ''
+    const body = parseNoteBody()
+    if (editingNote.value) {
+      await api.json<ProjectContextNote>(
+        `${projectPath(props.projectId)}/context-notes/${encodeURIComponent(editingNote.value.id)}`,
+        {
+          method: 'PATCH',
+          body: {
+            version_no: editingNote.value.version_no,
+            kind: noteForm.kind,
+            title: noteForm.title.trim(),
+            body_json: body,
+            sensitivity_level: noteForm.sensitivity_level,
+            allow_external_llm: noteForm.allow_external_llm,
+          },
+        },
+      )
+    } else {
+      await api.json<ProjectContextNote>(projectPath(props.projectId) + '/context-notes', {
+        method: 'POST',
+        body: {
+          kind: noteForm.kind,
+          title: noteForm.title.trim(),
+          body_json: body,
+          sensitivity_level: noteForm.sensitivity_level,
+          allow_external_llm: noteForm.allow_external_llm,
+        },
+      })
+    }
     createNoteOpen.value = false
+    resetNoteForm()
     await load()
   })
 }
 
 async function reviewNote(note: ProjectContextNote, decision: 'APPROVED' | 'REJECTED') {
-  await noteAction.run(async () => {
-    await api.json<ProjectContextNote>(
-      `${projectPath(props.projectId)}/context-notes/${encodeURIComponent(note.id)}/review`,
-      {
-        method: 'POST',
-        body: {
-          version_no: note.version_no,
-          expected_content_sha256: note.content_sha256,
-          decision,
+  actingNoteId.value = note.id
+  try {
+    await noteAction.run(async () => {
+      await api.json<ProjectContextNote>(
+        `${projectPath(props.projectId)}/context-notes/${encodeURIComponent(note.id)}/review`,
+        {
+          method: 'POST',
+          body: {
+            version_no: note.version_no,
+            expected_content_sha256: note.content_sha256,
+            decision,
+          },
         },
-      },
-    )
-    await load()
-  })
+      )
+      await load()
+    })
+  } finally {
+    actingNoteId.value = ''
+  }
 }
 
-async function deleteNote(note: ProjectContextNote) {
-  await noteAction.run(async () => {
-    await api.request(
-      `${projectPath(props.projectId)}/context-notes/${encodeURIComponent(note.id)}`,
-      { method: 'DELETE' },
-    )
-    await load()
-  })
+function requestDeleteNote(note: ProjectContextNote) {
+  noteAction.error.value = undefined
+  deletingNote.value = note
+}
+
+async function confirmDeleteNote() {
+  const note = deletingNote.value
+  if (!note) return
+  actingNoteId.value = note.id
+  try {
+    await noteAction.run(async () => {
+      await api.request(
+        `${projectPath(props.projectId)}/context-notes/${encodeURIComponent(note.id)}`,
+        { method: 'DELETE' },
+      )
+      if (editingNote.value?.id === note.id) {
+        createNoteOpen.value = false
+        resetNoteForm()
+      }
+      deletingNote.value = null
+      await load()
+    })
+  } finally {
+    actingNoteId.value = ''
+  }
 }
 
 async function copyJson() {
@@ -131,27 +310,34 @@ async function copyJson() {
     width="min(760px, 94vw)"
     @close="emit('update:modelValue', false)"
   >
-    <div v-loading="loading.busy.value" class="ctx-body">
+    <div v-loading="loadingBusy && !context" class="ctx-body">
       <div class="role-bar">
         <label class="role-label">
           <span class="meta">{{ t('Context Role') }}</span>
-          <el-select v-model="role" size="small" data-testid="context-role-select" style="width: 240px">
+          <el-select v-model="role" size="small" data-testid="context-role-select" style="width: min(240px, 100%)">
             <el-option value="local_dev_workspace" :label="t('local_dev_workspace')" />
             <el-option value="test_design" :label="t('test_design')" />
             <el-option value="diagnostics" :label="t('diagnostics')" />
           </el-select>
         </label>
-        <el-button size="small" type="primary" plain data-testid="new-context-note-btn" @click="createNoteOpen = !createNoteOpen">
+        <el-button size="small" type="primary" plain data-testid="new-context-note-btn" @click="toggleCreateNote">
           <Plus :size="13" />{{ t('Add Context Note') }}
         </el-button>
       </div>
 
-      <Failure :error="loading.error.value || noteAction.error.value" />
+      <Failure :error="loadError || noteAction.error.value" />
 
       <div v-if="createNoteOpen" class="note-form" data-testid="context-note-form">
+        <el-alert
+          v-if="editingNote?.review_status === 'APPROVED'"
+          type="warning"
+          :closable="false"
+          show-icon
+          :title="t('Editing an approved context note resets its review status to DRAFT and requires re-approval.')"
+        />
         <div class="two-col">
           <label>{{ t('Note Kind') }}
-            <el-select v-model="noteForm.kind" size="small">
+            <el-select v-model="noteForm.kind" size="small" data-testid="context-note-kind-select" @change="onNoteKindChange">
               <el-option v-for="k in noteKinds" :key="k" :value="k" :label="k" />
             </el-select>
           </label>
@@ -161,20 +347,47 @@ async function copyJson() {
             </el-select>
           </label>
         </div>
-        <label>{{ t('Title') }}<el-input v-model="noteForm.title" maxlength="200" /></label>
-        <label>{{ t('Note Content') }}<el-input v-model="noteForm.summary" type="textarea" :rows="3" /></label>
+        <label>{{ t('Title') }}<el-input v-model="noteForm.title" data-testid="context-note-title-input" maxlength="200" /></label>
+        <div class="note-content-field">
+          <div class="note-content-head">
+            <span>{{ t(noteForm.kind === 'IO_CONTRACT' ? 'IO_CONTRACT Schema (JSON)' : 'Note Content') }}</span>
+            <el-button
+              v-if="noteForm.kind === 'IO_CONTRACT'"
+              size="small"
+              link
+              type="primary"
+              data-testid="insert-io-contract-template-btn"
+              @click="insertIoContractTemplate"
+            >
+              {{ t('Insert IO_CONTRACT Template') }}
+            </el-button>
+          </div>
+          <el-input
+            v-model="noteForm.summary"
+            data-testid="context-note-content-input"
+            type="textarea"
+            :rows="noteForm.kind === 'IO_CONTRACT' ? 7 : 3"
+          />
+          <span v-if="noteForm.kind === 'IO_CONTRACT'" class="meta">
+            {{ t('Required JSON fields: endpoint_path, question_path, answer_path (optional: fixed_fields, sources_path, abstain_signal, refusal_signal, tool_calls_path).') }}
+          </span>
+          <span v-if="ioContractValidationError" class="invalid" data-testid="io-contract-validation-error">
+            {{ ioContractValidationError }}
+          </span>
+        </div>
         <div class="toolbar">
           <el-checkbox v-model="noteForm.allow_external_llm" :disabled="noteForm.sensitivity_level === 'RESTRICTED'">
             {{ t('Allow External LLM') }}
           </el-checkbox>
-          <el-button size="small" @click="createNoteOpen = false">{{ t('Cancel') }}</el-button>
+          <el-button size="small" @click="cancelNoteForm">{{ t('Cancel') }}</el-button>
           <el-button
             size="small"
             type="primary"
+            data-testid="save-context-note-btn"
             :loading="noteAction.busy.value"
             :disabled="!noteForm.title.trim() || !noteForm.summary.trim()"
-            @click="createNote"
-          >{{ t('Save') }}</el-button>
+            @click="saveNote"
+          >{{ t(editingNote ? 'Update Note' : 'Save') }}</el-button>
         </div>
       </div>
 
@@ -281,7 +494,8 @@ async function copyJson() {
                   size="small"
                   type="success"
                   plain
-                  :loading="noteAction.busy.value"
+                  :loading="actingNoteId === note.id && noteAction.busy.value"
+                  :disabled="noteAction.busy.value"
                   @click="reviewNote(note, 'APPROVED')"
                 >{{ t('Approve') }}</el-button>
                 <el-button
@@ -289,10 +503,29 @@ async function copyJson() {
                   size="small"
                   type="danger"
                   plain
-                  :loading="noteAction.busy.value"
+                  :loading="actingNoteId === note.id && noteAction.busy.value"
+                  :disabled="noteAction.busy.value"
                   @click="reviewNote(note, 'REJECTED')"
                 >{{ t('Reject') }}</el-button>
-                <el-button size="small" text type="danger" :title="t('Delete')" @click="deleteNote(note)">
+                <el-button
+                  size="small"
+                  text
+                  :data-testid="'edit-context-note-btn-' + note.id"
+                  :disabled="noteAction.busy.value"
+                  :title="t('Edit')"
+                  @click="startEditNote(note)"
+                >
+                  <Pencil :size="13" />
+                </el-button>
+                <el-button
+                  size="small"
+                  text
+                  type="danger"
+                  :data-testid="'delete-context-note-btn-' + note.id"
+                  :disabled="noteAction.busy.value"
+                  :title="t('Delete')"
+                  @click="requestDeleteNote(note)"
+                >
                   <Trash2 :size="13" />
                 </el-button>
               </div>
@@ -308,11 +541,47 @@ async function copyJson() {
     </div>
 
     <template #footer>
-      <div class="toolbar">
+      <div class="toolbar dialog-footer">
         <el-button v-if="context" @click="copyJson">
           <component :is="copied ? Check : Copy" :size="14" />{{ t(copied ? 'Copied' : 'Copy JSON') }}
         </el-button>
         <el-button type="primary" @click="emit('update:modelValue', false)">{{ t('Close') }}</el-button>
+      </div>
+    </template>
+  </el-dialog>
+
+  <el-dialog
+    :model-value="!!deletingNote"
+    :title="t('Delete Context Note')"
+    width="460px"
+    append-to-body
+    :close-on-click-modal="false"
+    @close="deletingNote = null"
+  >
+    <div v-if="deletingNote" class="form-stack" data-testid="delete-context-note-dialog">
+      <el-alert
+        v-if="deletingNote.review_status === 'APPROVED'"
+        type="warning"
+        show-icon
+        :closable="false"
+        :title="t('This context note is APPROVED and may be referenced by candidate generation or oracle checks. Deleting it cannot be undone.')"
+      />
+      <p>
+        {{ t('Are you sure you want to delete context note') }}
+        <strong>{{ deletingNote.title }}</strong>
+        (<code>{{ deletingNote.kind }}</code>)?
+      </p>
+      <Failure :error="noteAction.error.value" />
+    </div>
+    <template #footer>
+      <div class="toolbar dialog-footer">
+        <el-button :disabled="noteAction.busy.value" @click="deletingNote = null">{{ t('Cancel') }}</el-button>
+        <el-button
+          type="danger"
+          data-testid="confirm-delete-context-note-btn"
+          :loading="noteAction.busy.value"
+          @click="confirmDeleteNote"
+        >{{ t('Confirm Delete') }}</el-button>
       </div>
     </template>
   </el-dialog>
@@ -325,6 +594,9 @@ async function copyJson() {
 .role-label { display: inline-flex; align-items: center; gap: 8px; }
 .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .note-form { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--subtle); }
+.note-content-field { display: grid; gap: 6px; }
+.note-content-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; font-weight: 500; }
+.invalid { color: var(--danger); font-size: 12px; }
 .notes-list { display: grid; gap: 8px; }
 .note-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); flex-wrap: wrap; }
 .note-main { display: grid; gap: 4px; flex: 1; min-width: 220px; }
@@ -336,5 +608,8 @@ async function copyJson() {
 .ctx-section { display: grid; gap: 6px; min-width: 0; }
 .ctx-json { min-width: 0; }
 .ctx-json summary { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-weight: 600; }
-.json-box { margin: 8px 0 0; padding: 12px; border-radius: 8px; background: var(--subtle); border: 1px solid var(--border); max-height: 280px; max-width: 100%; overflow: auto; font-size: 12px; box-sizing: border-box; }
+.json-box { margin: 8px 0 0; padding: 12px; border-radius: 8px; background: var(--subtle); border: 1px solid var(--border); max-height: 280px; max-width: 100%; overflow: auto; scrollbar-width: thin; font-size: 12px; box-sizing: border-box; }
+@media (width <= 560px) {
+  .two-col, .ctx-meta-grid { grid-template-columns: minmax(0, 1fr); }
+}
 </style>

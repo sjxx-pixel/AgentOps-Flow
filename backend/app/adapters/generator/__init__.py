@@ -1,6 +1,8 @@
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import shlex
 import sys
 from uuid import UUID
 
@@ -76,6 +78,8 @@ class JenkinsBlueprintSpec(BlueprintSpec):
     existing_jenkinsfile: bytes | None = field(repr=False)
     local_verification: bool = False
     source_snapshot_id: str | None = None
+    detected_paths: tuple[str, ...] = ()
+    stack_detected: bool = False
 
 
 def invalid_blueprint(message: str) -> ServiceError:
@@ -227,7 +231,282 @@ def _default_eval_script(*, bound_dataset: bool) -> str:
     )
 
 
-def _defaults(stack: dict[str, list[str]]) -> dict[str, str]:
+_SAFE_REL_PATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+_SKIPPED_DISCOVERY_DIRS = frozenset(
+    {"node_modules", "dist", "build", ".venv", "venv", ".git", "__pycache__"}
+)
+
+
+def _safe_rel_path(raw: str) -> str | None:
+    cleaned = raw.strip().lstrip("./")
+    if not cleaned:
+        return "."
+    parts = PurePosixPath(cleaned).parts
+    if any(p in {"", ".", ".."} or p in _SKIPPED_DISCOVERY_DIRS for p in parts):
+        return None
+    if any(p.startswith(".") for p in parts[:-1]):
+        return None
+    normalized = "/".join(parts)
+    return normalized if _SAFE_REL_PATH_RE.fullmatch(normalized) else None
+
+
+def _extract_detected_node_dirs(detected_paths: tuple[str, ...]) -> list[str]:
+    dirs: list[str] = []
+    seen: set[str] = set()
+    for raw in detected_paths:
+        safe = _safe_rel_path(raw)
+        if not safe or safe == ".":
+            continue
+        p = PurePosixPath(safe)
+        if p.name != "package.json":
+            continue
+        parent = "." if p.parent == PurePosixPath(".") else p.parent.as_posix()
+        if parent not in seen:
+            seen.add(parent)
+            dirs.append(parent)
+    dirs.sort(key=lambda d: (0 if d == "." else 1, d.count("/"), d))
+    return dirs
+
+
+def _extract_detected_dockerfiles(detected_paths: tuple[str, ...]) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for raw in detected_paths:
+        safe = _safe_rel_path(raw)
+        if not safe or safe == ".":
+            continue
+        p = PurePosixPath(safe)
+        if not fnmatchcase(p.name, "Dockerfile*"):
+            continue
+        if safe not in seen:
+            seen.add(safe)
+            found.append(safe)
+    found.sort(key=lambda f: (0 if f == "Dockerfile" else 1, f.count("/"), f))
+    return found
+
+
+def _extract_detected_req_files(detected_paths: tuple[str, ...]) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for raw in detected_paths:
+        safe = _safe_rel_path(raw)
+        if not safe or safe == ".":
+            continue
+        p = PurePosixPath(safe)
+        if not fnmatchcase(p.name, "requirements*.txt"):
+            continue
+        if safe not in seen:
+            seen.add(safe)
+            found.append(safe)
+    found.sort(key=lambda f: (0 if f == "requirements.txt" else 1, f.count("/"), f))
+    return found
+
+
+def _python_dependency_setup(
+    managers: list[str], detected_req_files: list[str]
+) -> list[str]:
+    if "uv" in managers:
+        return ["uv sync --locked"]
+    if "poetry" in managers:
+        return ["POETRY_VIRTUALENVS_IN_PROJECT=true poetry install --no-interaction"]
+    extra_req_files = [
+        f
+        for f in detected_req_files
+        if "/" in f and not f.startswith(".")
+    ]
+    req_candidates = "requirements.txt requirements-*.txt requirements_*.txt"
+    if extra_req_files:
+        req_candidates += " " + " ".join(shlex.quote(f) for f in extra_req_files)
+    pyproject_install = (
+        "if [ -f pyproject.toml ]; then\n"
+        '  EXTRAS="$(.venv/bin/python -c '
+        "'import pathlib, tomllib; "
+        'd=tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))'
+        '.get("project",{}).get("optional-dependencies",{}); '
+        'want={"dev","test","tests","testing","web","api","server","app","ci"}; '
+        'print(",".join(k for k in d if k.lower() in want))'
+        "' 2>/dev/null || true)\"\n"
+        '  if [ -n "$EXTRAS" ]; then .venv/bin/python -m pip install ".[$EXTRAS]"; '
+        "else .venv/bin/python -m pip install .; fi\n"
+        "fi"
+    )
+    req_install = (
+        f"for _req in {req_candidates}; do\n"
+        '  if [ -f "$_req" ]; then .venv/bin/python -m pip install -r "$_req"; fi\n'
+        "done"
+    )
+    return [
+        "if [ -f .python-version ]; then uv venv --seed .venv; "
+        "else /opt/aof-pybase/bin/python -m venv --system-site-packages .venv; fi",
+        pyproject_install,
+        req_install,
+    ]
+
+
+def _python_integration_command(interpreter: str) -> list[str]:
+    return [
+        interpreter,
+        (
+            "rc=0\n"
+            "if [ -d tests/integration ]; then\n"
+            '  "$PY" -m pytest tests/integration --junitxml=junit-integration.xml || rc=$?\n'
+            "elif [ -d integration_tests ]; then\n"
+            '  "$PY" -m pytest integration_tests --junitxml=junit-integration.xml || rc=$?\n'
+            "else\n"
+            '  "$PY" -m pytest -m integration --junitxml=junit-integration.xml || rc=$?\n'
+            "fi\n"
+            'if [ "$rc" -eq 5 ]; then echo "No integration tests collected (pytest exit 5); skipping."; rc=0; fi\n'
+            'if [ "$rc" -ne 0 ]; then exit "$rc"; fi'
+        ),
+    ]
+
+
+def _node_locate_snippet(detected_node_dirs: list[str], fallback_manager: str) -> str:
+    lines = ['NODE_DIR=""']
+    for d in detected_node_dirs:
+        if d == ".":
+            lines.append('if [ -z "$NODE_DIR" ] && [ -f package.json ]; then NODE_DIR="."; fi')
+        else:
+            q = shlex.quote(d)
+            lines.append(
+                f'if [ -z "$NODE_DIR" ] && [ -f {q}/package.json ]; then NODE_DIR={q}; fi'
+            )
+    if "." not in detected_node_dirs:
+        lines.append('if [ -z "$NODE_DIR" ] && [ -f package.json ]; then NODE_DIR="."; fi')
+    lines.extend(
+        (
+            'if [ -z "$NODE_DIR" ]; then',
+            "  for _pkg in */package.json */*/package.json; do",
+            '    case "$_pkg" in',
+            "      node_modules/*|*/node_modules/*|.*/*|dist/*|build/*|.venv/*|venv/*) continue ;;",
+            "    esac",
+            '    if [ -f "$_pkg" ]; then NODE_DIR="${_pkg%/package.json}"; break; fi',
+            "  done",
+            "fi",
+            f'PM="{fallback_manager}"',
+            'if [ -n "$NODE_DIR" ]; then',
+            '  if [ -f "$NODE_DIR/bun.lockb" ] || [ -f "$NODE_DIR/bun.lock" ]; then PM="bun";',
+            '  elif [ -f "$NODE_DIR/pnpm-lock.yaml" ]; then PM="pnpm";',
+            '  elif [ -f "$NODE_DIR/yarn.lock" ]; then PM="yarn";',
+            '  elif [ -f "$NODE_DIR/package-lock.json" ]; then PM="npm"; fi',
+            "fi",
+        )
+    )
+    return "\n".join(lines)
+
+
+def _node_stage_commands(
+    managers: list[str],
+    test_runners: list[str],
+    detected_node_dirs: list[str],
+) -> tuple[str, str, str, str]:
+    fallback = next(
+        (name for name in ("bun", "pnpm", "yarn") if name in managers), "npm"
+    )
+    locate = _node_locate_snippet(detected_node_dirs, fallback)
+    install = (
+        f"{locate}\n"
+        'if [ -n "$NODE_DIR" ]; then (\n'
+        '  cd "$NODE_DIR"\n'
+        '  case "$PM" in\n'
+        "    bun) if [ -f bun.lockb ] || [ -f bun.lock ]; then bun install --frozen-lockfile; else bun install; fi ;;\n"
+        "    pnpm) if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; else pnpm install; fi ;;\n"
+        "    yarn) if [ -f yarn.lock ]; then yarn install --frozen-lockfile; else yarn install; fi ;;\n"
+        "    *) if [ -f package-lock.json ]; then npm ci; else npm install; fi ;;\n"
+        "  esac\n"
+        "); fi"
+    )
+    lint = (
+        f"{locate}\n"
+        'if [ -n "$NODE_DIR" ] && grep -q \'"lint"\' "$NODE_DIR/package.json"; then\n'
+        '  (cd "$NODE_DIR" && "$PM" run lint)\n'
+        "fi"
+    )
+    if "Vitest" in test_runners:
+        vitest_run = (
+            '  case "$PM" in\n'
+            '    bun) bunx vitest run {target}--reporter=junit --outputFile="$OUT_FILE" ;;\n'
+            '    pnpm) pnpm exec vitest run {target}--reporter=junit --outputFile="$OUT_FILE" ;;\n'
+            '    yarn) yarn vitest run {target}--reporter=junit --outputFile="$OUT_FILE" ;;\n'
+            '    *) npm exec -- vitest run {target}--reporter=junit --outputFile="$OUT_FILE" ;;\n'
+            "  esac\n"
+        )
+        unit = (
+            f"{locate}\n"
+            'if [ -n "$NODE_DIR" ]; then\n'
+            '  ROOT_DIR="$(pwd)"\n'
+            '  if [ "$NODE_DIR" = "." ]; then OUT_FILE="$ROOT_DIR/junit-unit.xml"; else OUT_FILE="$ROOT_DIR/junit-frontend.xml"; fi\n'
+            '  (cd "$NODE_DIR"\n'
+            + vitest_run.format(target="")
+            + "  )\n"
+            "fi"
+        )
+        integration = (
+            f"{locate}\n"
+            'if [ -n "$NODE_DIR" ] && [ -d "$NODE_DIR/tests/integration" ]; then\n'
+            '  ROOT_DIR="$(pwd)"\n'
+            '  if [ "$NODE_DIR" = "." ]; then OUT_FILE="$ROOT_DIR/junit-integration.xml"; else OUT_FILE="$ROOT_DIR/junit-frontend-integration.xml"; fi\n'
+            '  (cd "$NODE_DIR"\n'
+            + vitest_run.format(target="tests/integration ")
+            + "  )\n"
+            "fi"
+        )
+    else:
+        unit = (
+            f"{locate}\n"
+            'if [ -n "$NODE_DIR" ] && grep -q \'"test"\' "$NODE_DIR/package.json"; then\n'
+            '  (cd "$NODE_DIR" && "$PM" test)\n'
+            "fi"
+        )
+        integration = (
+            f"{locate}\n"
+            'if [ -n "$NODE_DIR" ] && grep -q \'"test:integration"\' "$NODE_DIR/package.json"; then\n'
+            '  (cd "$NODE_DIR" && "$PM" run test:integration)\n'
+            "fi"
+        )
+    return install, lint, unit, integration
+
+
+def _build_image_command(detected_dockerfiles: list[str]) -> str:
+    candidates = ["Dockerfile", *(f for f in detected_dockerfiles if f != "Dockerfile")]
+    quoted = " ".join(shlex.quote(f) for f in candidates)
+    return (
+        'DOCKERFILE=""\n'
+        f"for _df in {quoted}; do\n"
+        '  if [ -f "$_df" ]; then DOCKERFILE="$_df"; break; fi\n'
+        "done\n"
+        'if [ -z "$DOCKERFILE" ]; then\n'
+        '  echo "No Dockerfile found in workspace for build_image stage." >&2\n'
+        "  exit 1\n"
+        "fi\n"
+        'DOCKERFILE_DIR="$(dirname "$DOCKERFILE")"\n'
+        'DOCKERFILE_NAME="$(basename "$DOCKERFILE")"\n'
+        'if [ -n "${BUILDKIT_HOST:-}" ] && command -v buildctl >/dev/null 2>&1; then\n'
+        '  buildctl build --frontend dockerfile.v0 --local context=. --local dockerfile="$DOCKERFILE_DIR" --opt filename="$DOCKERFILE_NAME" --output type=oci,dest=image.oci\n'
+        "elif command -v docker >/dev/null 2>&1; then\n"
+        '  docker build -f "$DOCKERFILE" -t "aof-build:${GIT_COMMIT_SHA:-local}" .\n'
+        "else\n"
+        '  echo "Neither BUILDKIT_HOST+buildctl nor docker CLI is available to build container images." >&2\n'
+        "  exit 1\n"
+        "fi"
+    )
+
+
+def recommended_ci_stages(stack: dict[str, list[str]]) -> list[dict[str, object]]:
+    """Return default CI stage enablement (build_image disabled unless Dockerfile exists)."""
+    has_dockerfile = "Dockerfile" in (stack.get("container_manifests") or ())
+    default_enabled = {"checkout", "dependency_setup", "lint", "unit_tests"}
+    if has_dockerfile:
+        default_enabled.add("build_image")
+    return [
+        {"key": key, "enabled": key in default_enabled, "parameters": {}}
+        for key in CI_STAGES
+    ]
+
+
+def _defaults(
+    stack: dict[str, list[str]], detected_paths: tuple[str, ...] = ()
+) -> dict[str, str]:
     managers = stack["package_managers"]
     python = (
         "Python" in stack["languages"]
@@ -238,7 +517,7 @@ def _defaults(stack: dict[str, list[str]]) -> dict[str, str]:
         {"JavaScript", "TypeScript"}.intersection(stack["languages"])
         or {"Node.js", "Vue", "React"}.intersection(stack["frameworks"])
         or "Vitest" in stack["test_runners"]
-        or {"npm", "yarn", "pnpm"}.intersection(managers)
+        or {"npm", "yarn", "pnpm", "bun"}.intersection(managers)
     )
     dependency_setup: list[str] = []
     lint: list[str] = []
@@ -246,81 +525,32 @@ def _defaults(stack: dict[str, list[str]]) -> dict[str, str]:
     integration: list[str] = []
     interpreter = "if [ -x .venv/bin/python ]; then PY=.venv/bin/python; else PY=/opt/aof-pybase/bin/python; fi"
     if python:
-        if "uv" in managers:
-            dependency_setup.append("uv sync --locked")
-        elif "poetry" in managers:
-            dependency_setup.append(
-                "POETRY_VIRTUALENVS_IN_PROJECT=true poetry install --no-interaction"
-            )
-        else:
-            dependency_setup.extend(
-                (
-                    "if [ -f .python-version ]; then uv venv --seed .venv; "
-                    "else /opt/aof-pybase/bin/python -m venv --system-site-packages .venv; fi",
-                    "if [ -f requirements.txt ]; then .venv/bin/python -m pip install -r requirements.txt; "
-                    "elif [ -f pyproject.toml ]; then .venv/bin/python -m pip install .; fi",
-                )
-            )
+        dependency_setup.extend(
+            _python_dependency_setup(managers, _extract_detected_req_files(detected_paths))
+        )
         lint.extend((interpreter, '"$PY" -m compileall -q -x "/[.][^/]+" .'))
         unit.extend((interpreter, '"$PY" -m pytest --junitxml=junit-unit.xml'))
-        integration.extend(
-            (
-                interpreter,
-                '"$PY" -m pytest -m integration --junitxml=junit-integration.xml',
-            )
-        )
+        integration.extend(_python_integration_command(interpreter))
     if node:
-        manager = next((name for name in ("pnpm", "yarn") if name in managers), "npm")
-        install_cmd = {
-            "pnpm": "pnpm install --frozen-lockfile",
-            "yarn": "yarn install --frozen-lockfile",
-            "npm": "if [ -f package-lock.json ]; then npm ci; else npm install; fi",
-        }[manager]
-        dependency_setup.append(
-            f"if [ -f package.json ]; then {install_cmd}; "
-            f"elif [ -f frontend/package.json ]; then (cd frontend && {install_cmd}); fi"
+        n_dep, n_lint, n_unit, n_int = _node_stage_commands(
+            managers,
+            stack["test_runners"],
+            _extract_detected_node_dirs(detected_paths),
         )
-        lint.append(
-            f'if [ -f package.json ] && grep -q \'"lint"\' package.json; then {manager} run lint; '
-            f'elif [ -f frontend/package.json ] && grep -q \'"lint"\' frontend/package.json; then (cd frontend && {manager} run lint); fi'
-        )
-        if "Vitest" in stack["test_runners"]:
-            command = {
-                "npm": "npm exec -- vitest",
-                "pnpm": "pnpm exec vitest",
-                "yarn": "yarn vitest",
-            }[manager]
-            unit.append(
-                f"if [ -f package.json ]; then {command} run --reporter=junit --outputFile=junit-unit.xml; "
-                f"elif [ -f frontend/package.json ]; then (cd frontend && {command} run --reporter=junit --outputFile=../junit-frontend.xml); fi"
-            )
-            integration.append(
-                f"if [ -f package.json ]; then {command} run tests/integration --reporter=junit --outputFile=junit-integration.xml; "
-                f"elif [ -f frontend/package.json ]; then (cd frontend && {command} run tests/integration --reporter=junit --outputFile=../junit-frontend-integration.xml); fi"
-            )
-        else:
-            unit.append(
-                f'if [ -f package.json ] && grep -q \'"test"\' package.json; then {manager} test; '
-                f'elif [ -f frontend/package.json ] && grep -q \'"test"\' frontend/package.json; then (cd frontend && {manager} test); fi'
-            )
-            integration.append(
-                f'if [ -f package.json ] && grep -q \'"test:integration"\' package.json; then {manager} run test:integration; '
-                f'elif [ -f frontend/package.json ] && grep -q \'"test:integration"\' frontend/package.json; then (cd frontend && {manager} run test:integration); fi'
-            )
+        dependency_setup.append(n_dep)
+        lint.append(n_lint)
+        unit.append(n_unit)
+        integration.append(n_int)
+    fallback_integration = "\n".join(_python_integration_command(interpreter))
     return {
         "dependency_setup": "\n".join(dependency_setup) or ":",
         "lint": "\n".join(lint)
         or "if [ -d .git ]; then git diff --check HEAD; else :; fi",
         "unit_tests": "\n".join(unit)
         or f'{interpreter}\n"$PY" -m pytest --junitxml=junit-unit.xml',
-        "integration_tests": "\n".join(integration)
-        or f'{interpreter}\n"$PY" -m pytest -m integration --junitxml=junit-integration.xml',
+        "integration_tests": "\n".join(integration) or fallback_integration,
         "eval": _default_eval_script(bound_dataset=True),
-        "build_image": (
-            ': "${BUILDKIT_HOST:?Configure an isolated BuildKit builder}"\n'
-            "buildctl build --frontend dockerfile.v0 --local context=. "
-            "--local dockerfile=. --output type=oci,dest=image.oci"
-        ),
+        "build_image": _build_image_command(_extract_detected_dockerfiles(detected_paths)),
     }
 
 
@@ -380,7 +610,17 @@ class DeclarativeJenkinsfileGenerator:
         if not set(enabled).intersection(CI_STAGES):
             raise invalid_blueprint("Enable at least one CI stage")
 
-        defaults = _defaults(spec.stack)
+        if (
+            "build_image" in enabled
+            and "script" not in enabled["build_image"]
+            and spec.stack_detected
+            and "Dockerfile" not in (spec.stack.get("container_manifests") or ())
+        ):
+            raise invalid_blueprint(
+                "Cannot enable build_image stage because no Dockerfile was detected in stack profile; add a Dockerfile, update stack overrides, or provide a custom build script"
+            )
+
+        defaults = _defaults(spec.stack, spec.detected_paths)
         eval_params = enabled.get("eval", {})
         defaults["eval"] = _default_eval_script(
             bound_dataset="dataset_version_id" in eval_params

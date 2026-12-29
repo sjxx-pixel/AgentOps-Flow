@@ -16,7 +16,8 @@ from app.adapters.protocols import (
     SecretProvider,
 )
 from app.core.context import AccessContext
-from app.core.errors import forbidden, missing
+from app.core.errors import ServiceError, forbidden, missing
+from app.core.eval_policy import is_local_endpoint
 from app.core.redaction import Redactor
 from app.domains.audit import append
 from app.domains.evaluations.egress import eval_runs_allow_external_llm
@@ -30,13 +31,23 @@ from app.models import (
     Workspace,
 )
 from app.models.base import new_id
-from app.schemas.diagnostics import DiagnosticFeedback, DiagnosticView, NewDiagnostic
+from app.schemas.diagnostics import (
+    DiagnosticFeedback,
+    DiagnosticModelReadinessView,
+    DiagnosticView,
+    ErrorExplainRequest,
+    ErrorExplainView,
+    NewDiagnostic,
+)
 from app.schemas.governance import ModelSettings, Page
+
+from .explain import check_model_readiness, explain_error_with_model
 
 from .evidence import (
     collect_records,
     commit_subject,
     console_tail,
+    peek_diagnostic_tier,
     resolve_diagnostic_route as resolve_diagnostic_route,
 )
 
@@ -136,6 +147,32 @@ def resolve_tier_profile_id(
     if routing is None:
         return None
     return routing.deep_profile_id if tier == "DEEP" else routing.fast_profile_id
+
+
+def is_local_model_profile(
+    db: Session,
+    ctx: AccessContext,
+    profile_id: str | None,
+    *,
+    settings: ModelSettings | None = None,
+) -> bool:
+    """Return True iff the selected profile is marked local and targets a local endpoint.
+
+    Never opens or decrypts credentials so egress denial fires before secret access.
+    """
+    if settings is None:
+        try:
+            settings = load_model_settings(db, ctx)
+        except ServiceError:
+            return False
+    selected = settings.default_profile_id if profile_id is None else profile_id
+    profile = settings.by_id.get(selected) if selected is not None else None
+    return bool(
+        profile is not None
+        and profile.model.strip()
+        and profile.is_local
+        and is_local_endpoint(profile.endpoint)
+    )
 
 
 def resolve_profile_model_config(
@@ -239,22 +276,69 @@ class Diagnostics:
             page_size=page_size,
         )
 
+    def _prepare_model_settings(
+        self, ctx: AccessContext, run, eval_id: str | None
+    ) -> ModelSettings:
+        workspace = self.db.get(Workspace, ctx.workspace_id)
+        if workspace is None or not workspace.model_settings_json:
+            raise unavailable()
+        settings = load_model_settings(self.db, ctx)
+        routing = settings.diagnostic_routing
+        if routing is None:
+            preliminary_profile_id = None
+        elif routing.fast_profile_id == routing.deep_profile_id:
+            preliminary_profile_id = routing.fast_profile_id
+        else:
+            preliminary_tier = peek_diagnostic_tier(self.db, ctx, run, eval_id)
+            preliminary_profile_id = (
+                routing.deep_profile_id
+                if preliminary_tier == "DEEP"
+                else routing.fast_profile_id
+            )
+        if not is_local_model_profile(
+            self.db, ctx, preliminary_profile_id, settings=settings
+        ):
+            assert_run_egress_allowed(self.db, ctx, run.id, eval_id)
+        return settings
+
+    def _resolve_model_target(
+        self,
+        ctx: AccessContext,
+        run,
+        eval_id: str | None,
+        settings: ModelSettings,
+        tier: str,
+    ) -> tuple[str, ModelConfig, RepoRef | None]:
+        routing = settings.diagnostic_routing
+        profile_id = (
+            (routing.deep_profile_id if tier == "DEEP" else routing.fast_profile_id)
+            if routing is not None
+            else None
+        )
+        selected_profile_id, config = resolve_profile_model_config(
+            self.db, ctx, profile_id, secrets=self.secrets
+        )
+        if not (config.is_local and is_local_endpoint(config.endpoint)):
+            assert_run_egress_allowed(self.db, ctx, run.id, eval_id)
+        repo = None
+        if run.commit_sha and not run.source_snapshot_id:
+            project = load_project(self.db, ctx, run.project_id)
+            provider, url, _ = require_git_binding(project)
+            repo = RepoRef(url, project.credential_id, provider=provider)
+        return selected_profile_id, config, repo
+
     def create(
         self, ctx: AccessContext, run_id: str, data: NewDiagnostic
     ) -> DiagnosticView:
         require_operator(ctx)
         run = load_run(self.db, ctx, run_id)
         eval_id = str(data.eval_run_id) if data.eval_run_id else None
-        if eval_id is not None and not data.use_model:
+        if eval_id is not None:
             _assert_eval_linked(self.db, ctx, run_id, eval_id)
 
-        settings = None
-        if data.use_model:
-            workspace = self.db.get(Workspace, ctx.workspace_id)
-            if workspace is None or not workspace.model_settings_json:
-                raise unavailable()
-            assert_run_egress_allowed(self.db, ctx, run_id, eval_id)
-            settings = load_model_settings(self.db, ctx)
+        settings = (
+            self._prepare_model_settings(ctx, run, eval_id) if data.use_model else None
+        )
 
         try:
             redactor = self.redactor(ctx)
@@ -270,21 +354,9 @@ class Diagnostics:
         selected_profile_id, config, repo = None, None, None
         branch, sha = run.branch, run.commit_sha
         if settings is not None:
-            routing = settings.diagnostic_routing
-            profile_id = None
-            if routing is not None:
-                profile_id = (
-                    routing.deep_profile_id
-                    if tier == "DEEP"
-                    else routing.fast_profile_id
-                )
-            selected_profile_id, config = resolve_profile_model_config(
-                self.db, ctx, profile_id, secrets=self.secrets
+            selected_profile_id, config, repo = self._resolve_model_target(
+                ctx, run, eval_id, settings, tier
             )
-            if sha and not run.source_snapshot_id:
-                project = load_project(self.db, ctx, run.project_id)
-                provider, url, _ = require_git_binding(project)
-                repo = RepoRef(url, project.credential_id, provider=provider)
         self.db.commit()
 
         tail = console_tail(self.root, ctx, run_id, redactor)
@@ -350,6 +422,29 @@ class Diagnostics:
                 else data.feedback_note
             )
         return self._save(ctx, row, "PATCH /diagnostics/{id}/feedback")
+
+    def model_readiness(
+        self, ctx: AccessContext, project_id: str | None = None
+    ) -> DiagnosticModelReadinessView:
+        settings = load_model_settings(self.db, ctx)
+        return check_model_readiness(self.db, ctx, settings, project_id=project_id)
+
+    def explain_error(
+        self, ctx: AccessContext, data: ErrorExplainRequest
+    ) -> ErrorExplainView:
+        settings = load_model_settings(self.db, ctx)
+        return explain_error_with_model(
+            self.db,
+            ctx,
+            data,
+            settings=settings,
+            resolve_config=lambda pid: resolve_profile_model_config(
+                self.db, ctx, pid, secrets=self.secrets
+            ),
+            secrets=self.secrets,
+            redactor_fn=self.redactor,
+            model_fn=self.model,
+        )
 
     def _save(
         self, ctx: AccessContext, row: DiagnosticReport, operation: str

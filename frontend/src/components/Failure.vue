@@ -1,48 +1,82 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, watch } from 'vue'
+import { Wrench } from 'lucide-vue-next'
 import type { ApiError } from '../api'
+import { formatApiError } from '../errorFormat'
 import { t } from '../i18n'
+import { openTroubleshoot, type TroubleshootSource } from '../troubleshoot'
 
-const props = defineProps<{ error?: ApiError }>()
+const props = withDefaults(
+  defineProps<{
+    error?: ApiError
+    source?: TroubleshootSource
+    projectId?: string
+    context?: Record<string, unknown>
+    autoPopup?: boolean
+  }>(),
+  { autoPopup: true },
+)
 
-const translatedCode = computed(() => {
-  if (!props.error?.code) return ''
-  const localized = t(props.error.code)
-  return localized !== props.error.code ? localized : ''
-})
+const formatted = computed(() => formatApiError(props.error))
 
-const conflictSummary = computed(() => {
-  const details = props.error?.details
-  if (!details || !Array.isArray(details.conflicts)) return ''
-  const names = (details.conflicts as { project_name?: string; project_status?: string; relative_path?: string }[])
-    .filter(c => c?.project_name)
-    .map(c => `${c.project_name}${c.project_status === 'ARCHIVED' ? ` (${t('ARCHIVED')})` : ''}${c.relative_path ? ` [${c.relative_path}]` : ''}`)
-  return names.length ? names.join('、') : ''
-})
-
-const headline = computed(() => {
-  if (!props.error) return ''
-  if (translatedCode.value) {
-    return conflictSummary.value
-      ? `${translatedCode.value}（${conflictSummary.value}）`
-      : translatedCode.value
-  }
-  return props.error.message || t(
-    props.error.code === 'NETWORK_ERROR'
-      ? 'Network request failed'
-      : props.error.code === 'INVALID_JSON'
-        ? 'Enter a valid JSON object.'
-        : props.error.code === 'INVALID_CASES'
-          ? 'Enter a JSON array or one case object per line.'
-          : props.error.code === 'WORKSPACE_REQUIRED'
-            ? 'Enter a Workspace ID to sign in.'
-            : 'Request failed',
+function triggerTroubleshoot(auto: boolean) {
+  const fmt = formatted.value
+  if (!fmt) return
+  openTroubleshoot(
+    {
+      title: fmt.title,
+      detail: fmt.detail,
+      code: fmt.code,
+      correlationId: fmt.correlationId,
+      cause: fmt.cause,
+      steps: fmt.steps,
+      quickAction: fmt.quickAction,
+      source: props.source ?? 'api',
+      projectId: props.projectId,
+      context: props.context,
+    },
+    { auto },
   )
-})
+}
+
+watch(
+  formatted,
+  (val) => {
+    if (val && props.autoPopup) {
+      triggerTroubleshoot(true)
+    }
+  },
+  { immediate: true },
+)
 </script>
 <template>
-  <el-alert v-if="error" class="failure" type="error" :closable="false" show-icon role="alert">
-    <template #title>{{ error.code }} · {{ headline }}</template>
-    <span v-if="error.correlationId">{{ t('Correlation ID') }} <code>{{ error.correlationId }}</code></span>
+  <el-alert v-if="formatted" class="failure" type="error" :closable="false" show-icon role="alert">
+    <template #title>{{ formatted.title }}</template>
+    <p v-if="formatted.detail" class="failure-detail">{{ formatted.detail }}</p>
+    <p v-if="formatted.cause" class="failure-cause">{{ formatted.cause }}</p>
+    <div class="failure-footer">
+      <p v-if="formatted.code || formatted.correlationId" class="failure-meta">
+        <span v-if="formatted.code">{{ t('Error Code') }}: <code>{{ formatted.code }}</code></span>
+        <span v-if="formatted.code && formatted.correlationId" class="failure-sep">·</span>
+        <span v-if="formatted.correlationId">{{ t('Correlation ID') }}: <code>{{ formatted.correlationId }}</code></span>
+      </p>
+      <el-button
+        size="small"
+        plain
+        type="danger"
+        data-testid="open-troubleshoot-btn"
+        @click="triggerTroubleshoot(false)"
+      >
+        <Wrench :size="12" />{{ t('Root Cause & Fix Guide') }}
+      </el-button>
+    </div>
   </el-alert>
 </template>
+<style scoped>
+.failure-cause { margin: 4px 0 0; font-size: 12.5px; line-height: 1.5; color: var(--text); }
+.failure-footer {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; flex-wrap: wrap; margin-top: 6px;
+}
+.failure-footer .failure-meta { margin: 0; }
+</style>

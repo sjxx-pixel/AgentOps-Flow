@@ -14,6 +14,8 @@ from collections.abc import Callable
 from ctypes import wintypes as w
 from pathlib import Path
 
+from .network_addrs import addrs_conflict, is_ipv6_address, normalize_bind_address
+
 AF_INET = 2
 AF_INET6 = 23
 TCP_TABLE_OWNER_PID_LISTENER = 3
@@ -89,15 +91,12 @@ def _port_from_dword(raw: int) -> int:
     return socket.ntohs(raw & 0xFFFF)
 
 
-def _matches_v4_addr(raw_addr: int) -> bool:
-    if raw_addr == 0:
-        return True
-    return socket.inet_ntoa(raw_addr.to_bytes(4, "little")) == "127.0.0.1"
+def _v4_addr_str(raw_addr: int) -> str:
+    return socket.inet_ntoa(raw_addr.to_bytes(4, "little"))
 
 
-def _matches_v6_addr(raw_bytes: c.Array) -> bool:
-    ip = socket.inet_ntop(socket.AF_INET6, bytes(raw_bytes))
-    return ip in ("::1", "::")
+def _v6_addr_str(raw_bytes: c.Array) -> str:
+    return socket.inet_ntop(socket.AF_INET6, bytes(raw_bytes))
 
 
 def _fetch_tcp_table(family: int) -> bytes | None:
@@ -122,10 +121,11 @@ def _fetch_tcp_table(family: int) -> bytes | None:
 
 
 def list_tcp_listeners(bind_address: str) -> list[tuple[int, int]] | None:
-    """Return [(port, pid)] for TCP listeners, or None when OS table query fails."""
-    if os.name != "nt" or bind_address not in ("127.0.0.1", "::1"):
+    """Return [(port, pid)] for TCP listeners conflicting with bind_address, or None on error."""
+    normalized = normalize_bind_address(bind_address)
+    if os.name != "nt" or normalized is None:
         return None
-    family = AF_INET6 if bind_address == "::1" else AF_INET
+    family = AF_INET6 if is_ipv6_address(normalized) else AF_INET
     raw = _fetch_tcp_table(family)
     if raw is None or len(raw) < 4:
         return None
@@ -139,12 +139,12 @@ def list_tcp_listeners(bind_address: str) -> list[tuple[int, int]] | None:
             break
         row = row_cls.from_buffer_copy(raw, offset)
         offset += row_size
-        matched = (
-            _matches_v6_addr(row.ucLocalAddr)
+        listen_ip = (
+            _v6_addr_str(row.ucLocalAddr)
             if family == AF_INET6
-            else _matches_v4_addr(row.dwLocalAddr)
+            else _v4_addr_str(row.dwLocalAddr)
         )
-        if matched:
+        if addrs_conflict(normalized, listen_ip):
             port = _port_from_dword(row.dwLocalPort)
             if 1 <= port <= 65535 and row.dwOwningPid > 0:
                 out.append((port, int(row.dwOwningPid)))

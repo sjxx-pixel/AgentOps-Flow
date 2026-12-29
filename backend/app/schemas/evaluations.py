@@ -279,6 +279,22 @@ class EvalCaseResultView(Resource):
         return self
 
 
+class EvalCaseRowView(BaseModel):
+    case_key: str
+    category: str
+    is_critical: bool
+    requires_authoritative_verification: bool
+    evaluation_mode: EvaluationMode | None = None
+    case_verification_spec_json: dict[str, JsonValue] | None = None
+    input: JsonValue = None
+    expected_output: JsonValue = None
+    expected_tools: list[dict[str, JsonValue]] | None = None
+    expected_contexts: list[str] | None = None
+    actual_output: JsonValue = None
+    output_truncated: bool = False
+    result: EvalCaseResultView
+
+
 class PlaybookProbeView(Input):
     probe_id: str
     title: str

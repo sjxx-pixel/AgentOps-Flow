@@ -241,6 +241,7 @@ class ReleaseSpec:
     environment_id: str
     rollback_target_release_id: str | None
     image_digest: str
+    compose_options: JsonObject | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -534,6 +535,9 @@ class RuntimeLaunchSpec:
     python_env_target: str | None = None
     script_name: str | None = None
     script_sha256: str | None = None
+    reload: bool = False
+    extra_args: tuple[str, ...] = ()
+    env_vars: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)

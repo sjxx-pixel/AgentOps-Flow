@@ -22,11 +22,12 @@ from app.adapters.protocols import (
 )
 from app.core.context import AccessContext
 from app.core.errors import ServiceError
-from app.core.eval_policy import eval_stage
+from app.core.eval_policy import eval_stage, is_local_endpoint
 from app.core.redaction import Redactor
 from app.domains.audit import append
 from app.domains.diagnostics import (
     assert_run_egress_allowed,
+    is_local_model_profile,
     resolve_profile_model_config,
 )
 from app.domains.evaluations.dispatch import FULL_SHA
@@ -206,10 +207,13 @@ def _prepare_model_call(
         project = load_project(db, ctx, row.project_id)
         resolve_proposal_allowed_roots(project, row)
         report = report_for(db, ctx, row.diagnostic_report_id)
-        assert_run_egress_allowed(db, ctx, row.source_run_id, report.eval_run_id)
+        if not is_local_model_profile(db, ctx, row.model_profile_id):
+            assert_run_egress_allowed(db, ctx, row.source_run_id, report.eval_run_id)
         profile, config = resolve_profile_model_config(
             db, ctx, row.model_profile_id, secrets=state.secrets
         )
+        if not (config.is_local and is_local_endpoint(config.endpoint)):
+            assert_run_egress_allowed(db, ctx, row.source_run_id, report.eval_run_id)
         if config_hash(config) != row.model_config_sha256:
             raise ServiceError(409, "SOURCE_CHANGED", "Model configuration changed")
         diagnostic = DiagnosticInput(

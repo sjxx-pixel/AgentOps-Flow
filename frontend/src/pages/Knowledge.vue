@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef } from 'vue'
 import {
-  BookOpen, Camera, CheckCircle2, Eye, Plus, RefreshCw, ShieldAlert, Sparkles, Trash2,
+  BookOpen, Camera, CheckCircle2, Edit3, Eye, Plus, Power, RefreshCw, ShieldAlert, Sparkles, Trash2,
 } from 'lucide-vue-next'
 import { useRouter } from 'vue-router'
-import { useApi } from '../api'
+import { ApiError, useApi } from '../api'
 import { useAction } from '../async'
 import type {
   AuthorityConflictReport,
@@ -27,7 +27,12 @@ import Failure from '../components/Failure.vue'
 const api = useApi()
 const router = useRouter()
 const projectContext = useProjectContext()
-const loading = useAction(), saving = useAction(), testing = useAction(), capturing = useAction(), checking = useAction()
+const saving = useAction(), testing = useAction(), capturing = useAction(), checking = useAction()
+const loadingBusy = ref(false)
+const loadError = shallowRef<ApiError>()
+let loadController: AbortController | null = null
+let loadSeq = 0
+const testingSourceId = ref('')
 
 const sources = ref<KnowledgeSource[]>([])
 const snapshots = ref<KnowledgeSnapshot[]>([])
@@ -39,6 +44,9 @@ const testResult = ref<KnowledgeConnectionTestResult | null>(null)
 const detailSnapshot = ref<KnowledgeSnapshotDetail | null>(null)
 const detailOpen = ref(false)
 const createOpen = ref(false)
+const editingSource = ref<KnowledgeSource | null>(null)
+const deleteTarget = ref<KnowledgeSource | null>(null)
+const togglingSourceId = ref('')
 const captureOpen = ref(false)
 const captureTarget = ref<KnowledgeSource | null>(null)
 const conflictRefId = ref('')
@@ -47,6 +55,7 @@ const conflictReport = ref<AuthorityConflictReport | null>(null)
 
 const activeProjects = computed<Project[]>(() => projectContext.activeProjects)
 const activeHosts = computed<DevelopmentHost[]>(() => hosts.value.filter(h => h.status !== 'REVOKED'))
+const onlineHosts = computed<DevelopmentHost[]>(() => activeHosts.value.filter(h => h.status === 'ONLINE'))
 const activeRoots = computed<AuthorizedRoot[]>(() => roots.value.filter(r => !r.revoked_at))
 const filteredSnapshots = computed(() =>
   projectFilter.value
@@ -111,26 +120,40 @@ const eligibleCredentials = computed(() => {
 })
 
 async function loadAll() {
-  await loading.run(async () => {
-    await projectContext.loadProjects(api)
+  loadController?.abort()
+  const controller = new AbortController()
+  loadController = controller
+  const seq = ++loadSeq
+  loadingBusy.value = true
+  loadError.value = undefined
+  try {
+    await projectContext.loadProjects(api, { signal: controller.signal })
     const params = projectFilter.value
       ? `?project_id=${encodeURIComponent(projectFilter.value)}&include_shared=true`
       : ''
     const [srcs, snaps, creds, hostRows] = await Promise.all([
-      api.json<KnowledgeSource[]>(`/knowledge/sources${params}`),
-      api.json<KnowledgeSnapshot[]>(`/knowledge/snapshots${params}`),
-      api.all<Credential>('/credentials').catch(() => []),
-      api.json<DevelopmentHost[]>('/local-workspace/hosts').catch(() => []),
+      api.json<KnowledgeSource[]>(`/knowledge/sources${params}`, { signal: controller.signal }),
+      api.json<KnowledgeSnapshot[]>(`/knowledge/snapshots${params}`, { signal: controller.signal }),
+      api.all<Credential>('/credentials', controller.signal).catch(() => []),
+      api.json<DevelopmentHost[]>('/local-workspace/hosts', { signal: controller.signal }).catch(() => []),
     ])
+    if (controller.signal.aborted || seq !== loadSeq) return
     sources.value = srcs
     snapshots.value = snaps
     credentials.value = creds
     hosts.value = Array.isArray(hostRows) ? hostRows : []
-  })
+  } catch (cause) {
+    if (controller.signal.aborted || seq !== loadSeq) return
+    loadError.value = cause instanceof ApiError
+      ? cause
+      : new ApiError(0, 'CLIENT_ERROR', cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : '')
+  } finally {
+    if (seq === loadSeq) loadingBusy.value = false
+  }
 }
 
-async function onHostChange(hostId: string) {
-  form.authorized_root_id = ''
+async function onHostChange(hostId: string, keepRootId?: string) {
+  form.authorized_root_id = keepRootId ?? ''
   if (!hostId) {
     roots.value = []
     return
@@ -138,6 +161,12 @@ async function onHostChange(hostId: string) {
   roots.value = await api
     .json<AuthorizedRoot[]>(`/local-workspace/hosts/${encodeURIComponent(hostId)}/roots`)
     .catch(() => [])
+  if (!keepRootId) {
+    const firstActive = roots.value.find(r => !r.revoked_at)
+    if (firstActive && roots.value.filter(r => !r.revoked_at).length === 1) {
+      form.authorized_root_id = firstActive.id
+    }
+  }
 }
 
 function onSensitivityChange() {
@@ -146,8 +175,98 @@ function onSensitivityChange() {
   }
 }
 
+function resetFormDefaults() {
+  form.name = ''
+  form.project_id = projectFilter.value || ''
+  form.connector_kind = 'LOCAL_FILE'
+  form.authority_tier = 'T1'
+  form.sensitivity_level = 'INTERNAL'
+  form.allow_external_llm = false
+  form.credential_id = ''
+  form.root_name = ''
+  form.relative_path = '.'
+  form.base_url = ''
+  form.allow_local_or_private_network = false
+  form.default_path = '/items'
+  form.auth_scheme = 'none'
+  form.auth_header_name = 'Authorization'
+  form.mysql_host = '127.0.0.1'
+  form.mysql_port = 3306
+  form.mysql_database = ''
+  form.mysql_view = ''
+  form.mysql_id_col = 'id'
+  form.mysql_content_cols = 'content'
+  form.milvus_collection = ''
+  form.milvus_id_field = 'id'
+  form.milvus_content_field = 'text'
+  form.max_items = 50
+  const preferredHost = onlineHosts.value[0]
+  if (preferredHost) {
+    form.file_boundary_kind = 'HOST_COMPANION_ROOT'
+    form.host_id = preferredHost.id
+    form.authorized_root_id = ''
+    void onHostChange(preferredHost.id)
+  } else {
+    form.file_boundary_kind = 'CONTROL_PLANE_ROOT'
+    form.host_id = ''
+    form.authorized_root_id = ''
+    roots.value = []
+  }
+}
+
 function openCreateDialog() {
   saving.error.value = undefined
+  editingSource.value = null
+  resetFormDefaults()
+  createOpen.value = true
+}
+
+function openEditDialog(src: KnowledgeSource) {
+  saving.error.value = undefined
+  editingSource.value = src
+  const cfg = src.config_json ?? {}
+  form.name = src.name
+  form.project_id = src.project_id ?? ''
+  form.connector_kind = src.connector_kind
+  form.authority_tier = src.authority_tier
+  form.sensitivity_level = src.sensitivity_level
+  form.allow_external_llm = Boolean(src.allow_external_llm)
+  form.credential_id = src.credential_id ?? ''
+  form.max_items = Number(src.read_budget_json?.max_items ?? 50)
+  if (src.connector_kind === 'LOCAL_FILE') {
+    const boundary = cfg.file_boundary_kind === 'HOST_COMPANION_ROOT' ? 'HOST_COMPANION_ROOT' : 'CONTROL_PLANE_ROOT'
+    form.file_boundary_kind = boundary
+    form.root_name = typeof cfg.root_name === 'string' ? cfg.root_name : ''
+    form.relative_path = typeof cfg.relative_path === 'string' ? cfg.relative_path : '.'
+    form.host_id = typeof cfg.host_id === 'string' ? cfg.host_id : ''
+    const rootId = typeof cfg.authorized_root_id === 'string' ? cfg.authorized_root_id : ''
+    form.authorized_root_id = rootId
+    if (boundary === 'HOST_COMPANION_ROOT' && form.host_id) {
+      void onHostChange(form.host_id, rootId)
+    } else {
+      roots.value = []
+    }
+  } else if (src.connector_kind === 'HTTP_API') {
+    form.base_url = typeof cfg.base_url === 'string' ? cfg.base_url : ''
+    form.allow_local_or_private_network = Boolean(cfg.allow_local_or_private_network)
+    form.default_path = typeof cfg.default_path === 'string' ? cfg.default_path : '/items'
+    form.auth_scheme = cfg.auth_scheme === 'bearer' || cfg.auth_scheme === 'header' ? cfg.auth_scheme : 'none'
+    form.auth_header_name = typeof cfg.auth_header_name === 'string' ? cfg.auth_header_name : 'Authorization'
+  } else if (src.connector_kind === 'MYSQL_VIEW') {
+    form.mysql_host = typeof cfg.host === 'string' ? cfg.host : '127.0.0.1'
+    form.mysql_port = Number(cfg.port ?? 3306)
+    form.mysql_database = typeof cfg.database === 'string' ? cfg.database : ''
+    form.mysql_view = typeof cfg.view_name === 'string' ? cfg.view_name : ''
+    form.mysql_id_col = typeof cfg.id_column === 'string' ? cfg.id_column : 'id'
+    form.mysql_content_cols = Array.isArray(cfg.content_columns) ? cfg.content_columns.join(', ') : 'content'
+    form.allow_local_or_private_network = Boolean(cfg.allow_local_or_private_network)
+  } else {
+    form.base_url = typeof cfg.base_url === 'string' ? cfg.base_url : ''
+    form.allow_local_or_private_network = Boolean(cfg.allow_local_or_private_network)
+    form.milvus_collection = typeof cfg.collection_name === 'string' ? cfg.collection_name : ''
+    form.milvus_id_field = typeof cfg.id_field === 'string' ? cfg.id_field : 'id'
+    form.milvus_content_field = typeof cfg.content_field === 'string' ? cfg.content_field : 'text'
+  }
   createOpen.value = true
 }
 
@@ -211,36 +330,78 @@ function buildConfigPayload(): Record<string, unknown> {
   }
 }
 
-async function createSource() {
+async function saveSource() {
   await saving.run(async () => {
-    await api.json<KnowledgeSource>('/knowledge/sources', {
-      method: 'POST',
-      body: {
-        project_id: form.project_id || null,
-        name: form.name.trim(),
-        connector_kind: form.connector_kind,
-        authority_tier: form.authority_tier,
-        sensitivity_level: form.sensitivity_level,
-        allow_external_llm: form.allow_external_llm,
-        credential_id: form.connector_kind === 'LOCAL_FILE' ? null : (form.credential_id || null),
-        config_json: buildConfigPayload(),
-        read_budget: { max_items: form.max_items },
-      },
-    })
+    const editing = editingSource.value
+    if (editing) {
+      const nextCred = form.connector_kind === 'LOCAL_FILE' ? null : (form.credential_id || null)
+      const clearedCred = Boolean(editing.credential_id && !nextCred)
+      await api.json<KnowledgeSource>(`/knowledge/sources/${encodeURIComponent(editing.id)}`, {
+        method: 'PATCH',
+        body: {
+          version_no: editing.version_no,
+          name: form.name.trim(),
+          authority_tier: form.authority_tier,
+          sensitivity_level: form.sensitivity_level,
+          allow_external_llm: form.allow_external_llm,
+          ...(nextCred ? { credential_id: nextCred } : {}),
+          ...(clearedCred ? { clear_credential: true } : {}),
+          config_json: buildConfigPayload(),
+          read_budget: { max_items: form.max_items },
+        },
+      })
+    } else {
+      await api.json<KnowledgeSource>('/knowledge/sources', {
+        method: 'POST',
+        body: {
+          project_id: form.project_id || null,
+          name: form.name.trim(),
+          connector_kind: form.connector_kind,
+          authority_tier: form.authority_tier,
+          sensitivity_level: form.sensitivity_level,
+          allow_external_llm: form.allow_external_llm,
+          credential_id: form.connector_kind === 'LOCAL_FILE' ? null : (form.credential_id || null),
+          config_json: buildConfigPayload(),
+          read_budget: { max_items: form.max_items },
+        },
+      })
+    }
     createOpen.value = false
+    editingSource.value = null
     form.name = ''
     await loadAll()
   })
 }
 
+async function toggleSourceStatus(src: KnowledgeSource) {
+  togglingSourceId.value = src.id
+  try {
+    await saving.run(async () => {
+      const nextStatus = src.status === 'ACTIVE' ? 'DISABLED' : 'ACTIVE'
+      await api.json<KnowledgeSource>(`/knowledge/sources/${encodeURIComponent(src.id)}`, {
+        method: 'PATCH',
+        body: { version_no: src.version_no, status: nextStatus },
+      })
+      await loadAll()
+    })
+  } finally {
+    togglingSourceId.value = ''
+  }
+}
+
 async function runTest(src: KnowledgeSource) {
   testResult.value = null
-  await testing.run(async () => {
-    testResult.value = await api.json<KnowledgeConnectionTestResult>(
-      `/knowledge/sources/${encodeURIComponent(src.id)}/test-connection`,
-      { method: 'POST' },
-    )
-  })
+  testingSourceId.value = src.id
+  try {
+    await testing.run(async () => {
+      testResult.value = await api.json<KnowledgeConnectionTestResult>(
+        `/knowledge/sources/${encodeURIComponent(src.id)}/test-connection`,
+        { method: 'POST' },
+      )
+    })
+  } finally {
+    testingSourceId.value = ''
+  }
 }
 
 function openCapture(src: KnowledgeSource) {
@@ -274,12 +435,17 @@ async function submitCapture() {
 }
 
 async function inspectSnapshot(snap: KnowledgeSnapshot) {
-  await loading.run(async () => {
+  loadError.value = undefined
+  try {
     detailSnapshot.value = await api.json<KnowledgeSnapshotDetail>(
       `/knowledge/snapshots/${encodeURIComponent(snap.id)}`,
     )
     detailOpen.value = true
-  })
+  } catch (cause) {
+    loadError.value = cause instanceof ApiError
+      ? cause
+      : new ApiError(0, 'CLIENT_ERROR', cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : '')
+  }
 }
 
 function generateFromSnapshot(snap: KnowledgeSnapshot) {
@@ -290,9 +456,17 @@ function generateFromSnapshot(snap: KnowledgeSnapshot) {
   void router.push({ path: '/datasets', query })
 }
 
-async function removeSource(src: KnowledgeSource) {
+function requestDeleteSource(src: KnowledgeSource) {
+  saving.error.value = undefined
+  deleteTarget.value = src
+}
+
+async function confirmDeleteSource() {
+  const src = deleteTarget.value
+  if (!src) return
   await saving.run(async () => {
     await api.json(`/knowledge/sources/${encodeURIComponent(src.id)}`, { method: 'DELETE' })
+    deleteTarget.value = null
     await loadAll()
   })
 }
@@ -314,6 +488,10 @@ async function runConflictCheck() {
 }
 
 onMounted(() => void loadAll())
+onBeforeUnmount(() => {
+  loadController?.abort()
+  loadController = null
+})
 </script>
 
 <template>
@@ -327,14 +505,14 @@ onMounted(() => void loadAll())
         <el-select v-model="projectFilter" clearable size="small" :placeholder="t('All Projects')" style="width: 200px" @change="loadAll">
           <el-option v-for="p in activeProjects" :key="p.id" :label="p.name" :value="p.id" />
         </el-select>
-        <el-button :loading="loading.busy.value" @click="loadAll"><RefreshCw :size="15" />{{ t('Refresh') }}</el-button>
+        <el-button :loading="loadingBusy" @click="loadAll"><RefreshCw v-if="!loadingBusy" :size="15" />{{ t('Refresh') }}</el-button>
         <el-button type="primary" data-testid="add-knowledge-source-btn" @click="openCreateDialog">
           <Plus :size="16" />{{ t('Add Knowledge Source') }}
         </el-button>
       </div>
     </div>
 
-    <Failure :error="loading.error.value || (createOpen ? undefined : saving.error.value) || testing.error.value || (captureOpen ? undefined : capturing.error.value) || checking.error.value" />
+    <Failure :error="loadError || (createOpen || deleteTarget ? undefined : saving.error.value) || testing.error.value || (captureOpen ? undefined : capturing.error.value) || checking.error.value" />
 
     <el-alert
       v-if="testResult"
@@ -360,6 +538,7 @@ onMounted(() => void loadAll())
                 {{ src.authority_tier }}
               </el-tag>
               <el-tag size="small" type="info">{{ t(src.ownership_scope) }}</el-tag>
+              <el-tag v-if="src.status === 'DISABLED'" size="small" type="info" :data-testid="'knowledge-status-disabled-' + src.name">{{ t('DISABLED') }}</el-tag>
               <el-tag v-if="!src.allow_external_llm" size="small" type="warning">{{ t('EXTERNAL_LLM_DISALLOWED') }}</el-tag>
             </div>
             <div class="meta k-sub">
@@ -370,13 +549,27 @@ onMounted(() => void loadAll())
             </div>
           </div>
           <div class="toolbar">
-            <el-button size="small" :loading="testing.busy.value" @click="runTest(src)">
-              <CheckCircle2 :size="13" />{{ t('Test Connection') }}
+            <el-button size="small" :loading="testingSourceId === src.id && testing.busy.value" :disabled="testing.busy.value" @click="runTest(src)">
+              <CheckCircle2 v-if="!(testingSourceId === src.id && testing.busy.value)" :size="13" />{{ t('Test Connection') }}
             </el-button>
-            <el-button size="small" type="primary" plain @click="openCapture(src)">
+            <el-button size="small" type="primary" plain :disabled="src.status === 'DISABLED'" :title="src.status === 'DISABLED' ? t('Disabled sources cannot capture new snapshots.') : undefined" @click="openCapture(src)">
               <Camera :size="13" />{{ t('Capture Snapshot') }}
             </el-button>
-            <el-button size="small" text type="danger" :title="t('Delete')" @click="removeSource(src)">
+            <el-button size="small" plain :data-testid="'edit-knowledge-source-' + src.name" @click="openEditDialog(src)">
+              <Edit3 :size="13" />{{ t('Edit') }}
+            </el-button>
+            <el-button
+              size="small"
+              plain
+              :type="src.status === 'ACTIVE' ? 'warning' : 'success'"
+              :loading="togglingSourceId === src.id && saving.busy.value"
+              :disabled="saving.busy.value"
+              :data-testid="'toggle-knowledge-source-' + src.name"
+              @click="toggleSourceStatus(src)"
+            >
+              <Power v-if="!(togglingSourceId === src.id && saving.busy.value)" :size="13" />{{ t(src.status === 'ACTIVE' ? 'Disable' : 'Enable') }}
+            </el-button>
+            <el-button size="small" text type="danger" :title="t('Delete')" :data-testid="'delete-knowledge-source-' + src.name" @click="requestDeleteSource(src)">
               <Trash2 :size="14" />
             </el-button>
           </div>
@@ -451,18 +644,18 @@ onMounted(() => void loadAll())
       </div>
     </section>
 
-    <el-dialog v-model="createOpen" :title="t('Add Knowledge Source')" width="620px" @close="saving.error.value = undefined">
+    <el-dialog v-model="createOpen" :title="t(editingSource ? 'Edit Knowledge Source' : 'Add Knowledge Source')" width="min(620px, 94vw)" @close="saving.error.value = undefined; editingSource = null">
       <Failure :error="saving.error.value" />
       <div class="form-stack">
         <label>{{ t('Name') }}<el-input v-model="form.name" /></label>
         <div class="two-col">
           <label>{{ t('Ownership Scope') }}
-            <el-select v-model="form.project_id" clearable :placeholder="t('WORKSPACE_SHARED')">
+            <el-select v-model="form.project_id" clearable :disabled="Boolean(editingSource)" :placeholder="t('WORKSPACE_SHARED')">
               <el-option v-for="p in activeProjects" :key="p.id" :value="p.id" :label="p.name" />
             </el-select>
           </label>
           <label>{{ t('Connector') }}
-            <el-select v-model="form.connector_kind" @change="onConnectorKindChange">
+            <el-select v-model="form.connector_kind" :disabled="Boolean(editingSource)" @change="onConnectorKindChange">
               <el-option value="LOCAL_FILE" :label="t('LOCAL_FILE')" />
               <el-option value="HTTP_API" :label="t('HTTP_API')" />
               <el-option value="MYSQL_VIEW" :label="t('MYSQL_VIEW')" />
@@ -563,24 +756,40 @@ onMounted(() => void loadAll())
         >{{ t('Allow External LLM') }}</el-checkbox>
       </div>
       <template #footer>
-        <el-button @click="createOpen = false">{{ t('Cancel') }}</el-button>
-        <el-button type="primary" :loading="saving.busy.value" :disabled="!form.name.trim()" @click="createSource">{{ t('Save') }}</el-button>
+        <div class="toolbar dialog-footer">
+          <el-button :disabled="saving.busy.value" @click="createOpen = false">{{ t('Cancel') }}</el-button>
+          <el-button type="primary" data-testid="save-knowledge-source-btn" :loading="saving.busy.value" :disabled="!form.name.trim()" @click="saveSource">{{ t('Save') }}</el-button>
+        </div>
       </template>
     </el-dialog>
 
-    <el-dialog v-model="captureOpen" :title="t('Capture Snapshot')" width="480px" @close="capturing.error.value = undefined">
+    <el-dialog :model-value="!!deleteTarget" :title="t('Delete Knowledge Source')" width="min(460px, 94vw)" @close="deleteTarget = null; saving.error.value = undefined">
+      <Failure :error="saving.error.value" />
+      <p v-if="deleteTarget" class="meta"><strong>{{ deleteTarget.name }}</strong></p>
+      <p class="meta">{{ t('Are you sure you want to delete this knowledge source? Sources with captured snapshots cannot be deleted and should be disabled instead.') }}</p>
+      <template #footer>
+        <div class="toolbar dialog-footer">
+          <el-button :disabled="saving.busy.value" @click="deleteTarget = null">{{ t('Cancel') }}</el-button>
+          <el-button type="danger" data-testid="confirm-delete-knowledge-source-btn" :loading="saving.busy.value" @click="confirmDeleteSource">{{ t('Confirm Delete') }}</el-button>
+        </div>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="captureOpen" :title="t('Capture Snapshot')" width="min(480px, 94vw)" @close="capturing.error.value = undefined">
       <Failure :error="capturing.error.value" />
       <div class="form-stack">
         <label>{{ t('Query (Optional)') }}<el-input v-model="captureForm.query" /></label>
         <label>{{ t('Max Items') }}<el-input-number v-model="captureForm.limit" :min="1" :max="200" /></label>
       </div>
       <template #footer>
-        <el-button @click="captureOpen = false">{{ t('Cancel') }}</el-button>
-        <el-button type="primary" :loading="capturing.busy.value" @click="submitCapture">{{ t('Capture Snapshot') }}</el-button>
+        <div class="toolbar dialog-footer">
+          <el-button :disabled="capturing.busy.value" @click="captureOpen = false">{{ t('Cancel') }}</el-button>
+          <el-button type="primary" :loading="capturing.busy.value" @click="submitCapture">{{ t('Capture Snapshot') }}</el-button>
+        </div>
       </template>
     </el-dialog>
 
-    <el-dialog v-model="detailOpen" :title="t('Knowledge Snapshots')" width="760px">
+    <el-dialog v-model="detailOpen" :title="t('Knowledge Snapshots')" width="min(760px, 94vw)">
       <div v-if="detailSnapshot" class="form-stack">
         <div class="k-title">
           <code>{{ detailSnapshot.content_sha256 }}</code>
@@ -597,17 +806,21 @@ onMounted(() => void loadAll())
         </div>
       </div>
       <template v-if="detailSnapshot && (detailSnapshot.authority_tier === 'T1' || detailSnapshot.authority_tier === 'T2')" #footer>
-        <el-button type="primary" @click="generateFromSnapshot(detailSnapshot)">
-          <Sparkles :size="14" />{{ t('Generate Test Cases') }}
-        </el-button>
+        <div class="toolbar dialog-footer">
+          <el-button type="primary" @click="generateFromSnapshot(detailSnapshot)">
+            <Sparkles :size="14" />{{ t('Generate Test Cases') }}
+          </el-button>
+        </div>
       </template>
     </el-dialog>
   </section>
 </template>
 
 <style scoped>
+h1, h2 { display: inline-flex; align-items: center; gap: 8px; }
 .k-list { display: grid; gap: 10px; }
-.k-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); flex-wrap: wrap; }
+.k-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); flex-wrap: wrap; transition: border-color .16s var(--ease); }
+.k-row:hover { border-color: var(--el-color-primary-light-5); }
 .k-info { display: grid; gap: 4px; min-width: 0; flex: 1 1 280px; }
 .k-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .k-sub { display: flex; flex-wrap: wrap; gap: 4px 8px; font-size: 12.5px; overflow-wrap: break-word; }
@@ -620,5 +833,5 @@ onMounted(() => void loadAll())
 .conflict-result { display: grid; gap: 8px; margin-top: 12px; }
 .finding-row { display: flex; align-items: center; gap: 8px; }
 .snap-item { display: grid; gap: 6px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--subtle); }
-.item-body { margin: 0; white-space: pre-wrap; max-height: 180px; overflow-y: auto; font-size: 12px; }
+.item-body { margin: 0; white-space: pre-wrap; max-height: 180px; overflow-y: auto; scrollbar-width: thin; font-size: 12px; }
 </style>

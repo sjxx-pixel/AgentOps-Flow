@@ -553,3 +553,280 @@ def test_readiness_composed_engines_and_model_credential_kind(tmp_path):
         chk_egress = {c["id"]: c for c in r_egress.json()["checks"]}
         assert chk_egress["eval_llm_credential"]["status"] == "BLOCKED"
         assert "egress" in chk_egress["eval_llm_credential"]["summary"].lower()
+
+
+def test_readiness_local_only_copy_and_hydrated_starter_templates(tmp_path):
+    """Task 1: LOCAL_ONLY copy guides to Local Source Snapshot and hydrates starter templates generically."""
+    import io
+    import tarfile
+
+    from app.models import (
+        AuthorizedRoot,
+        DevelopmentHost,
+        DevelopmentService,
+        LocalProjectBinding,
+    )
+
+    app, settings = _make_app(tmp_path)
+    with TestClient(app) as client:
+        ws_id, headers = _login(client, app, settings)
+        proj = client.post(
+            "/api/v1/projects",
+            headers=headers,
+            json={"slug": "local-hydrated", "name": "Local Hydrated App"},
+        )
+        assert proj.status_code == 201, proj.text
+        pid = proj.json()["id"]
+
+        # 1. Pre-snapshot LOCAL_ONLY readiness must NOT tell user "Attach a Git repository first"
+        #    or "review git diff".
+        pre = client.get(
+            f"/api/v1/projects/{pid}/readiness?target=cd_local_compose&enable_eval=true",
+            headers=headers,
+        )
+        assert pre.status_code == 200, pre.text
+        pre_body = pre.json()
+        pre_checks = {c["id"]: c for c in pre_body["checks"]}
+        for cid in ("pipeline_blueprint", "deployment_environment", "eval_blueprint_stage"):
+            action_text = (pre_checks[cid].get("console_action") or "").lower()
+            assert "attach a git repository first" not in action_text, pre_checks[cid]
+            assert "snapshot" in action_text, pre_checks[cid]
+        for step in pre_body["next_steps"]:
+            assert "git diff" not in step.lower(), step
+
+        # 2. Upload a snapshot with pyproject.toml ([optional-dependencies].web) + requirements-web.txt
+        #    and NO requirements.txt, plus a bound DevelopmentService with custom uvicorn factory & port 8765.
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            files = {
+                "pyproject.toml": (
+                    b'[project]\nname = "sample-svc"\nversion = "0.1.0"\n'
+                    b'dependencies = ["pydantic"]\n'
+                    b'[project.optional-dependencies]\nweb = ["fastapi", "uvicorn"]\ndev = ["pytest"]\n'
+                ),
+                "requirements-web.txt": b"uvicorn>=0.30\n",
+                "svc_pkg/__init__.py": b"",
+                "svc_pkg/server.py": (
+                    b"from fastapi import FastAPI\n"
+                    b"def create_app():\n"
+                    b"    app = FastAPI()\n"
+                    b'    @app.get("/health")\n'
+                    b"    def health(): return {'ok': True}\n"
+                    b"    return app\n"
+                ),
+            }
+            for rel, data in files.items():
+                info = tarfile.TarInfo(name=rel)
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+        buf.seek(0)
+        snap = client.post(
+            f"/api/v1/projects/{pid}/snapshots/upload",
+            headers=headers,
+            files={"file": ("v1.tar.gz", buf.getvalue(), "application/gzip")},
+            data={"label": "v1"},
+        )
+        assert snap.status_code == 201, snap.text
+
+        with Session(app.state.engine) as db:
+            host = DevelopmentHost(
+                workspace_id=ws_id,
+                name="dev-box",
+                os_family="WINDOWS",
+                status="ONLINE",
+            )
+            db.add(host)
+            db.flush()
+            root = AuthorizedRoot(
+                workspace_id=ws_id,
+                host_id=host.id,
+                opaque_root_key="root-1",
+                display_label="Projects",
+            )
+            db.add(root)
+            db.flush()
+            binding = LocalProjectBinding(
+                workspace_id=ws_id,
+                project_id=pid,
+                host_id=host.id,
+                authorized_root_id=root.id,
+                relative_path="sample-svc",
+            )
+            db.add(binding)
+            db.flush()
+            db.add(
+                DevelopmentService(
+                    workspace_id=ws_id,
+                    binding_id=binding.id,
+                    name="backend-api",
+                    service_kind="BACKEND",
+                    relative_root=".",
+                    launch_profile_json={
+                        "executable": "D:\\secret-host\\sample\\.venv\\Scripts\\python.exe",
+                        "args": ["-m", "uvicorn", "svc_pkg.server:create_app", "--factory"],
+                        "port": 8765,
+                    },
+                )
+            )
+            db.commit()
+
+        post = client.get(
+            f"/api/v1/projects/{pid}/readiness?target=cd_local_compose",
+            headers=headers,
+        )
+        assert post.status_code == 200, post.text
+        post_body = post.json()
+        tpls = {t["path"]: t["content"] for t in post_body["recommended_templates"]}
+        df = tpls["Dockerfile"]
+        compose = tpls["docker-compose.yml"]
+        assert "requirements.txt" not in df
+        assert "pip install --no-cache-dir .[web] -r requirements-web.txt" in df
+        assert '"svc_pkg.server:create_app", "--factory", "--host", "0.0.0.0", "--port", "8765"' in df
+        assert "EXPOSE 8765" in df
+        assert "secret-host" not in df
+        assert "127.0.0.1:8765:8765" in compose
+        assert "  backend-api:" in compose
+        for step in post_body["next_steps"]:
+            assert "git diff" not in step.lower()
+
+
+def test_readiness_dood_relative_binds_env_file_and_protected_digest_lock(tmp_path, monkeypatch):
+    """Tasks 3 & 4: P0-05 DooD relative bind mounts, P0-06 env_file, P0-07 PROTECTED digest lock."""
+    repo_dir = tmp_path / "repos" / "compose-checks"
+    _init_repo(repo_dir)
+    (repo_dir / "pyproject.toml").write_text(
+        '[project]\nname = "compose-checks"\ndependencies = ["fastapi"]\n', encoding="utf-8"
+    )
+    (repo_dir / "Dockerfile").write_text("FROM python:3.12-slim\nEXPOSE 8008\n", encoding="utf-8")
+    (repo_dir / ".dockerignore").write_text(".git\n.env\n", encoding="utf-8")
+    (repo_dir / ".gitignore").write_text(".env\n.env.prod\n", encoding="utf-8")
+    (repo_dir / "deploy").mkdir()
+    (repo_dir / "deploy" / "db.cnf").write_text("[mysqld]\nmax_connections=100\n", encoding="utf-8")
+    (repo_dir / "docker-compose.yml").write_text(
+        "services:\n"
+        "  db:\n"
+        "    image: mysql:8.0\n"
+        "    volumes:\n"
+        "      - ./deploy/db.cnf:/etc/mysql/conf.d/custom.cnf:ro\n"
+        "  api:\n"
+        "    build: .\n"
+        "    env_file:\n"
+        "      - path: ${ENV_FILE:-.env.prod}\n"
+        "        required: true\n"
+        "    healthcheck:\n"
+        '      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8008/health"]\n'
+        "    ports:\n"
+        '      - "127.0.0.1:8008:8008"\n',
+        encoding="utf-8",
+    )
+    _commit_all(repo_dir, "compose with relative bind, required env_file, and build directive")
+
+    app, settings = _make_app(tmp_path)
+    with TestClient(app) as client:
+        _, headers = _login(client, app, settings)
+        proj = client.post(
+            "/api/v1/projects",
+            headers=headers,
+            json={
+                "slug": "compose-checks",
+                "name": "Compose Checks",
+                "provider": "local",
+                "repository_url": str(repo_dir),
+                "default_branch": "main",
+            },
+        )
+        assert proj.status_code == 201, proj.text
+        pid = proj.json()["id"]
+
+        # Create a STANDARD env with manual approval AND a PROTECTED prod env
+        std_env = client.post(
+            f"/api/v1/projects/{pid}/environments",
+            headers=headers,
+            json={
+                "name": "staging",
+                "require_manual_approval": True,
+                "protection_level": "STANDARD",
+                "deploy_mode": "REPO_COMPOSE",
+                "target_type": "LOCAL_COMPOSE",
+                "compose_file": "docker-compose.yml",
+                "entry_service": "api",
+                "container_port": 8008,
+            },
+        ).json()
+        assert std_env["protection_level"] == "STANDARD"
+        assert std_env["require_manual_approval"] is True
+
+        prod_env = client.post(
+            f"/api/v1/projects/{pid}/environments",
+            headers=headers,
+            json={
+                "name": "prod",
+                "require_manual_approval": True,
+                "deploy_mode": "REPO_COMPOSE",
+                "target_type": "LOCAL_COMPOSE",
+                "compose_file": "docker-compose.yml",
+                "entry_service": "api",
+                "container_port": 8008,
+            },
+        ).json()
+        assert prod_env["protection_level"] == "PROTECTED"
+
+        # 1. Without AOF_RELEASE_STAGING_DIR on STANDARD env:
+        #    - compose_guard PASS (STANDARD allows build: and non-digest images)
+        #    - compose_dood_bind_mounts BLOCKED (P0-05)
+        #    - compose_env_files BLOCKED with ENV_FILE guidance (P0-06)
+        #    - health_probe PASS (detected from compose healthcheck URL)
+        monkeypatch.delenv("AOF_RELEASE_STAGING_DIR", raising=False)
+        r_std = client.get(
+            f"/api/v1/projects/{pid}/readiness?target=cd_local_compose&environment_id={std_env['id']}",
+            headers=headers,
+        )
+        assert r_std.status_code == 200, r_std.text
+        chk_std = {c["id"]: c for c in r_std.json()["checks"]}
+        assert chk_std["compose_guard"]["status"] == "PASS"
+        assert chk_std["compose_guard"]["details"]["require_digest_locked"] is False
+        assert chk_std["compose_dood_bind_mounts"]["status"] == "BLOCKED"
+        assert chk_std["compose_dood_bind_mounts"]["details"]["relative_bind_mounts"][0]["source"] == "./deploy/db.cnf"
+        assert chk_std["compose_env_files"]["status"] == "BLOCKED"
+        assert chk_std["compose_env_files"]["action_owner"] == "USER_ACTION_IN_UI"
+        assert chk_std["compose_env_files"]["details"]["missing_env_file_vars"] == ["ENV_FILE"]
+        assert chk_std["health_probe"]["status"] == "PASS"
+
+        # 2. On PROTECTED prod env -> compose_guard MUST be BLOCKED (aligns with release creation 422, P0-07)!
+        r_prod = client.get(
+            f"/api/v1/projects/{pid}/readiness?target=cd_local_compose&environment_id={prod_env['id']}",
+            headers=headers,
+        )
+        assert r_prod.status_code == 200, r_prod.text
+        chk_prod = {c["id"]: c for c in r_prod.json()["checks"]}
+        assert chk_prod["compose_guard"]["status"] == "BLOCKED"
+        assert chk_prod["compose_guard"]["details"]["require_digest_locked"] is True
+        assert "digest-locked" in chk_prod["compose_guard"]["summary"].lower() or "build" in chk_prod["compose_guard"]["summary"].lower()
+
+        # 3. Configure AOF_RELEASE_STAGING_DIR + set ENV_FILE=.aof.env on staging ->
+        #    both compose_dood_bind_mounts and compose_env_files turn PASS!
+        monkeypatch.setenv("AOF_RELEASE_STAGING_DIR", "/var/lib/aof-releases")
+        patch_res = client.patch(
+            f"/api/v1/environments/{std_env['id']}",
+            headers=headers,
+            json={"version_no": std_env["version_no"], "env_vars": {"ENV_FILE": ".aof.env"}},
+        )
+        assert patch_res.status_code == 200, patch_res.text
+        r_fixed = client.get(
+            f"/api/v1/projects/{pid}/readiness?target=cd_local_compose&environment_id={std_env['id']}",
+            headers=headers,
+        )
+        assert r_fixed.status_code == 200, r_fixed.text
+        chk_fixed = {c["id"]: c for c in r_fixed.json()["checks"]}
+        assert chk_fixed["compose_dood_bind_mounts"]["status"] == "PASS"
+        assert chk_fixed["compose_env_files"]["status"] == "PASS"
+
+        # 4. On cd_remote_ssh target, DooD relative bind mount check is NOT triggered.
+        monkeypatch.delenv("AOF_RELEASE_STAGING_DIR", raising=False)
+        r_ssh = client.get(
+            f"/api/v1/projects/{pid}/readiness?target=cd_remote_ssh",
+            headers=headers,
+        )
+        assert r_ssh.status_code == 200, r_ssh.text
+        chk_ssh = {c["id"]: c for c in r_ssh.json()["checks"]}
+        assert "compose_dood_bind_mounts" not in chk_ssh

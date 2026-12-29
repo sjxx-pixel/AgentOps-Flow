@@ -16,6 +16,7 @@ export interface DesktopStatus {
   sidecar_mode: 'bundled' | 'dev'
   http_url: string | null
   ci_stack_running: boolean
+  cd_agent_running?: boolean
   desktop_exe: string | null
 }
 
@@ -24,6 +25,8 @@ export interface DesktopRegisterRootResult {
   path: string
   hostd_restarted: boolean
 }
+
+export type DesktopCdAgentStatus = 'RUNNING' | 'STARTING' | 'STOPPED' | 'UNAVAILABLE'
 
 export interface DesktopCiPreflightStatus {
   docker_installed: boolean
@@ -34,6 +37,10 @@ export interface DesktopCiPreflightStatus {
   ci_stack_running: boolean
   jenkins_healthy: boolean
   jenkins_url: string
+  cd_agent_running?: boolean
+  cd_profile_active?: boolean
+  cd_agent_name?: string
+  cd_agent_status?: DesktopCdAgentStatus
   state: 'NO_DOCKER' | 'DOCKER_STOPPED' | 'READY_TO_START' | 'RUNNING_UNHEALTHY' | 'RUNNING_HEALTHY'
   detail: string
 }
@@ -43,6 +50,10 @@ export interface DesktopCiStackResult {
   healthy: boolean
   auto_configured: boolean
   jenkins_url: string
+  cd_agent_running?: boolean
+  cd_profile_active?: boolean
+  cd_agent_name?: string
+  cd_agent_status?: DesktopCdAgentStatus
   message: string
 }
 
@@ -387,8 +398,8 @@ export async function desktopCiPreflight(): Promise<DesktopCiPreflightStatus | n
 }
 
 export async function desktopControlCiStack(
-  action: 'start' | 'stop' | 'status',
-  auth?: { accessToken?: string; workspaceId?: string },
+  action: 'start' | 'stop' | 'restart' | 'status',
+  auth?: { accessToken?: string; workspaceId?: string; enableCd?: boolean | null },
 ): Promise<DesktopCiStackResult | null> {
   const tauri = getTauri()
   if (!tauri?.core) return null
@@ -396,6 +407,7 @@ export async function desktopControlCiStack(
     action,
     accessToken: auth?.accessToken ?? null,
     workspaceId: auth?.workspaceId ?? null,
+    enableCd: auth?.enableCd ?? null,
   })
 }
 

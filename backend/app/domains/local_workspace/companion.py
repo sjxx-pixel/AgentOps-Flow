@@ -228,7 +228,7 @@ class Companion:
                 )
                 is not None
             )
-        if command.command_type == "SNAPSHOT":
+        if command.command_type in {"SNAPSHOT", "COMPOSE_DEPS"}:
             root = self.db.scalar(
                 scoped(self.ctx, AuthorizedRoot)
                 .where(

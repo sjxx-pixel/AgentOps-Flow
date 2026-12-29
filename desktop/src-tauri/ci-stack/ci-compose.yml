@@ -80,6 +80,7 @@ services:
       AOF_AGENT_NAME: trusted-cd-1
       AOF_AGENT_URL: http://jenkins-controller:8080
       AOF_CONTROL_PLANE_URL: "${AOF_CONTROL_PLANE_URL:-http://host.docker.internal:18099}"
+      AOF_RELEASE_STAGING_DIR: "${AOF_RELEASE_STAGING_DIR:-}"
       AOF_AGENT_HEAP: 192m
       AOF_AGENT_SECRET_FILE: /var/jenkins_cd_shared/trusted-agent-secret
     networks: [trusted]

@@ -29,7 +29,7 @@ from sqlalchemy.orm import Session
 from app.adapters.protocols import PageRequest
 from app.core.context import AccessContext, Role
 from app.core.db import immediate_write_transaction
-from app.core.errors import ServiceError, forbidden, invalid
+from app.core.errors import ServiceError, forbidden, invalid, missing
 from app.core.redaction import Redactor
 from app.domains.audit import append
 from app.domains.deployments import releases as deploy_releases
@@ -41,13 +41,18 @@ from app.domains.evaluations import runs as eval_runs
 from app.domains.local_workspace import LocalWorkspace
 from app.domains.pipelines.journal import Journal
 from app.domains.pipelines.runs import Runs
-from app.domains.projects import Projects
+from app.domains.projects import Projects, load_project
+from app.domains.projects.snapshots import list_snapshots
 from app.domains.quality_gates.service import ensure_default_policy
 from app.domains.workspaces.governance import redactor_for
 from app.models import (
+    DevelopmentHostCommand,
+    DevelopmentRuntime,
+    DevelopmentService,
     EvalCase,
     EvalCaseResult,
     EvalRun,
+    LocalProjectBinding,
     PipelineBlueprint,
     PipelineRun,
 )
@@ -311,6 +316,91 @@ def _op_check_local_ports(rt: ToolRuntime, args: Mapping[str, Any]) -> dict[str,
         rt.ctx, project_id, bind_address, extra_ports=extra_ports
     )
     return {"commands": _encode(cmds)}
+
+
+def _redact_json_value(value: Any, redactor: Redactor) -> Any:
+    if isinstance(value, str):
+        return redactor.redact(value)
+    if isinstance(value, list):
+        return [_redact_json_value(item, redactor) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _redact_json_value(v, redactor) for k, v in value.items()}
+    return value
+
+
+def _command_matches_project(
+    rt: ToolRuntime, cmd: DevelopmentHostCommand, project_id: str
+) -> bool:
+    payload = cmd.payload_json if isinstance(cmd.payload_json, dict) else {}
+    if payload.get("project_id") == project_id:
+        return True
+    if cmd.target_type == "DEVELOPMENT_RUNTIME":
+        bound_project_id = rt.db.scalar(
+            select(LocalProjectBinding.project_id)
+            .join(
+                DevelopmentService,
+                DevelopmentService.binding_id == LocalProjectBinding.id,
+            )
+            .join(
+                DevelopmentRuntime,
+                DevelopmentRuntime.service_id == DevelopmentService.id,
+            )
+            .where(
+                DevelopmentRuntime.workspace_id == rt.ctx.workspace_id,
+                DevelopmentRuntime.id == cmd.target_id,
+                LocalProjectBinding.workspace_id == rt.ctx.workspace_id,
+            )
+        )
+        return bound_project_id == project_id
+    if cmd.target_type == "AUTHORIZED_ROOT":
+        return (
+            rt.db.scalar(
+                select(LocalProjectBinding.id)
+                .where(
+                    LocalProjectBinding.workspace_id == rt.ctx.workspace_id,
+                    LocalProjectBinding.authorized_root_id == cmd.target_id,
+                    LocalProjectBinding.project_id == project_id,
+                )
+                .limit(1)
+            )
+            is not None
+        )
+    return False
+
+
+def _op_get_host_command(rt: ToolRuntime, args: Mapping[str, Any]) -> dict[str, Any]:
+    command_id = _uuid_str(args, "command_id")
+    assert command_id is not None
+    project_id = _uuid_str(args, "project_id", required=False)
+    cmd = LocalWorkspace(rt.db).get(rt.ctx, DevelopmentHostCommand, command_id)
+    if project_id is not None:
+        load_project(rt.db, rt.ctx, project_id)
+        if not _command_matches_project(rt, cmd, project_id):
+            raise missing()
+    return _encode(
+        {
+            "id": cmd.id,
+            "host_id": cmd.host_id,
+            "command_type": cmd.command_type,
+            "target_type": cmd.target_type,
+            "target_id": cmd.target_id,
+            "status": cmd.status,
+            "created_at": cmd.created_at,
+            "expires_at": cmd.expires_at,
+            "claimed_at": cmd.claimed_at,
+            "finished_at": cmd.finished_at,
+            "result_json": _redact_json_value(cmd.result_json, rt.redactor),
+            "error_code": cmd.error_code,
+        }
+    )
+
+
+def _op_list_source_snapshots(rt: ToolRuntime, args: Mapping[str, Any]) -> dict[str, Any]:
+    project_id = _uuid_str(args, "project_id")
+    assert project_id is not None
+    page = _int_arg(args, "page", 1, low=1, high=1000)
+    page_size = _int_arg(args, "page_size", 20, low=1, high=100)
+    return _encode(list_snapshots(rt.db, rt.ctx, project_id, PageRequest(page, page_size)))
 
 
 def _op_list_pipeline_runs(rt: ToolRuntime, args: Mapping[str, Any]) -> dict[str, Any]:
@@ -846,6 +936,51 @@ def _build_catalog() -> tuple[ScopedOperation, ...]:
             handler=_op_capture_local_snapshot,
         ),
         ScopedOperation(
+            name="get_host_command",
+            description="Poll the status, redacted result payload, and error code of an asynchronous local host companion command (such as check_local_ports or capture_local_snapshot) by command_id.",
+            required_role="viewer",
+            resource_scope="local_workspace:command",
+            input_schema={
+                "type": "object",
+                "required": ["command_id"],
+                "properties": {
+                    "command_id": {"type": "string", "format": "uuid"},
+                    "project_id": {"type": "string", "format": "uuid"},
+                },
+                "additionalProperties": False,
+            },
+            output_projection="Sanitized HostCommand status/result/error_code (redacted, no raw command payload secrets)",
+            side_effect_class="READ_ONLY",
+            requires_idempotency=False,
+            requires_human_approval=False,
+            egress_class="NONE",
+            audit_operation="mcp.get_host_command",
+            handler=_op_get_host_command,
+        ),
+        ScopedOperation(
+            name="list_source_snapshots",
+            description="List immutable Source Snapshots captured or uploaded for a project (for Git-less Snapshot CI/Eval/CD).",
+            required_role="viewer",
+            resource_scope="project:source_snapshots",
+            input_schema={
+                "type": "object",
+                "required": ["project_id"],
+                "properties": {
+                    "project_id": {"type": "string", "format": "uuid"},
+                    "page": {"type": "integer", "minimum": 1, "default": 1},
+                    "page_size": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                },
+                "additionalProperties": False,
+            },
+            output_projection="Page[SourceSnapshotView]",
+            side_effect_class="READ_ONLY",
+            requires_idempotency=False,
+            requires_human_approval=False,
+            egress_class="NONE",
+            audit_operation="mcp.list_source_snapshots",
+            handler=_op_list_source_snapshots,
+        ),
+        ScopedOperation(
             name="list_pipeline_runs",
             description="List CI/Eval/CD pipeline runs for a project with optional status or branch filters.",
             required_role="viewer",
@@ -1093,7 +1228,15 @@ def list_scoped_operations(role: Role | None = None) -> list[ScopedOperation]:
 
 
 def _audit_resource_id(args: Mapping[str, Any], fallback_workspace_id: str) -> str:
-    for key in ("project_id", "service_id", "runtime_id", "run_id", "dataset_id", "eval_run_id"):
+    for key in (
+        "project_id",
+        "command_id",
+        "service_id",
+        "runtime_id",
+        "run_id",
+        "dataset_id",
+        "eval_run_id",
+    ):
         val = args.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()[:36]

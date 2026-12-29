@@ -273,11 +273,13 @@ def test_agent_token_security_isolation_redaction_and_protocol_conformance(authe
     )
     assert bad_json.status_code == 400 and bad_json.json()["error"]["code"] == -32700
 
-    # 6. Catalog declares all 16 tools with ADR-0014 properties and ZERO forbidden admin/release tools.
+    # 6. Catalog declares all 18 tools with ADR-0014 properties and ZERO forbidden admin/release tools.
     all_ops = list_scoped_operations()
-    assert len(all_ops) == 16
+    assert len(all_ops) == 18
     op_names = {op.name for op in all_ops}
     assert "capture_local_snapshot" in op_names
+    assert "get_host_command" in op_names
+    assert "list_source_snapshots" in op_names
     forbidden_substrings = ("credential", "secret", "waiver", "release_create", "approve", "rollback", "policy_update", "settings_git")
     for name in op_names:
         assert not any(bad in name for bad in forbidden_substrings), name
@@ -288,7 +290,7 @@ def test_agent_token_security_isolation_redaction_and_protocol_conformance(authe
     vw_tools = _mcp_post(
         client, {"jsonrpc": "2.0", "id": 5, "method": "tools/list"}, token=vw_token
     ).json()["result"]["tools"]
-    assert len(op_tools) == 16
+    assert len(op_tools) == 18
     assert len(vw_tools) < len(op_tools)
     vw_names = {t["name"] for t in vw_tools}
     assert "control_local_service" not in vw_names

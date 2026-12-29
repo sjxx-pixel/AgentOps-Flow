@@ -22,6 +22,7 @@ import {
   type HostCommand,
   type HostEnvironments,
   type InspectProjectResult,
+  type LaunchProfile,
   type LocalProjectBinding,
   type Project,
   type ProjectClassification,
@@ -84,6 +85,7 @@ const initLoad = useAction(), scanning = useAction(), registering = useAction(),
 const inDesktop = isDesktopRuntime()
 const desktopStatus = ref<DesktopStatus | null>(null)
 const rootsLoading = ref(false)
+let rootsSeq = 0
 
 const hosts = ref<DevelopmentHost[]>([])
 const roots = ref<AuthorizedRoot[]>([])
@@ -321,14 +323,18 @@ async function loadHosts() {
 }
 
 async function reloadRoots(hostId: string, preferredRootId?: string) {
+  const seq = ++rootsSeq
   if (!hostId) {
     roots.value = []
     selectedRootId.value = ''
+    rootsLoading.value = false
     return
   }
   rootsLoading.value = true
   try {
-    roots.value = await api.json<AuthorizedRoot[]>(`/local-workspace/hosts/${encodeURIComponent(hostId)}/roots`)
+    const nextRoots = await api.json<AuthorizedRoot[]>(`/local-workspace/hosts/${encodeURIComponent(hostId)}/roots`)
+    if (seq !== rootsSeq) return
+    roots.value = nextRoots
     const prevSelected = selectedRootId.value
     if (preferredRootId && roots.value.some(r => r.id === preferredRootId && !r.revoked_at)) {
       selectedRootId.value = preferredRootId
@@ -340,10 +346,11 @@ async function reloadRoots(hostId: string, preferredRootId?: string) {
       void browseFolder('.')
     }
   } catch {
+    if (seq !== rootsSeq) return
     roots.value = []
     selectedRootId.value = ''
   } finally {
-    rootsLoading.value = false
+    if (seq === rootsSeq) rootsLoading.value = false
   }
 }
 
@@ -558,8 +565,16 @@ function browseFolder(path: string) {
   })
 }
 
-function inspectAndSelectFolder(path: string) {
+function inspectAndSelectFolder(path: string, options: { pinAsProject?: boolean } = {}) {
   return scanning.run(async () => {
+    if (options.pinAsProject && currentRoot.value && !pinnedRoots.value.includes(path)) {
+      await saveCuration({
+        excluded_paths: excludedPaths.value.filter(p => p !== path),
+        pinned_roots: [...new Set([...pinnedRoots.value, path])],
+        merged_groups: mergedGroups.value,
+      })
+      if (curating.error.value) return
+    }
     const { commandId, result } = await dispatchDiscover({
       mode: 'inspect',
       relative_path: path,
@@ -568,13 +583,21 @@ function inspectAndSelectFolder(path: string) {
     hostEnvs.value = raw.host_environments
     await refreshConflicts([raw.project.relative_path], commandId)
     const taken = new Set(props.existingProjects.map(p => p.slug))
+    const project = options.pinAsProject && isContainerEntry(raw.project) && !isConflictedPath(raw.project.relative_path)
+      ? {
+          ...raw.project,
+          classification: 'APP_PROJECT' as const,
+          directory_role: 'PROJECT_ROOT' as const,
+          recommended_selected: true,
+        }
+      : raw.project
     // Preserve hostd's authoritative classification while auto-selecting an explicitly picked non-blocked project.
-    browseCard.value = makeCard(raw.project, taken, {
+    browseCard.value = makeCard(project, taken, {
       commandId,
       forceSelected:
-        !isContainerEntry(raw.project)
-        && !isConflictedPath(raw.project.relative_path)
-        && (raw.project.services?.length ?? 0) > 0,
+        !isContainerEntry(project)
+        && !isConflictedPath(project.relative_path)
+        && (project.services?.length ?? 0) > 0,
     })
   })
 }
@@ -669,15 +692,33 @@ async function pinProjectRoot(card: EditableProjectCard) {
     pinned_roots: nextPinned,
     merged_groups: mergedGroups.value,
   })
-  card.project.classification = 'APP_PROJECT'
-  card.project.directory_role = 'PROJECT_ROOT'
-  card.project.recommended_selected = true
-  if (!isConflictedPath(path)) {
-    card.selected = card.services.length > 0 || card.confirmZeroServices
-  }
+  if (curating.error.value) return
+  await scanning.run(async () => {
+    const { commandId, result } = await dispatchDiscover({
+      mode: 'inspect',
+      relative_path: path,
+    })
+    const raw = result as unknown as InspectProjectResult
+    if (raw.host_environments) hostEnvs.value = raw.host_environments
+    await refreshConflicts([raw.project.relative_path], commandId)
+    card.commandId = commandId
+    card.project = {
+      ...raw.project,
+      classification: 'APP_PROJECT',
+      directory_role: 'PROJECT_ROOT',
+      recommended_selected: true,
+    }
+    card.services = (raw.project.services ?? []).map((svc, idx) => ({
+      key: `${raw.project.relative_path}::${svc.name}::${svc.relative_root}::${idx}`,
+      service: svc,
+      selected: true,
+    }))
+    card.selected = !isConflictedPath(raw.project.relative_path)
+      && (card.services.length > 0 || card.confirmZeroServices)
+  })
 }
 
-function mergeCardInto(sourceKey: string) {
+async function mergeCardInto(sourceKey: string) {
   const targetKey = mergeTargetByCard[sourceKey]
   if (!targetKey || targetKey === sourceKey) return
   const srcIdx = batchCards.value.findIndex(c => c.key === sourceKey)
@@ -708,6 +749,8 @@ function mergeCardInto(sourceKey: string) {
     }))
   dst.services = [...rebase(dst), ...rebase(src)]
   dst.project.relative_path = common
+  dst.project.classification = 'APP_PROJECT'
+  dst.project.directory_role = 'PROJECT_ROOT'
   dst.project.languages = [...new Set([...dst.project.languages, ...src.project.languages])]
   dst.project.frameworks = [...new Set([...dst.project.frameworks, ...src.project.frameworks])]
   dst.project.package_managers = [...new Set([...dst.project.package_managers, ...src.project.package_managers])]
@@ -715,7 +758,35 @@ function mergeCardInto(sourceKey: string) {
   dst.mergedSources = [...prevSources, ...(src.mergedSources ?? [snapshotSrc])]
   batchCards.value.splice(srcIdx, 1)
   delete mergeTargetByCard[sourceKey]
-  void refreshConflicts([common], batchCommandId.value || undefined)
+
+  if (currentRoot.value && !pinnedRoots.value.includes(common)) {
+    await saveCuration({
+      excluded_paths: excludedPaths.value.filter(p => p !== common),
+      pinned_roots: [...new Set([...pinnedRoots.value, common])],
+      merged_groups: mergedGroups.value,
+    })
+  }
+  await scanning.run(async () => {
+    const { commandId, result } = await dispatchDiscover({
+      mode: 'inspect',
+      relative_path: common,
+    })
+    const raw = result as unknown as InspectProjectResult
+    if (raw.host_environments) hostEnvs.value = raw.host_environments
+    dst.commandId = commandId
+    if (raw.project?.discovery_digest) {
+      dst.project.discovery_digest = raw.project.discovery_digest
+    }
+    if (!dst.services.length && raw.project?.services?.length) {
+      dst.services = raw.project.services.map((svc, idx) => ({
+        key: `${common}::${svc.name}::${svc.relative_root}::${idx}`,
+        service: svc,
+        selected: true,
+      }))
+    }
+    await refreshConflicts([common], commandId)
+    dst.selected = !isConflictedPath(common)
+  })
 }
 
 function splitMergedCard(cardKey: string) {
@@ -726,6 +797,25 @@ function splitMergedCard(cardKey: string) {
   batchCards.value.splice(idx, 1, ...sources)
 }
 
+function hasFixedScriptPort(lp?: LaunchProfile): boolean {
+  if (!lp || lp.kind !== 'package_script') return false
+  const cmd = (lp.script_command ?? '').trim()
+  if (!cmd || /[&|;<>`]/.test(cmd)) return false
+  const tokens = cmd.split(/\s+/)
+  return tokens.some((tok, idx) => {
+    if ((tok === '--port' || tok === '-p') && idx + 1 < tokens.length) {
+      return /^\d+$/.test(tokens[idx + 1].replace(/^['"]|['"]$/g, ''))
+    }
+    if (tok.startsWith('--port=')) {
+      return /^\d+$/.test(tok.slice('--port='.length).replace(/^['"]|['"]$/g, ''))
+    }
+    if (tok.startsWith('-p=')) {
+      return /^\d+$/.test(tok.slice('-p='.length).replace(/^['"]|['"]$/g, ''))
+    }
+    return false
+  })
+}
+
 function buildServicePayload(svc: DiscoveredService, usedPorts: Set<number>, usedNames: Set<string>) {
   const lp = svc.launch_profile_json ?? {
     executable: 'python',
@@ -733,8 +823,11 @@ function buildServicePayload(svc: DiscoveredService, usedPorts: Set<number>, use
     port: 8100,
     shell: false as const,
   }
+  const fixedPort = hasFixedScriptPort(lp)
   let port = lp.port || 8100
-  while (usedPorts.has(port)) port += 1
+  if (!fixedPort) {
+    while (usedPorts.has(port)) port += 1
+  }
   usedPorts.add(port)
   let name = svc.name
   let idx = 2
@@ -743,6 +836,11 @@ function buildServicePayload(svc: DiscoveredService, usedPorts: Set<number>, use
     idx += 1
   }
   usedNames.add(name)
+  const commonExtras = {
+    ...(lp.bind_address ? { bind_address: lp.bind_address } : {}),
+    ...(lp.extra_args?.length ? { extra_args: [...lp.extra_args] } : {}),
+    ...(lp.env_vars && Object.keys(lp.env_vars).length ? { env_vars: { ...lp.env_vars } } : {}),
+  }
   const launchProfile = lp.kind === 'package_script'
     ? {
         kind: 'package_script' as const,
@@ -752,6 +850,7 @@ function buildServicePayload(svc: DiscoveredService, usedPorts: Set<number>, use
         script_sha256: lp.script_sha256 ?? '',
         port,
         shell: false as const,
+        ...commonExtras,
       }
     : {
         executable: lp.executable,
@@ -759,6 +858,8 @@ function buildServicePayload(svc: DiscoveredService, usedPorts: Set<number>, use
         port,
         shell: false as const,
         ...(lp.python_env ? { python_env: lp.python_env } : {}),
+        ...(lp.reload !== undefined ? { reload: lp.reload } : {}),
+        ...commonExtras,
       }
   return {
     name,
@@ -774,6 +875,15 @@ function registerProjects() {
     const cards = activeSelectedCards.value
     if (!selectedHostId.value || !selectedRootId.value || !cards.length) return
     const globalUsedPorts = new Set<number>()
+    // Reserve fixed package_script ports upfront so bumpable services never collide with them.
+    for (const card of cards) {
+      for (const s of card.services) {
+        if (s.selected && hasFixedScriptPort(s.service.launch_profile_json)) {
+          const p = s.service.launch_profile_json?.port
+          if (typeof p === 'number' && p >= 1 && p <= 65535) globalUsedPorts.add(p)
+        }
+      }
+    }
 
     if (dialogTab.value === 'batch' && isLegacyResult.value && cards.length === 1) {
       const card = cards[0]
@@ -1030,7 +1140,7 @@ function entryCanInspect(entry: BrowseDirectoryEntry): boolean {
             <div v-else-if="statusFor(browseCard.project.relative_path)?.status === 'BOUND_ARCHIVED'" class="conflict-inline">
               <el-alert type="warning" :closable="false" show-icon :title="`${t('Bound (Archived)')}: ${primaryConflict(browseCard.project.relative_path)?.project_name}`" />
               <el-button size="small" type="primary" :loading="restoring.busy.value" @click="restoreArchivedProject(primaryConflict(browseCard.project.relative_path)!.project_id)">
-                <ArchiveRestore :size="13" />{{ t('Restore Project') }}
+                <ArchiveRestore v-if="!restoring.busy.value" :size="13" />{{ t('Restore Project') }}
               </el-button>
             </div>
             <div v-else-if="isConflictedPath(browseCard.project.relative_path)" class="conflict-inline">
@@ -1051,6 +1161,17 @@ function entryCanInspect(entry: BrowseDirectoryEntry): boolean {
                 </el-button>
                 <el-button size="small" @click="scanScopedFromBrowse(browseCard.project.relative_path)">
                   <FolderSearch :size="13" />{{ t('Scan This Folder') }}
+                </el-button>
+                <el-button
+                  v-if="!isConflictedPath(browseCard.project.relative_path)"
+                  size="small"
+                  type="warning"
+                  plain
+                  data-testid="container-inspect-anyway-btn"
+                  :loading="curating.busy.value || scanning.busy.value"
+                  @click="pinProjectRoot(browseCard)"
+                >
+                  <Pin v-if="!curating.busy.value && !scanning.busy.value" :size="13" />{{ t('Use This Folder / Inspect Anyway') }}
                 </el-button>
               </div>
             </div>
@@ -1167,7 +1288,7 @@ function entryCanInspect(entry: BrowseDirectoryEntry): boolean {
                 :loading="scanning.busy.value"
                 @click="scanScopedFromBrowse(browseScanScope)"
               >
-                <FolderSearch :size="13" />{{ t('Scan This Folder') }}
+                <FolderSearch v-if="!scanning.busy.value" :size="13" />{{ t('Scan This Folder') }}
               </el-button>
             </div>
           </div>
@@ -1256,7 +1377,7 @@ function entryCanInspect(entry: BrowseDirectoryEntry): boolean {
                   :loading="restoring.busy.value"
                   @click="restoreArchivedProject(primaryConflict(card.project.relative_path)!.project_id)"
                 >
-                  <ArchiveRestore :size="13" />{{ t('Restore Project') }}
+                  <ArchiveRestore v-if="!restoring.busy.value" :size="13" />{{ t('Restore Project') }}
                 </el-button>
                 <el-button
                   v-else-if="statusFor(card.project.relative_path)?.status === 'INSIDE_BOUND_PARENT'"
@@ -1267,14 +1388,25 @@ function entryCanInspect(entry: BrowseDirectoryEntry): boolean {
                 >
                   <ExternalLink :size="13" />{{ t('Open Project') }}
                 </el-button>
-                <el-button
-                  v-else-if="isContainerEntry(card.project)"
-                  size="small"
-                  class="act-primary"
-                  @click="scanScopedFromBrowse(card.project.relative_path)"
-                >
-                  <FolderSearch :size="13" />{{ t('Scan This Folder') }}
-                </el-button>
+                <div v-else-if="isContainerEntry(card.project)" class="act-primary-group">
+                  <el-button
+                    size="small"
+                    class="act-primary"
+                    @click="scanScopedFromBrowse(card.project.relative_path)"
+                  >
+                    <FolderSearch :size="13" />{{ t('Scan This Folder') }}
+                  </el-button>
+                  <el-button
+                    v-if="!isConflictedPath(card.project.relative_path)"
+                    size="small"
+                    type="primary"
+                    plain
+                    data-testid="scoped-inspect-anyway-btn"
+                    @click="inspectAndSelectFolder(card.project.relative_path, { pinAsProject: true })"
+                  >
+                    {{ t('Inspect Anyway') }}
+                  </el-button>
+                </div>
                 <el-button
                   v-else
                   size="small"
@@ -1319,16 +1451,27 @@ function entryCanInspect(entry: BrowseDirectoryEntry): boolean {
               >
                 <ArrowLeft :size="13" />{{ t('Up') }}
               </el-button>
-              <el-button
-                v-if="browseState && isContainerEntry(browseState)"
-                size="small"
-                type="primary"
-                plain
-                :loading="scanning.busy.value"
-                @click="scanScopedFromBrowse(browsePath)"
-              >
-                <FolderSearch :size="13" />{{ t('Scan This Folder') }}
-              </el-button>
+              <template v-if="browseState && isContainerEntry(browseState)">
+                <el-button
+                  size="small"
+                  type="primary"
+                  plain
+                  :loading="scanning.busy.value"
+                  @click="scanScopedFromBrowse(browsePath)"
+                >
+                  <FolderSearch v-if="!scanning.busy.value" :size="13" />{{ t('Scan This Folder') }}
+                </el-button>
+                <el-button
+                  v-if="!isConflictedPath(browsePath)"
+                  size="small"
+                  type="primary"
+                  data-testid="browse-current-inspect-anyway-btn"
+                  :loading="scanning.busy.value || curating.busy.value"
+                  @click="inspectAndSelectFolder(browsePath, { pinAsProject: true })"
+                >
+                  {{ t('Use This Folder / Inspect Anyway') }}
+                </el-button>
+              </template>
               <el-button
                 v-else-if="browseState && !isConflictedPath(browsePath)"
                 size="small"
@@ -1398,16 +1541,26 @@ function entryCanInspect(entry: BrowseDirectoryEntry): boolean {
                   {{ t('Open') }}
                 </el-button>
                 <span v-else class="act-spacer" aria-hidden="true" />
-                <el-button
-                  v-if="isContainerEntry(entry)"
-                  size="small"
-                  type="primary"
-                  plain
-                  class="act-primary"
-                  @click="scanScopedFromBrowse(entry.relative_path)"
-                >
-                  <FolderSearch :size="13" />{{ t('Scan This Folder') }}
-                </el-button>
+                <div v-if="isContainerEntry(entry)" class="act-primary-group">
+                  <el-button
+                    size="small"
+                    type="primary"
+                    plain
+                    class="act-primary"
+                    @click="scanScopedFromBrowse(entry.relative_path)"
+                  >
+                    <FolderSearch :size="13" />{{ t('Scan This Folder') }}
+                  </el-button>
+                  <el-button
+                    v-if="!isConflictedPath(entry.relative_path)"
+                    size="small"
+                    plain
+                    data-testid="entry-inspect-anyway-btn"
+                    @click="inspectAndSelectFolder(entry.relative_path, { pinAsProject: true })"
+                  >
+                    {{ t('Inspect Anyway') }}
+                  </el-button>
+                </div>
                 <el-button
                   v-else-if="statusFor(entry.relative_path)?.status === 'BOUND_ACTIVE'"
                   size="small"
@@ -1427,7 +1580,7 @@ function entryCanInspect(entry: BrowseDirectoryEntry): boolean {
                   :loading="restoring.busy.value"
                   @click="restoreArchivedProject(primaryConflict(entry.relative_path)!.project_id)"
                 >
-                  <ArchiveRestore :size="13" />{{ t('Restore Project') }}
+                  <ArchiveRestore v-if="!restoring.busy.value" :size="13" />{{ t('Restore Project') }}
                 </el-button>
                 <el-button
                   v-else-if="statusFor(entry.relative_path)?.status === 'INSIDE_BOUND_PARENT'"
@@ -1596,7 +1749,7 @@ function entryCanInspect(entry: BrowseDirectoryEntry): boolean {
                     :loading="restoring.busy.value"
                     @click="restoreArchivedProject(primaryConflict(card.project.relative_path)!.project_id)"
                   >
-                    <ArchiveRestore :size="13" />{{ t('Restore Project') }}
+                    <ArchiveRestore v-if="!restoring.busy.value" :size="13" />{{ t('Restore Project') }}
                   </el-button>
                   <el-button size="small" text @click="toggleAdvanced(card.key)">
                     <component :is="expandedAdvanced[card.key] ? ChevronUp : ChevronDown" :size="14" />
@@ -1767,7 +1920,7 @@ function entryCanInspect(entry: BrowseDirectoryEntry): boolean {
   color: var(--muted);
   font-size: 13px;
   font-weight: 600;
-  transition: background .15s, color .15s, border-color .15s, box-shadow .15s;
+  transition: background-color .15s, color .15s, border-color .15s, box-shadow .15s;
 }
 .seg-tab:hover:not(:disabled) { color: var(--ink); }
 .seg-tab.active {
@@ -1791,7 +1944,9 @@ function entryCanInspect(entry: BrowseDirectoryEntry): boolean {
   color: var(--text);
   font-size: 12.5px;
   font-weight: 500;
+  transition: background-color .15s, border-color .15s, color .15s;
 }
+.pill-btn:hover { border-color: var(--el-color-primary-light-5); color: var(--accent); }
 .pill-btn.active {
   background: var(--active);
   border-color: var(--accent);
@@ -1801,8 +1956,8 @@ function entryCanInspect(entry: BrowseDirectoryEntry): boolean {
 .excluded-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 10px; border-radius: 8px; background: var(--subtle); }
 .ex-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); font-size: 12px; }
 .chip-btn { border: none; background: transparent; cursor: pointer; color: var(--muted); padding: 0; display: inline-flex; }
-.project-cards { display: grid; gap: 10px; max-height: 360px; overflow-y: auto; padding-right: 4px; }
-.proj-card { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+.project-cards { display: grid; gap: 10px; max-height: 360px; overflow-y: auto; scrollbar-width: thin; padding-right: 4px; }
+.proj-card { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); transition: border-color .16s var(--ease); }
 .proj-card.checked { border-color: var(--accent); }
 .proj-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
 .proj-title { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; flex: 1; }
@@ -1830,7 +1985,7 @@ function entryCanInspect(entry: BrowseDirectoryEntry): boolean {
 .browse-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 10px; background: var(--subtle); border-radius: 8px; }
 .crumb-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .scope-label { font-size: 12.5px; }
-.browse-list { display: grid; gap: 8px; max-height: 340px; overflow-y: auto; min-height: 80px; padding-right: 4px; }
+.browse-list { display: grid; gap: 8px; max-height: 340px; overflow-y: auto; scrollbar-width: thin; min-height: 80px; padding-right: 4px; }
 .empty-inline { display: grid; place-items: center; padding: 24px 12px; text-align: center; }
 .browse-row {
   display: grid;
@@ -1841,7 +1996,9 @@ function entryCanInspect(entry: BrowseDirectoryEntry): boolean {
   border: 1px solid var(--border);
   border-radius: 9px;
   background: var(--surface);
+  transition: border-color .15s, background-color .15s;
 }
+.browse-row:hover { border-color: var(--el-color-primary-light-5); background: var(--canvas); }
 .browse-main { display: grid; gap: 5px; min-width: 0; }
 .browse-title-line { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
 .folder-ico { flex: 0 0 auto; color: var(--muted); }
@@ -1856,6 +2013,8 @@ function entryCanInspect(entry: BrowseDirectoryEntry): boolean {
 }
 .browse-actions :deep(.el-button + .el-button) { margin-left: 0; }
 .act-open, .act-primary { width: 100%; justify-content: center; }
+.act-primary-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.act-primary-group .act-primary { width: auto; }
 .act-icon { width: 30px; padding: 0; justify-content: center; }
 .act-spacer { display: block; width: 100%; height: 1px; }
 .dialog-footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; width: 100%; }

@@ -26,6 +26,7 @@ import {
   type ProjectLocalWorkspace,
   type PromptfooSuite,
   type SourceSnapshot,
+  type StackProfile,
 } from '../contracts'
 import { datasetPath, useLatest } from '../evaluation'
 import { t } from '../i18n'
@@ -46,6 +47,10 @@ const api = useApi()
 const projectContext = useProjectContext()
 const initial = useAction(), refs = useAction(), save = useAction(), snapshotAct = useAction()
 const project = ref<Project>(), revision = ref<number>(), branch = ref(''), commit = ref('')
+const stackProfile = ref<StackProfile | null>(null)
+const hasKnownContainerManifests = computed(() => Array.isArray(stackProfile.value?.effective?.container_manifests))
+const hasContainerManifest = computed(() => (stackProfile.value?.effective?.container_manifests?.length ?? 0) > 0)
+const noContainerManifest = computed(() => hasKnownContainerManifests.value && !hasContainerManifest.value)
 const branches = ref<Branch[]>([]), commits = ref<Commit[]>([])
 const snapshots = ref<SourceSnapshot[]>([]), selectedSnapshotId = ref(''), canCaptureLocal = ref(false)
 const snapshotFileInput = ref<HTMLInputElement>()
@@ -309,7 +314,7 @@ function selectKnowledgeSnapshot(key: 'reference_knowledge_snapshot_id' | 'runti
   evalStage.json = JSON.stringify(parameters)
 }
 const preview = ref<Preview>(), previewError = ref<ApiError>(), previewBusy = ref(false), refresh = ref(0)
-const scriptStages = new Set(['dependency_setup', 'lint', 'unit_tests', 'integration_tests', 'eval'])
+const scriptStages = new Set(['dependency_setup', 'lint', 'unit_tests', 'integration_tests', 'eval', 'build_image'])
 const ciPresetStages = new Set(['checkout', 'dependency_setup', 'lint', 'unit_tests', 'gate'])
 const aiCiPresetStages = new Set(['checkout', 'dependency_setup', 'lint', 'unit_tests', 'eval', 'gate'])
 function applyPreset(enabledStages: Set<string>) {
@@ -365,10 +370,13 @@ function onInlineUploadFile(event: Event) {
 }
 onMounted(() => {
   void initial.run(async () => {
-    const [record, result] = await Promise.all([
-      api.json<Project>(path), api.json<Page<Blueprint>>(endpoint + '?page_size=1'),
+    const [record, result, stack] = await Promise.all([
+      api.json<Project>(path),
+      api.json<Page<Blueprint>>(endpoint + '?page_size=1'),
+      api.json<StackProfile>(path + '/stack-profile').catch(() => null),
     ])
     project.value = record
+    stackProfile.value = stack
     projectContext.rememberProject(record)
     const latest = result.items[0]
     revision.value = latest?.revision ?? 0
@@ -427,9 +435,9 @@ watch(branch, async (value, previous, cleanup) => {
 watch([ready, mode, cron, poll, branch, commit, selectedSnapshotId, stages, evalEngines, refresh], (_, __, cleanup) => {
   if (!ready.value) return
   saved.value = false
-  preview.value = undefined
   previewError.value = undefined
   if (invalidParameters.value.size > 0) {
+    preview.value = undefined
     previewBusy.value = false
     return
   }
@@ -444,14 +452,17 @@ watch([ready, mode, cron, poll, branch, commit, selectedSnapshotId, stages, eval
         ? (result.source_snapshot_id ?? result.commit_sha ?? selectedSnapshotId.value ?? commit.value)
         : ''
     } catch (error) {
-      if (!controller.signal.aborted) previewError.value = error as ApiError
+      if (!controller.signal.aborted) {
+        preview.value = undefined
+        previewError.value = error as ApiError
+      }
     } finally { if (!controller.signal.aborted) previewBusy.value = false }
   }, 400)
   cleanup(() => { clearTimeout(timer); controller.abort() })
 }, { deep: true })
 function persist() {
   return save.run(async () => {
-    if (!preview.value || !ready.value || saved.value || invalidParameters.value.size > 0) return
+    if (!preview.value || previewBusy.value || !ready.value || saved.value || invalidParameters.value.size > 0) return
     const submitted = preview.value
     const result = await api.json<Blueprint>(endpoint, { method: 'POST', body: { ...payload(), expected_revision: revision.value } })
     revision.value = result.revision
@@ -472,7 +483,7 @@ function download() {
   <section class="page">
     <ProjectHeader :project-id="id" :project-name="project?.name" section="pipeline" fallback-title="Pipeline Designer" />
     <Failure :error="initial.error.value" />
-    <section class="panel" v-loading="initial.busy.value">
+    <section class="panel" v-loading="initial.busy.value && !ready">
       <div class="section-head">
         <h2>{{ t('Pipeline Blueprint') }} <span v-if="revision" class="meta">#{{ revision }}</span></h2>
         <div v-if="ready" class="toolbar">
@@ -536,15 +547,29 @@ function download() {
           :key="row.key" class="stage-row" :class="{ enabled: row.enabled }">
           <div class="stage-label">
             <span class="index">{{ String(index + 1).padStart(2, '0') }}</span>
-            <el-switch v-model="row.enabled" :aria-label="t('Enabled') + ' · ' + t(row.key)" />
+            <el-switch v-model="row.enabled" :aria-label="t('Enabled') + ' · ' + t(row.key)" :data-testid="'stage-switch-' + row.key" />
             <strong>{{ t(row.key) }}</strong>
+            <el-tag
+              v-if="row.key === 'build_image' && noContainerManifest"
+              size="small"
+              type="info"
+              effect="plain"
+              data-testid="build-image-no-manifest-tag"
+            >{{ t('No Dockerfile detected') }}</el-tag>
           </div>
           <div v-if="row.enabled || invalidParameters.has(row.key)" class="stage-fields form-stack">
+            <el-alert
+              v-if="row.key === 'build_image' && row.enabled && noContainerManifest"
+              type="warning"
+              :closable="false"
+              data-testid="build-image-no-manifest-warning"
+              :title="t('No container manifest (Dockerfile) detected in this project. Keep Build image disabled or add a Dockerfile / custom script override.')"
+            />
             <template v-if="row.enabled">
               <label>{{ t('Timeout (minutes)') }}
                 <el-input-number v-model="row.timeout" :min="1" :max="1440" :precision="0" controls-position="right" />
               </label>
-              <label v-if="scriptStages.has(row.key)">{{ t('Script override') }}<el-input v-model="row.script" /></label>
+              <label v-if="scriptStages.has(row.key)">{{ t('Script override') }}<el-input v-model="row.script" :data-testid="'stage-script-' + row.key" /></label>
             </template>
             <label v-if="row.key !== 'eval'" class="parameters">{{ t('Parameters (JSON)') }}
               <el-input v-model="row.json" :aria-invalid="invalidParameters.has(row.key)" />
@@ -775,7 +800,7 @@ function download() {
           </div>
         </div>
         <Failure :error="previewError" />
-        <pre v-if="preview" class="code-block" tabindex="0"><code>{{ preview.rendered_jenkinsfile.trimStart() }}</code></pre>
+        <pre v-if="preview" class="code-block" :class="{ 'is-refreshing': previewBusy }" tabindex="0"><code>{{ preview.rendered_jenkinsfile.trimStart() }}</code></pre>
         <p v-else-if="previewBusy" class="meta" role="status">{{ t('Loading') }}</p>
         <el-empty v-else-if="!previewError" :description="t('No preview available')" :image-size="48" />
       </section>
@@ -785,7 +810,7 @@ function download() {
       <span v-if="saved" class="saved" role="status">{{ t('Blueprint saved') }} · #{{ revision }}</span>
       <span v-else-if="previewError || invalidParameters.size > 0" class="invalid" role="alert">{{ t('Review configuration') }}</span>
       <span v-else class="meta">{{ t('Active stages') }} · {{ enabledCount }} / {{ stages.length }}</span>
-      <el-button type="primary" :disabled="!preview || !ready || saved || invalidParameters.size > 0" :loading="save.busy.value" @click="persist">
+      <el-button type="primary" :disabled="!preview || previewBusy || !ready || saved || invalidParameters.size > 0" :loading="save.busy.value" @click="persist">
         <Save v-if="!save.busy.value" :size="16" />{{ t('Save Blueprint Revision') }}
       </el-button>
     </div>
@@ -830,6 +855,7 @@ function download() {
   background: var(--subtle);
   display: grid;
   gap: 10px;
+  transition: background-color .16s var(--ease), border-color .16s var(--ease);
 }
 .engine-card.active {
   background: var(--surface);
@@ -840,7 +866,8 @@ function download() {
 .version-override { font-size: 12.5px; color: var(--muted); }
 .version-override summary { cursor: pointer; user-select: none; }
 .version-override label { margin-top: 8px; }
-.preview .code-block { max-height: 62vh; }
+.preview .code-block { max-height: 62vh; transition: opacity .16s var(--ease); }
+.preview .code-block.is-refreshing { opacity: .62; }
 .invalid { color: var(--danger); }
 .saved { color: var(--success); }
 .save-bar {

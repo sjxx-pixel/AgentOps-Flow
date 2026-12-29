@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 from io import BytesIO
+from typing import Any
 
 from app.adapters.ci import CIUnavailable, bounded
 from app.adapters.protocols import ArtifactRef
@@ -11,6 +12,43 @@ from app.core.errors import ServiceError
 
 OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 _OCI_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def canonical_compose_options(raw: object) -> dict[str, Any] | None:
+    """Return canonical normalized compose_options dict for provenance & config digests."""
+    if raw is None:
+        return None
+    if hasattr(raw, "model_dump"):
+        raw = raw.model_dump(mode="json")  # type: ignore[union-attr]
+    if not isinstance(raw, dict):
+        return None
+    selected: list[str] = []
+    for item in raw.get("selected_services") or []:
+        val = str(item).strip()
+        if val and val not in selected:
+            selected.append(val)
+    profiles: list[str] = []
+    for item in raw.get("compose_profiles") or []:
+        val = str(item).strip()
+        if val and val not in profiles:
+            profiles.append(val)
+    overrides_raw = raw.get("image_overrides") or {}
+    overrides = (
+        {
+            str(k).strip(): str(v).strip()
+            for k, v in sorted(overrides_raw.items(), key=lambda kv: str(kv[0]).strip())
+            if str(k).strip() and str(v).strip()
+        }
+        if isinstance(overrides_raw, dict)
+        else {}
+    )
+    if not selected and not profiles and not overrides:
+        return None
+    return {
+        "selected_services": selected,
+        "compose_profiles": profiles,
+        "image_overrides": overrides,
+    }
 
 
 def _valid_descriptor(descriptor: object) -> bool:

@@ -3,8 +3,9 @@ import { ElSkeleton } from 'element-plus'
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useApi } from '../api'
+import { useAction } from '../async'
 import { isLocalOnlyProject, projectPath, type EvalCaseRow, type EvalComparison, type EvalRun, type Project } from '../contracts'
-import { caseCanBePromoted, engineFingerprint, evalRunPath, useLatest } from '../evaluation'
+import { caseCanBePromoted, engineFingerprint, evalRunPath, evaluationPath, useLatest } from '../evaluation'
 import { t } from '../i18n'
 import { projectSectionPath } from '../navigation'
 import { useProjectContext } from '../projectContext'
@@ -20,7 +21,14 @@ const route = useRoute()
 const router = useRouter()
 const projectContext = useProjectContext()
 const project = ref(props.id ?? props.initialProject ?? ''), base = ref(''), target = ref(props.initialTarget ?? '')
+watch(() => props.initialTarget, next => {
+  if (next) target.value = next
+})
 const projects = useLatest(() => '', (_, signal) => projectContext.loadProjects(api, { signal }))
+const membership = useLatest(() => '', (_, signal) => api.json<{ role?: string }>('/auth/me', { signal }).catch(() => null))
+const admin = computed(() => membership.data.value?.role?.toLowerCase() === 'admin')
+const pinBaseline = useAction()
+const baselinePinnedNotice = ref('')
 watch(projects.data, list => {
   if (!project.value && list?.length && route && route.path === '/comparison') {
     const preferred = projectContext.resolvedId || list.find(item => item.status === 'ACTIVE')?.id || ''
@@ -32,13 +40,40 @@ watch(projects.data, list => {
 const runs = useLatest(() => project.value, (id, signal) =>
   id ? api.all<EvalRun>('/eval-runs?' + new URLSearchParams({ project_id: id, status: 'COMPLETED' }), signal) : Promise.resolve([]))
 const baseline = computed(() => {
-  const id = projects.data.value?.find(item => item.id === project.value)?.baseline_eval_run_id
+  const id = projectContext.projects.find(item => item.id === project.value)?.baseline_eval_run_id
+    ?? projects.data.value?.find(item => item.id === project.value)?.baseline_eval_run_id
   return runs.data.value?.find(run => run.id === id)?.id
 })
+function openCaseDetail(caseKey: string) {
+  if (!target.value || !router) return
+  void router.push({ path: evaluationPath(target.value), query: { case_key: caseKey } })
+}
 function swap() {
   const previous = base.value
   base.value = target.value
   target.value = previous
+}
+const canPinTargetAsBaseline = computed(() => Boolean(
+  admin.value
+  && project.value
+  && target.value
+  && comparison.data.value
+  && ['INCOMPATIBLE', 'LIMITED'].includes(comparison.data.value.comparability)
+  && baseline.value !== target.value,
+))
+function pinTargetAsBaseline() {
+  return pinBaseline.run(async () => {
+    if (!project.value || !target.value) return
+    baselinePinnedNotice.value = ''
+    const endpoint = projectPath(project.value)
+    const fresh = await api.json<Project>(endpoint)
+    const updated = await api.json<Project>(endpoint, {
+      method: 'PATCH',
+      body: { baseline_eval_run_id: target.value, version_no: fresh.version_no },
+    })
+    projectContext.rememberProject(updated, project.value)
+    baselinePinnedNotice.value = t('Target pinned as new baseline.')
+  })
 }
 const comparison = useLatest(() => [project.value, base.value, target.value] as const, ([id, from, to], signal) =>
   id && from && to && from !== to ? api.json<EvalComparison>(projectPath(id) + '/compare?' +
@@ -58,6 +93,15 @@ const resultWithMeasurements = computed(() => {
       ? (Number(target) - Number(base)).toFixed(6) : null
     metrics.push({ name, base, target, delta })
   }
+  for (const name of ['prompt_tokens', 'completion_tokens'] as const) {
+    if (metrics.some(metric => metric.name === name)) continue
+    const base = from[name] ?? null
+    const target = to[name] ?? null
+    if (base == null && target == null) continue
+    const delta = result.comparability === 'DIRECT' && base != null && target != null
+      ? String(Number(target) - Number(base)) : null
+    metrics.push({ name, base, target, delta })
+  }
   return { ...result, metrics }
 })
 const cases = useLatest(() => comparison.data.value, async (result, signal) => {
@@ -67,10 +111,11 @@ const cases = useLatest(() => comparison.data.value, async (result, signal) => {
 const changes = computed(() => {
   const result = comparison.data.value
   const [before, after] = cases.data.value ?? []
-  const previous = new Map(before?.map(row => [row.case_key, row.result.status]))
+  const previous = new Map(before?.map(row => [row.case_key, row.result.derived_status ?? row.result.status]))
+  const isFailureOrUnknown = (status: string) => caseCanBePromoted(status) || status === 'UNKNOWN'
   return {
-    failed: result?.newly_failed_cases ?? after?.filter(row => previous.get(row.case_key) === 'PASS' && caseCanBePromoted(row.result.status)).map(row => row.case_key),
-    fixed: result?.fixed_cases ?? after?.filter(row => row.result.status === 'PASS' && caseCanBePromoted(previous.get(row.case_key) ?? '')).map(row => row.case_key),
+    failed: result?.newly_failed_cases ?? after?.filter(row => previous.get(row.case_key) === 'PASS' && isFailureOrUnknown(row.result.derived_status ?? row.result.status)).map(row => row.case_key),
+    fixed: result?.fixed_cases ?? after?.filter(row => (row.result.derived_status ?? row.result.status) === 'PASS' && isFailureOrUnknown(previous.get(row.case_key) ?? '')).map(row => row.case_key),
   }
 })
 const showChanges = computed(() => comparison.data.value?.comparability === 'DIRECT' ||
@@ -106,11 +151,22 @@ const label = (run: EvalRun) => {
       <div v-if="project" class="toolbar section-gap">
         <el-button v-if="baseline" :disabled="base === baseline || target === baseline" @click="base = baseline">{{ t('Use baseline') }}</el-button>
         <el-button :disabled="!target && !base" @click="swap"><ArrowLeftRight :size="16" />{{ t('Swap') }}</el-button>
+        <RouterLink v-if="base" :to="evaluationPath(base)" class="nav-btn nav-btn--subtle" data-testid="base-eval-link">
+          {{ t('Base Evaluation') }}
+        </RouterLink>
+        <RouterLink v-if="target" :to="evaluationPath(target)" class="nav-btn nav-btn--subtle" data-testid="target-eval-link">
+          {{ t('Target Evaluation') }}
+        </RouterLink>
+        <el-button v-if="canPinTargetAsBaseline" type="primary" plain data-testid="pin-target-baseline-btn"
+          :loading="pinBaseline.busy.value" @click="pinTargetAsBaseline">
+          {{ t('Pin Target as Baseline') }}
+        </el-button>
         <RouterLink :to="projectSectionPath(project, 'evaluations')" class="nav-btn nav-btn--subtle">
           <ChartNoAxesCombined :size="15" />{{ t('Evaluations') }}
         </RouterLink>
       </div>
-      <Failure :error="projects.error.value || runs.error.value || comparison.error.value" />
+      <el-alert v-if="baselinePinnedNotice" type="success" show-icon :title="baselinePinnedNotice" class="section-gap" @close="baselinePinnedNotice = ''" />
+      <Failure :error="projects.error.value || runs.error.value || comparison.error.value || pinBaseline.error.value" />
       <div v-if="selectedBaseRun && selectedTargetRun" class="badge-row section-gap" data-testid="comparison-engine-fingerprints">
         <span class="meta">{{ t('Engine Fingerprint') }}:</span>
         <el-tag size="small" effect="plain">{{ t('Base') }} · {{ baseFingerprint }}</el-tag>
@@ -122,10 +178,15 @@ const label = (run: EvalRun) => {
       hint="Choose two completed evaluations of the same project." @select="project = $event" />
     <ComparisonResult v-if="resultWithMeasurements" :comparison="resultWithMeasurements" />
     <Failure :error="cases.error.value" />
-    <section v-if="showChanges" class="panel grid case-changes" v-loading="cases.busy.value">
+    <section v-if="showChanges" class="panel grid case-changes" v-loading="cases.busy.value && !cases.data.value">
       <div v-for="group in [{ title: 'Newly Failed Cases', rows: changes.failed }, { title: 'Fixed Cases', rows: changes.fixed }]" :key="group.title" v-show="group.rows !== undefined || cases.busy.value">
         <h2>{{ t(group.title) }}</h2>
-        <ul v-if="group.rows?.length"><li v-for="key in group.rows" :key="key"><code>{{ key }}</code></li></ul>
+        <ul v-if="group.rows?.length">
+          <li v-for="key in group.rows" :key="key">
+            <a v-if="target" :href="evaluationPath(target) + '?case_key=' + encodeURIComponent(key)" :data-testid="'case-change-link-' + key" @click.prevent="openCaseDetail(key)"><code>{{ key }}</code></a>
+            <code v-else>{{ key }}</code>
+          </li>
+        </ul>
         <p v-else-if="group.rows" class="meta">{{ t('None') }}</p>
       </div>
     </section>
@@ -136,6 +197,7 @@ const label = (run: EvalRun) => {
 .case-changes h2 { margin-bottom: 12px; }
 .case-changes ul { display: grid; gap: 6px; margin: 0; padding-inline-start: 18px; overflow-wrap: anywhere; }
 @media (width >= 940px) {
-  .comparison-form { grid-template-columns: .8fr repeat(2, minmax(0, 1fr)); }
+  .comparison-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .comparison-form:has(> :nth-child(3)) { grid-template-columns: .8fr repeat(2, minmax(0, 1fr)); }
 }
 </style>

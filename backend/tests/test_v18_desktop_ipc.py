@@ -127,8 +127,10 @@ def test_desktop_ipc_zero_port_api_mcp_and_auto_wake(tmp_path):
         frames = [json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()]
         assert len(frames) == 2
         assert frames[0]["result"]["serverInfo"]["name"] == "agentopsflow"
-        assert len(frames[1]["result"]["tools"]) == 16
+        assert len(frames[1]["result"]["tools"]) == 18
         assert any(t["name"] == "capture_local_snapshot" for t in frames[1]["result"]["tools"])
+        assert any(t["name"] == "get_host_command" for t in frames[1]["result"]["tools"])
+        assert any(t["name"] == "list_source_snapshots" for t in frames[1]["result"]["tools"])
         assert mcp_token not in stdout_buf.getvalue()
         assert mcp_token not in stderr_buf.getvalue()
     finally:

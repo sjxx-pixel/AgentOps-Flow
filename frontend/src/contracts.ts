@@ -133,6 +133,7 @@ export interface Run {
   external_build_number?: number | null
   source_snapshot_id?: string | null
   source_kind?: 'GIT' | 'SNAPSHOT'
+  failure_reason?: string | null
 }
 export interface Stage {
   stage_key: string; status: string; started_at: string | null; finished_at: string | null
@@ -190,12 +191,17 @@ export interface EvalRun {
   origin?: 'LEGACY' | 'MANUAL_IMPORT' | 'REPOSITORY_RUNNER' | 'PLATFORM_RUNNER' | 'CACHE'
   trust_level?: 'UNVERIFIED' | 'SELF_REPORTED' | 'OBSERVED' | 'ATTESTED'
   integrity_status?: 'UNKNOWN' | 'VERIFIED' | 'FAILED'
+  integrity_reasons_json?: string[] | null
   metric_registry_version?: string | null
   sut_artifact_sha256?: string | null
   engines_json?: EngineExecutionBlock[] | null
   engine_versions_json?: Record<string, string> | null
+  reference_knowledge_snapshot_id?: string | null
+  runtime_knowledge_snapshot_id?: string | null
+  retrieval_config_sha256?: string | null
 }
 export const caseStatuses = ['PASS', 'FAIL', 'ERROR', 'SKIPPED'] as const
+export const caseFilterStatuses = ['PASS', 'FAIL', 'ERROR', 'SKIPPED', 'UNKNOWN'] as const
 export const reviewStatuses = ['UNREVIEWED', 'ACCEPTED', 'DISMISSED'] as const
 export interface CaseResult {
   id: string; case_id: string; status: typeof caseStatuses[number]; is_critical?: boolean
@@ -216,9 +222,16 @@ export interface EvalCaseRow {
   requires_authoritative_verification?: boolean
   evaluation_mode?: EvaluationMode | null
   case_verification_spec_json?: Record<string, unknown> | null
+  input?: unknown
+  expected_output?: unknown
+  expected_tools?: { name: string; arguments: Record<string, unknown> }[] | null
+  expected_contexts?: string[] | null
+  actual_output?: unknown
+  output_truncated?: boolean
   result: CaseResult
 }
 export const ruleSources = ['TEST', 'EVAL', 'BASELINE_DELTA'] as const
+export const testGateMetrics = ['passed', 'failed', 'skipped', 'errors', 'duration_ms'] as const
 export const riskTiers = ['DEV_EXPLORATORY', 'STANDARD_PRODUCTION', 'HIGH_RISK_PRODUCTION'] as const
 export type RiskTier = typeof riskTiers[number]
 export interface GateRule {
@@ -232,7 +245,7 @@ export interface GatePolicy {
   rules_json: GateRule[]
 }
 export interface GateHumanReview {
-  id: string; pipeline_run_id: string; version_no: number
+  id: string; pipeline_run_id: string; eval_run_id?: string | null; version_no: number
   status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'TIMED_OUT'
   trigger_reasons_json: string[]
   pending_cases_json: { case_key: string; derived_status?: string; reasons: string[] }[]
@@ -260,25 +273,165 @@ export interface EvalComparison {
   base_engine_versions?: Record<string, string>
   target_engine_versions?: Record<string, string>
   newly_failed_cases?: string[]
+  newly_unknown_cases?: string[]
   fixed_cases?: string[]
+}
+export type ProtectionLevel = 'STANDARD' | 'PROTECTED'
+export type MountKind = 'NAMED_VOLUME' | 'HOST_BIND'
+export type BackupTargetType = 'NONE' | 'SQLITE_PATH' | 'VOLUME_DIR' | 'MYSQL_DUMP' | 'POSTGRES_DUMP'
+export interface DeclaredMount {
+  name: string
+  service: string
+  container_path: string
+  kind: MountKind
+  source: string
+  backup_before_migrate?: boolean
+}
+export interface PreDeployMigrationPolicy {
+  enabled: boolean
+  service: string
+  command: string[]
+  timeout_seconds: number
+  backup_before_run: boolean
+  backup_target_type: BackupTargetType
+  backup_target_path?: string | null
+  command_sha256?: string | null
+}
+export interface PersistencePolicy {
+  declared_mounts: DeclaredMount[]
+  pre_deploy_migration?: PreDeployMigrationPolicy | null
+}
+export interface DataBootstrapJob {
+  id: string
+  workspace_id: string
+  project_id: string
+  environment_id: string
+  source_kind: 'HOST_PATH' | 'DIRECT_UPLOAD'
+  payload_kind: 'SQLITE_DB' | 'DIRECTORY_ARCHIVE' | 'SQL_DUMP'
+  mode: 'IF_EMPTY' | 'BACKUP_AND_REPLACE'
+  target_service: string
+  target_path: string
+  source_relative_path?: string | null
+  host_command_id?: string | null
+  payload_sha256?: string | null
+  payload_bytes: number
+  backup_ref?: string | null
+  status: string
+  result_json?: Record<string, unknown> | null
+  initiated_by?: string | null
+  reason?: string | null
+  created_at: string
+  started_at?: string | null
+  finished_at?: string | null
+  version_no: number
+}
+export interface StateProfileReport {
+  topology: 'STATELESS' | 'EMBEDDED_STATE' | 'EXTERNAL_STATE' | 'HYBRID_STATE'
+  embedded_engines: string[]
+  external_engines: string[]
+  migration_tools: string[]
+  heavy_asset_signals: string[]
+  cross_engine_upgrade_detected: boolean
+  cross_engine_pair?: string | null
+  embedded_state_unmounted: boolean
+  recommended_migration_commands: string[][]
+}
+export interface ComposeManifestServiceItem {
+  name: string
+  image: string | null
+  has_build: boolean
+  is_infra: boolean
+  profiles: string[]
+  ports: string[]
+}
+export interface DetectedDependencyOption {
+  kind: string
+  label: string
+  default_service_name: string
+  default_image: string
+  recommended_images: string[]
+  detected: boolean
+  detected_from: string | null
+  env_keys: string[]
+}
+export interface ComposeManifestServicesResponse {
+  compose_file: string
+  exists: boolean
+  services: ComposeManifestServiceItem[]
+  available_profiles: string[]
+  detected_dependencies: DetectedDependencyOption[]
+}
+export interface StarterDependencySelection {
+  kind: string
+  mode: 'COMPOSE' | 'EXTERNAL'
+  service_name?: string
+  image?: string
+}
+export interface StarterComposePreviewRequest {
+  entry_service?: string
+  port?: number
+  protection_level?: 'STANDARD' | 'PROTECTED'
+  dependencies: StarterDependencySelection[]
+}
+export interface StarterComposePreviewResponse {
+  compose_yaml: string
+  dotenv_example: string
+  env_bundle_required_keys: string[]
+}
+export interface ComposeDeploymentOptions {
+  selected_services: string[]
+  compose_profiles: string[]
+  image_overrides: Record<string, string>
 }
 export interface DeploymentEnvironment {
   id: string; name: string; compose_project_name: string; require_manual_approval: boolean
+  protection_level?: ProtectionLevel
   deploy_mode?: 'MANAGED_IMAGE' | 'REPO_COMPOSE'
   target_type?: 'LOCAL_COMPOSE' | 'REMOTE_SSH_COMPOSE'
   compose_file?: string; entry_service?: string | null; container_port?: number
   probe_mode?: 'HTTP' | 'TCP'; health_path?: string; ready_path?: string | null
   env_credential_id?: string | null; env_keys?: string[]; allowed_bind_prefixes_json?: string[]
+  persistence_policy_json?: PersistencePolicy | null
+  compose_options?: ComposeDeploymentOptions | null
   ssh_host?: string | null; ssh_port?: number; ssh_user?: string | null
   ssh_credential_id?: string | null; remote_deploy_dir?: string | null
-  locked_by_release_id: string | null; current_healthy_release_id: string | null
+  locked_by_release_id: string | null; locked_by_bootstrap_job_id?: string | null
+  current_healthy_release_id: string | null
   version_no?: number
+}
+export interface DeploymentEnvironmentWritePayload {
+  name?: string
+  version_no?: number
+  require_manual_approval: boolean
+  protection_level: ProtectionLevel
+  deploy_mode: 'MANAGED_IMAGE' | 'REPO_COMPOSE'
+  target_type: 'LOCAL_COMPOSE' | 'REMOTE_SSH_COMPOSE'
+  compose_file: string
+  entry_service: string | null
+  container_port: number
+  probe_mode: 'HTTP' | 'TCP'
+  health_path: string
+  ready_path: string | null
+  allowed_bind_prefixes: string[]
+  env_vars?: Record<string, string>
+  env_vars_mode?: EnvVarsMode
+  remove_env_keys?: string[]
+  ssh_host?: string
+  ssh_port?: number
+  ssh_user?: string
+  ssh_credential_id?: string | null
+  ssh_known_hosts?: string
+  remote_deploy_dir?: string | null
+  persistence_policy?: PersistencePolicy
+  compose_options?: ComposeDeploymentOptions | null
 }
 export interface Release {
   id: string; environment_id: string; pipeline_run_id: string; commit_sha: string
   image_tag: string; image_digest: string; version_no: number; status: string
   created_at: string; is_rollback: boolean; rollback_target_release_id: string | null
   rollback_of_release_id: string | null; health_check_json: unknown
+  migration_command_sha256?: string | null
+  migration_result_json?: Record<string, unknown> | null
 }
 export interface ReleaseLineage {
   release: Release; commit?: Commit | string | null; source_snapshot?: SourceSnapshot | null; pipeline_run: Run | null
@@ -288,6 +441,46 @@ export interface DiagnosticReport {
   id: string; created_at: string; eval_run_id: string | null; facts_json: unknown; hypotheses_json: unknown
   confidence: string | number | null; root_cause_category: string | null; recommended_fixes_json: unknown
   suggested_cases_json: unknown; feedback_status: 'UNRATED' | 'HELPFUL' | 'UNHELPFUL'
+}
+export interface ModelReadinessProfile {
+  id: string
+  label: string
+  vendor: string
+  model: string
+  is_local: boolean
+}
+export interface DiagnosticModelReadiness {
+  status: 'LOCAL_READY' | 'CLOUD_READY' | 'UNCONFIGURED'
+  recommended_profile: ModelReadinessProfile | null
+  local_profiles: ModelReadinessProfile[]
+  cloud_profiles: ModelReadinessProfile[]
+  has_local_model: boolean
+  has_cloud_model: boolean
+  external_llm_allowed: boolean
+}
+export interface ErrorExplainRequest {
+  error_code?: string | null
+  title: string
+  detail?: string | null
+  source?: 'local_runtime' | 'pipeline' | 'deployment' | 'knowledge' | 'snapshot' | 'api' | 'other'
+  project_id?: string | null
+  profile_id?: string | null
+  allow_cloud_send?: boolean
+  preview_only?: boolean
+  context_json?: Record<string, unknown>
+  log_lines?: string[]
+}
+export interface ErrorExplainResult {
+  mode: 'PREVIEW' | 'LOCAL_LLM' | 'CLOUD_LLM'
+  profile_id: string | null
+  profile_label: string | null
+  model: string | null
+  is_local: boolean
+  root_cause_category: string | null
+  confidence: string | number | null
+  hypotheses: string[]
+  recommended_fixes: string[]
+  redacted_payload_preview: Record<string, unknown>
 }
 export interface JenkinsSettings { url: string | null; credential_id: string | null }
 export type ModelProtocol = 'openai_compatible' | 'anthropic_messages' | 'gemini_generate_content'
@@ -322,6 +515,22 @@ export interface ModelSettings {
   default_profile_id?: string | null
   profiles?: ModelProfile[]
   diagnostic_routing?: DiagnosticRouting | null
+}
+export interface ModelConnectionTestRequest {
+  profile_id?: string
+  protocol?: ModelProtocol
+  endpoint?: string
+  model?: string
+  credential_id?: string | null
+  is_local?: boolean
+  vendor?: string
+}
+export interface ModelConnectionTestResult {
+  ok: boolean
+  status_code: number | null
+  latency_ms: number
+  message: string
+  resolved_endpoint: string
 }
 export type ObservabilityProviderId = 'none' | 'langfuse'
 export interface ObservabilitySettings {
@@ -380,17 +589,22 @@ export type PythonEnvSpec =
   | { kind: 'host_default' }
   | { kind: 'uv' }
   | { kind: 'project_venv'; relative_dir: string }
+  | { kind: 'external_venv'; venv_path: string }
   | { kind: 'conda'; env_name: string }
 export interface LaunchProfile {
   kind?: 'direct' | 'package_script'
   executable: string
   args?: string[]
   port: number
+  bind_address?: string
   shell: false
   python_env?: PythonEnvSpec | null
   script_name?: string
   script_command?: string
   script_sha256?: string
+  reload?: boolean
+  extra_args?: string[]
+  env_vars?: Record<string, string>
 }
 export interface HealthProbeSpec {
   kind: 'HTTP' | 'TCP'; path?: string | null; interval_seconds: number; timeout_seconds: number
@@ -398,8 +612,20 @@ export interface HealthProbeSpec {
 export interface ExternalDependencyHint {
   name: string; kind: string; source: string
 }
+export interface HostNetworkAddresses {
+  tailscale_ips: string[]
+  lan_ips: string[]
+}
 export interface HostEnvironments {
   conda_envs: string[]; has_uv: boolean; has_node: boolean; package_managers: string[]
+  network_addresses?: HostNetworkAddresses
+}
+export interface EnvMatchInfo {
+  source: string
+  label: string
+  matched: number
+  total: number
+  missing: string[]
 }
 export type DirectoryRole = 'CONTAINER' | 'PROJECT_ROOT' | 'INTERNAL_SERVICE' | 'UNCERTAIN'
 export type ProjectClassification =
@@ -413,6 +639,7 @@ export interface DiscoveredService {
   name: string; service_kind: ServiceKind; relative_root: string
   launch_profile_json?: LaunchProfile; health_probe_json?: HealthProbeSpec | null
   env_confidence?: 'AUTO' | 'NEEDS_SELECTION'
+  env_match?: EnvMatchInfo
   available_scripts?: Record<string, string>
   has_node_modules?: boolean
 }
@@ -512,11 +739,75 @@ export interface HostCommand {
   claimed_at: string | null; finished_at: string | null
   result_json: DiscoveryResult | Record<string, unknown> | null; error_code: string | null
 }
+export interface ComposeDepsConfig {
+  auto_start: boolean
+  compose_file?: string | null
+  selected_services?: string[] | null
+}
+export type ComposeServiceRole = 'INFRA' | 'DEV_TOOL' | 'APP' | 'GATEWAY' | 'INIT_JOB' | 'CUSTOM'
+export type ComposeDepRuntimeStatus =
+  | 'RUNNING_COMPOSE'
+  | 'SATISFIED_EXTERNAL'
+  | 'STOPPED'
+  | 'PORT_CONFLICT'
+  | 'DOCKER_UNAVAILABLE'
+export interface ComposeDepServiceStatus {
+  name: string
+  role: ComposeServiceRole
+  engine_kind: string | null
+  engine_label: string | null
+  image: string | null
+  has_build: boolean
+  profiles: string[]
+  host_ports: number[]
+  target_ports: number[]
+  default_selected: boolean
+  selected: boolean
+  reason_code: string
+  runtime_status: ComposeDepRuntimeStatus
+  health: 'healthy' | 'starting' | 'unhealthy' | 'none'
+  runtime_detail: string | null
+  warning_code: string | null
+}
+export interface CodeDependencyProbeStatus {
+  name: string
+  engine_kind: string
+  engine_label: string
+  source: string
+  default_port: number | null
+  runtime_status: 'SATISFIED_EXTERNAL' | 'NOT_RUNNING'
+  runtime_detail: string | null
+}
+export interface ComposeDepsInspectionResult {
+  mode: 'compose_deps_inspect'
+  has_compose: boolean
+  compose_file: string | null
+  available_compose_files: string[]
+  docker_status: 'READY' | 'DAEMON_STOPPED' | 'NOT_INSTALLED'
+  services: ComposeDepServiceStatus[]
+  code_dependencies: CodeDependencyProbeStatus[]
+  summary: {
+    selected_count: number
+    ready_count: number
+    to_start_count: number
+    conflict_count: number
+    all_selected_ready: boolean
+  }
+}
+export interface ComposeDepsActionResult {
+  action: 'START' | 'STOP'
+  started_services?: string[]
+  already_running_services?: string[]
+  skipped_external_services?: string[]
+  stopped_services?: string[]
+  inspection: ComposeDepsInspectionResult
+}
 export interface LocalProjectBinding {
   id: string; workspace_id: string; version_no: number; host_id: string
   authorized_root_id: string; relative_path: string; project_id: string
   project_name?: string | null; project_status?: 'ACTIVE' | 'ARCHIVED' | null
   discovery_digest: string | null; local_stack_evidence_json: Record<string, unknown> | null
+  compose_deps_config_json?: ComposeDepsConfig | null
 }
 export interface DirectoryConflictItem {
   binding_id: string
@@ -998,6 +1289,7 @@ export interface ProjectReadinessView {
   missing_sensitive_items: MissingSensitiveItem[]
   recommended_templates: StarterTemplate[]
   next_steps: string[]
+  state_profile?: StateProfileReport | null
 }
 
 export const isLocalOnlyProject = (project?: Project | null) =>
@@ -1023,6 +1315,15 @@ export interface EnvironmentDecommissionRequest {
   version_no: number
   reason: string
   confirm_external_stopped: boolean
+}
+export type EnvVarsMode = 'MERGE' | 'REPLACE'
+export interface ReleaseCancelRequest {
+  version_no: number
+  reason?: string | null
+}
+export interface RuntimeForceReleaseRequest {
+  version_no: number
+  reason?: string
 }
 export const environmentPath = (id: string) => '/environments/' + encodeURIComponent(id)
 

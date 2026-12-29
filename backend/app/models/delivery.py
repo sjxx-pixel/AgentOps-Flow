@@ -42,6 +42,12 @@ class DeploymentEnvironment(Versioned, OwnedRow, Base):
             use_alter=True,
         ),
         sa.ForeignKeyConstraint(
+            ["workspace_id", "locked_by_bootstrap_job_id"],
+            ["data_bootstrap_jobs.workspace_id", "data_bootstrap_jobs.id"],
+            name=constraint_name("fk_deployment_environments_locked_by_bootstrap_job_id"),
+            use_alter=True,
+        ),
+        sa.ForeignKeyConstraint(
             ["workspace_id", "current_healthy_release_id"],
             ["releases.workspace_id", "releases.id"],
             name=constraint_name(
@@ -66,8 +72,12 @@ class DeploymentEnvironment(Versioned, OwnedRow, Base):
             name=constraint_name("uq_deployment_environments_compose_project_name"),
         ),
         sa.CheckConstraint(
-            "(locked_until IS NULL) = (locked_by_release_id IS NULL)",
+            "(locked_until IS NULL) = (locked_by_release_id IS NULL AND locked_by_bootstrap_job_id IS NULL)",
             name=constraint_name("ck_deployment_environments_lock"),
+        ),
+        sa.CheckConstraint(
+            "NOT (locked_by_release_id IS NOT NULL AND locked_by_bootstrap_job_id IS NOT NULL)",
+            name=constraint_name("ck_deployment_environments_lock_exclusive"),
         ),
         sa.CheckConstraint(
             "deploy_mode IN ('MANAGED_IMAGE', 'REPO_COMPOSE')",
@@ -151,6 +161,9 @@ class DeploymentEnvironment(Versioned, OwnedRow, Base):
     locked_by_release_id: Mapped[str | None] = mapped_column(
         sa.String(36), nullable=True
     )
+    locked_by_bootstrap_job_id: Mapped[str | None] = mapped_column(
+        sa.String(36), nullable=True
+    )
     locked_until: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     current_healthy_release_id: Mapped[str | None] = mapped_column(
         sa.String(36), nullable=True
@@ -168,7 +181,17 @@ class DeploymentEnvironment(Versioned, OwnedRow, Base):
     allow_skipped_gate: Mapped[bool] = mapped_column(
         sa.Boolean(), nullable=False, default=True, server_default=sa.true()
     )
+    persistence_policy_json: Mapped[Any | None] = mapped_column(
+        sa.JSON(none_as_null=True), nullable=True
+    )
+    compose_options_json: Mapped[Any | None] = mapped_column(
+        sa.JSON(none_as_null=True), nullable=True
+    )
     compose_project_name: Mapped[str] = mapped_column(sa.String(80), nullable=False)
+
+    @property
+    def compose_options(self) -> Any | None:
+        return self.compose_options_json
 
 
 class Release(Versioned, OwnedRow, Base):
@@ -275,7 +298,90 @@ class Release(Versioned, OwnedRow, Base):
     compose_content_sha256: Mapped[str | None] = mapped_column(
         sa.String(64), nullable=True
     )
+    migration_command_sha256: Mapped[str | None] = mapped_column(
+        sa.String(64), nullable=True
+    )
+    migration_result_json: Mapped[Any | None] = mapped_column(
+        sa.JSON(none_as_null=True), nullable=True
+    )
     submitted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class DataBootstrapJob(Versioned, OwnedRow, Base):
+    __tablename__ = "data_bootstrap_jobs"
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "workspace_id",
+            "id",
+            name=constraint_name("uq_data_bootstrap_jobs_workspace_id_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id"],
+            ["workspaces.id"],
+            name=constraint_name("fk_data_bootstrap_jobs_workspace_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id", "project_id"],
+            ["projects.workspace_id", "projects.id"],
+            name=constraint_name("fk_data_bootstrap_jobs_project_id"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["workspace_id", "environment_id"],
+            ["deployment_environments.workspace_id", "deployment_environments.id"],
+            name=constraint_name("fk_data_bootstrap_jobs_environment_id"),
+        ),
+        sa.UniqueConstraint(
+            "workspace_id",
+            "client_run_token",
+            name=constraint_name("uq_data_bootstrap_jobs_workspace_id_client_run_token"),
+        ),
+        sa.CheckConstraint(
+            "version_no >= 1",
+            name=constraint_name("ck_data_bootstrap_jobs_version_no"),
+        ),
+        sa.CheckConstraint(
+            "source_kind IN ('HOST_PATH', 'DIRECT_UPLOAD')",
+            name=constraint_name("ck_data_bootstrap_jobs_source_kind"),
+        ),
+        sa.CheckConstraint(
+            "payload_kind IN ('SQLITE_DB', 'DIRECTORY_ARCHIVE', 'SQL_DUMP')",
+            name=constraint_name("ck_data_bootstrap_jobs_payload_kind"),
+        ),
+        sa.CheckConstraint(
+            "mode IN ('IF_EMPTY', 'BACKUP_AND_REPLACE')",
+            name=constraint_name("ck_data_bootstrap_jobs_mode"),
+        ),
+        sa.CheckConstraint(
+            "status IN ('PENDING', 'ACQUIRING_LOCK', 'PACKAGING', 'BACKING_UP', 'IMPORTING', 'SUCCEEDED', 'FAILED', 'ABORTED')",
+            name=constraint_name("ck_data_bootstrap_jobs_status"),
+        ),
+        sa.Index(
+            constraint_name("ix_data_bootstrap_jobs_workspace_id_env_id_created_at"),
+            "workspace_id",
+            "environment_id",
+            "created_at",
+            "id",
+        ),
+    )
+    project_id: Mapped[str] = mapped_column(sa.String(36), nullable=False)
+    environment_id: Mapped[str] = mapped_column(sa.String(36), nullable=False)
+    client_run_token: Mapped[str] = mapped_column(sa.String(36), nullable=False)
+    source_kind: Mapped[str] = mapped_column(sa.String(24), nullable=False)
+    payload_kind: Mapped[str] = mapped_column(sa.String(24), nullable=False)
+    mode: Mapped[str] = mapped_column(sa.String(24), nullable=False, default="IF_EMPTY")
+    target_service: Mapped[str] = mapped_column(sa.String(120), nullable=False)
+    target_path: Mapped[str] = mapped_column(sa.String(512), nullable=False)
+    source_relative_path: Mapped[str | None] = mapped_column(sa.String(512), nullable=True)
+    host_command_id: Mapped[str | None] = mapped_column(sa.String(36), nullable=True)
+    payload_sha256: Mapped[str | None] = mapped_column(sa.String(64), nullable=True)
+    payload_bytes: Mapped[int] = mapped_column(sa.BigInteger(), nullable=False, default=0)
+    backup_ref: Mapped[str | None] = mapped_column(sa.String(512), nullable=True)
+    status: Mapped[str] = mapped_column(sa.String(24), nullable=False)
+    result_json: Mapped[Any | None] = mapped_column(sa.JSON(none_as_null=True), nullable=True)
+    initiated_by: Mapped[str | None] = mapped_column(sa.String(36), nullable=True)
+    reason: Mapped[str | None] = mapped_column(sa.String(256), nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 

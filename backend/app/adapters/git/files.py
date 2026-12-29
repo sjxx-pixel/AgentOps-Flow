@@ -42,9 +42,86 @@ MANIFESTS = (
 NAME_ONLY_MANIFESTS = frozenset(
     {"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "poetry.lock", "uv.lock"}
 )
-SOURCE_DIRS = {"app", "src", "tests", "eval"}
+SOURCE_DIRS = {
+    "app",
+    "api",
+    "src",
+    "backend",
+    "server",
+    "services",
+    "routers",
+    "routes",
+    "web",
+    "frontend",
+    "client",
+    "ui",
+    "tests",
+    "test",
+    "eval",
+    "deploy",
+    "cmd",
+    "pkg",
+}
 SOURCE_SUFFIXES = {".py", ".ts", ".tsx", ".js", ".jsx", ".json", ".jsonl"}
-IGNORED_DIRS = {"node_modules", "vendor", "__pycache__", "dist", "build"}
+IGNORED_DIRS = {
+    "node_modules",
+    "vendor",
+    "__pycache__",
+    "dist",
+    "build",
+    ".git",
+    ".venv",
+    "venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".next",
+    ".nuxt",
+}
+_STRUCTURAL_DIR_MARKERS = frozenset(
+    {
+        "__init__.py",
+        "__main__.py",
+        "package.json",
+        "pyproject.toml",
+        "requirements.txt",
+        "conftest.py",
+        "pytest.ini",
+        "main.py",
+        "app.py",
+        "server.py",
+        "api.py",
+        "wsgi.py",
+        "asgi.py",
+    }
+)
+_HIGH_SIGNAL_FILENAMES = frozenset(
+    {
+        "main.py",
+        "app.py",
+        "server.py",
+        "api.py",
+        "wsgi.py",
+        "asgi.py",
+        "__main__.py",
+        "health.py",
+        "healthz.py",
+        "status.py",
+        "system.py",
+        "conftest.py",
+        "index.ts",
+        "index.js",
+        "server.ts",
+        "server.js",
+        "app.ts",
+        "app.js",
+        "main.ts",
+        "main.js",
+    }
+)
+_TEST_DIR_NAMES = frozenset({"tests", "test", "__tests__"})
+_TEST_REPRESENTATIVE_CAP = 6
+_EVAL_REPRESENTATIVE_CAP = 4
 
 
 @dataclass(frozen=True)
@@ -212,14 +289,36 @@ def paginate(items: list[T], page: PageRequest) -> Page[T]:
     )
 
 
-def is_candidate(path: str) -> bool:
+def _has_invalid_segment(parts: list[str]) -> bool:
+    return any(
+        not part or part.startswith(".") or part in IGNORED_DIRS or "\\" in part
+        for part in parts
+    )
+
+
+def discover_source_dirs(blobs: Iterable[Blob]) -> set[str]:
+    """Structurally discover package/app/test directories from repository tree markers."""
+    discovered: set[str] = set()
+    for blob in blobs:
+        parts = blob.path.split("/")
+        if len(parts) < 2 or _has_invalid_segment(parts):
+            continue
+        name = parts[-1]
+        if len(parts) == 2 and name in _STRUCTURAL_DIR_MARKERS:
+            discovered.add(parts[0])
+        elif len(parts) == 3 and name in _STRUCTURAL_DIR_MARKERS:
+            discovered.add(parts[0])
+            discovered.add(f"{parts[0]}/{parts[1]}")
+    return discovered
+
+
+def is_candidate(
+    path: str, extra_source_dirs: set[str] | frozenset[str] | None = None
+) -> bool:
     if path == ".python-version":
         return True
     parts = path.split("/")
-    if any(
-        not part or part.startswith(".") or part in IGNORED_DIRS or "\\" in part
-        for part in parts
-    ):
+    if _has_invalid_segment(parts):
         return False
     if len(parts) <= 3 and any(
         fnmatchcase(parts[-1], pattern) for pattern in MANIFESTS
@@ -228,11 +327,15 @@ def is_candidate(path: str) -> bool:
     suffix = PurePosixPath(path).suffix
     if len(parts) == 1:
         return suffix in SOURCE_SUFFIXES - {".json"}
-    return (
-        len(parts) <= 8
-        and bool(SOURCE_DIRS.intersection(parts[:-1]))
-        and suffix in SOURCE_SUFFIXES
-    )
+    if len(parts) > 8 or suffix not in SOURCE_SUFFIXES:
+        return False
+    if SOURCE_DIRS.intersection(parts[:-1]):
+        return True
+    if not extra_source_dirs:
+        return False
+    if extra_source_dirs.intersection(parts[:-1]):
+        return True
+    return len(parts) >= 3 and f"{parts[0]}/{parts[1]}" in extra_source_dirs
 
 
 def _is_priority_manifest(path: str) -> bool:
@@ -244,18 +347,95 @@ def _is_priority_manifest(path: str) -> bool:
     )
 
 
+def _is_test_source(path: str) -> bool:
+    parts = path.split("/")
+    name = parts[-1].lower()
+    if _TEST_DIR_NAMES.intersection(parts[:-1]):
+        return True
+    return (
+        name.startswith("test_")
+        or name.endswith("_test.py")
+        or ".test." in name
+        or ".spec." in name
+    )
+
+
+def _is_high_signal_source(path: str) -> bool:
+    parts = path.split("/")
+    if len(parts) == 1:
+        return PurePosixPath(path).suffix in {".py", ".ts", ".tsx", ".js", ".jsx"}
+    return len(parts) <= 4 and parts[-1].lower() in _HIGH_SIGNAL_FILENAMES
+
+
+def _interleave_by_top_dir(blobs: list[Blob]) -> list[Blob]:
+    """Round-robin across top-level directories (shallowest first) to prevent early truncation."""
+    buckets: dict[str, list[Blob]] = {}
+    for blob in blobs:
+        top = blob.path.split("/", 1)[0]
+        buckets.setdefault(top, []).append(blob)
+    for items in buckets.values():
+        items.sort(key=lambda b: (b.path.count("/"), b.path))
+    ordered_keys = sorted(buckets)
+    result: list[Blob] = []
+    idx = 0
+    while True:
+        added = False
+        for key in ordered_keys:
+            group = buckets[key]
+            if idx < len(group):
+                result.append(group[idx])
+                added = True
+        if not added:
+            break
+        idx += 1
+    return result
+
+
+def order_scan_candidates(blobs: Iterable[Blob]) -> list[Blob]:
+    """Order candidate blobs by manifest/entrypoint/test priority + round-robin package coverage."""
+    blob_list = list(blobs)
+    extra_dirs = discover_source_dirs(blob_list)
+    candidates = [b for b in blob_list if is_candidate(b.path, extra_dirs)]
+
+    tier0: list[Blob] = []
+    tier1: list[Blob] = []
+    test_pool: list[Blob] = []
+    eval_pool: list[Blob] = []
+    general_pool: list[Blob] = []
+    for blob in candidates:
+        parts = blob.path.split("/")
+        if _is_priority_manifest(blob.path):
+            tier0.append(blob)
+        elif _is_high_signal_source(blob.path):
+            tier1.append(blob)
+        elif _is_test_source(blob.path):
+            test_pool.append(blob)
+        elif "eval" in parts[:-1]:
+            eval_pool.append(blob)
+        else:
+            general_pool.append(blob)
+
+    tier0.sort(key=lambda b: b.path)
+    tier1.sort(key=lambda b: (b.path.count("/"), b.path))
+    test_pool.sort(key=lambda b: (b.path.count("/"), b.path))
+    eval_pool.sort(key=lambda b: (b.path.count("/"), b.path))
+
+    tier2_tests = test_pool[:_TEST_REPRESENTATIVE_CAP]
+    tier2_eval = eval_pool[:_EVAL_REPRESENTATIVE_CAP]
+    remainder = [
+        *general_pool,
+        *test_pool[_TEST_REPRESENTATIVE_CAP:],
+        *eval_pool[_EVAL_REPRESENTATIVE_CAP:],
+    ]
+    return [*tier0, *tier1, *tier2_tests, *tier2_eval, *_interleave_by_top_dir(remainder)]
+
+
 def scan_files(
     blobs: Iterable[Blob], read: Callable[[Blob], bytes | None], truncated: bool = False
 ) -> ManifestScan:
     files: list[SourceFile] = []
     reads = 0
-    ordered = sorted(
-        blobs,
-        key=lambda item: (0 if _is_priority_manifest(item.path) else 1, item.path),
-    )
-    for blob in ordered:
-        if not is_candidate(blob.path):
-            continue
+    for blob in order_scan_candidates(blobs):
         name = PurePosixPath(blob.path).name
         if name in NAME_ONLY_MANIFESTS:
             if reads == MAX_FILES:

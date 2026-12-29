@@ -75,7 +75,7 @@ function choose(event: KeyboardEvent) {
     </template>
     <Failure :error="projects.error.value" />
     <div id="jump-results" ref="results" role="listbox" class="jump-results" :aria-label="t('Navigation')">
-      <RouterLink v-for="(item, i) in options" :id="'jump-' + i" :key="item.path" :to="item.path" role="option"
+      <RouterLink v-for="(item, i) in options" :id="'jump-' + i" :key="item.path + '::' + item.hint + '::' + item.title" :to="item.path" role="option"
         :aria-selected="index === i" tabindex="-1" @pointermove="index = i" @click="emit('close')">
         <component :is="item.icon" :size="17" />
         <span>{{ item.title }}</span><small>{{ item.hint }}</small><CornerDownLeft v-if="index === i" :size="15" />
@@ -114,12 +114,14 @@ function choose(event: KeyboardEvent) {
   overflow: auto;
   max-height: 48vh;
   margin: 0 -8px;
+  scrollbar-width: thin;
 }
 
 .jump-results a {
   padding: 11px;
   border-radius: 8px;
   color: var(--ink);
+  transition: background-color .12s, color .12s;
 }
 
 .jump-results a[aria-selected="true"] {

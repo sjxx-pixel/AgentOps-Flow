@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN, localcontext
+import json
 from typing import Any
 
 from app.core.db import scoped
@@ -795,6 +796,39 @@ def _derive_multi_trial_case_evidence(
     )
 
 
+_MAX_OBSERVED_OUTPUT_CHARS = 8192
+
+
+def _bound_observed_output(value: Any) -> Any:
+    """Keep persisted observed output previews bounded before redaction and storage."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return (
+            value[:_MAX_OBSERVED_OUTPUT_CHARS] + "... [truncated]"
+            if len(value) > _MAX_OBSERVED_OUTPUT_CHARS
+            else value
+        )
+    serialized = json.dumps(value, ensure_ascii=False, default=str)
+    if len(serialized) > _MAX_OBSERVED_OUTPUT_CHARS:
+        return serialized[:_MAX_OBSERVED_OUTPUT_CHARS] + "... [truncated]"
+    return value
+
+
+def _attach_observed_output_preview(
+    result: dict[str, Any],
+    evidence: dict[str, Any],
+    outputs_map: Mapping[int, Any],
+) -> dict[str, Any]:
+    if not outputs_map or "aof_actual_output" in evidence or "actual_output" in evidence:
+        return evidence
+    first_trial = 1 if 1 in outputs_map else min(outputs_map)
+    updated = dict(evidence)
+    updated["aof_actual_output"] = _bound_observed_output(outputs_map[first_trial])
+    result["evidence_json"] = updated
+    return updated
+
+
 def _derive_case_evidence(
     result: dict[str, Any],
     *,
@@ -817,6 +851,7 @@ def _derive_case_evidence(
     outputs_map = obs_outputs_by_trial or {}
     raw_evidence = result.get("evidence_json")
     evidence: dict[str, Any] = dict(raw_evidence) if isinstance(raw_evidence, dict) else {}
+    evidence = _attach_observed_output_preview(result, evidence, outputs_map)
     evidence, engine_status_override = _extract_case_engine_results(result, evidence)
     reported = result.get("status")
     samples = evidence.get("aof_trials")

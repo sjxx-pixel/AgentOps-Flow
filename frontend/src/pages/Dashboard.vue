@@ -325,8 +325,8 @@ onBeforeUnmount(() => {
 }
 
 .shortcuts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 305px), 1fr)); gap: 16px; }
-.shortcut { padding: 16px 16px 14px; transition: border-color .18s, box-shadow .18s; }
-.shortcut:focus-within, .shortcut:hover { border-color: var(--el-color-primary-light-5); box-shadow: 0 4px 13px rgb(38 75 180 / 7%); }
+.shortcut { padding: 16px 16px 14px; transition: border-color .18s var(--ease), box-shadow .18s var(--ease), transform .18s var(--ease); }
+.shortcut:focus-within, .shortcut:hover { border-color: var(--el-color-primary-light-5); box-shadow: 0 4px 13px rgb(38 75 180 / 7%); transform: translateY(-1px); }
 .shortcut-title, .shortcut-links, .shortcut-links a, .dependency { display: flex; align-items: center; gap: 10px; }
 .shortcut-title { color: var(--ink); }
 .shortcut-title > div { flex: 1; min-width: 0; }
@@ -340,7 +340,8 @@ onBeforeUnmount(() => {
 
 .shortcut-title strong { font-size: 15px; }
 .shortcut-title :where(div) span, .run-ident span { color: var(--muted); font-size: 12px; margin-top: 2px; }
-.shortcut-title > svg { flex: none; margin-left: 0; color: var(--muted); }
+.shortcut-title > svg { flex: none; margin-left: 0; color: var(--muted); transition: transform .16s var(--ease), color .16s; }
+.shortcut-title:hover > svg { transform: translateX(2px); color: var(--accent); }
 .shortcut-links { border-top: 1px solid var(--border); margin-top: 14px; padding-top: 12px; gap: 18px; flex-wrap: wrap; }
 .shortcut-links a { color: var(--text); font-weight: 500; font-size: 13px; gap: 7px; white-space: nowrap; }
 .shortcut-title:hover, .shortcut-links a:hover { text-decoration: none; color: var(--accent); }
@@ -368,12 +369,14 @@ onBeforeUnmount(() => {
   padding: 12px 10px;
   color: var(--text);
   font-variant-numeric: tabular-nums;
-  transition: background .16s, color .16s;
+  transition: background-color .16s, color .16s;
 }
 
 .run-row time, .run-row > svg { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.run-row > svg { transition: transform .16s var(--ease), color .16s; }
 .run-row .sha { justify-self: start; white-space: nowrap; }
 .run-row:hover { background: var(--canvas); text-decoration: none; color: var(--accent); }
+.run-row:hover > svg { transform: translateX(2px); color: var(--accent); }
 .no-runs, .welcome { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px; justify-content: center; min-height: 235px; }
 .welcome { align-self: stretch; padding-block: 46px; }
 .welcome p, .no-runs p { max-width: 380px; }

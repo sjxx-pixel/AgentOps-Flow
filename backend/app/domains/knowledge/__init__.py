@@ -24,7 +24,7 @@ from app.adapters.protocols import (
     SecretProvider,
 )
 from app.core.context import AccessContext
-from app.core.db import one, scoped
+from app.core.db import immediate_write_transaction, one, scoped
 from app.core.errors import ServiceError, forbidden, missing
 from app.core.redaction import Redactor
 from app.core.security_guards import canonical_digest
@@ -407,7 +407,7 @@ class KnowledgeService:
         project_id = str(data.project_id) if data.project_id else None
         credential_id = str(data.credential_id) if data.credential_id else None
 
-        with self.sessions() as db:
+        with self.sessions() as db, immediate_write_transaction(db):
             self._assert_project_active(db, ctx, project_id)
             self._validate_credential(db, ctx, data.connector_kind, credential_id)
 
@@ -510,7 +510,7 @@ class KnowledgeService:
         self, ctx: AccessContext, source_id: str, data: s.KnowledgeSourceUpdate
     ) -> s.KnowledgeSourceView:
         _require_operator(ctx)
-        with self.sessions() as db:
+        with self.sessions() as db, immediate_write_transaction(db):
             source = one(
                 db,
                 scoped(ctx, KnowledgeSource)
@@ -567,7 +567,7 @@ class KnowledgeService:
 
     def delete_source(self, ctx: AccessContext, source_id: str) -> dict[str, Any]:
         _require_operator(ctx)
-        with self.sessions() as db:
+        with self.sessions() as db, immediate_write_transaction(db):
             source = one(
                 db,
                 scoped(ctx, KnowledgeSource)
@@ -637,7 +637,7 @@ class KnowledgeService:
         )
         safe_prov = _sanitize_meta(dict(result.provenance), redactor)
 
-        with self.sessions() as db:
+        with self.sessions() as db, immediate_write_transaction(db):
             append(
                 db,
                 ctx,
@@ -848,7 +848,7 @@ class KnowledgeService:
         )
 
         # Step 4: Lock source, reject concurrent updates (F-12), and persist atomically.
-        with self.sessions() as db:
+        with self.sessions() as db, immediate_write_transaction(db):
             live_source = one(
                 db,
                 scoped(ctx, KnowledgeSource)

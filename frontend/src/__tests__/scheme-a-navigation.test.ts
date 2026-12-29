@@ -107,7 +107,7 @@ describe('Scheme A workspace + project pipeline workbench navigation', () => {
 
     // Deployments table action buttons use consistent plain buttons rather than bare link text.
     const actionButtons = wrapper.findAll('main .el-table__body button.el-button--small.is-plain')
-    expect(actionButtons.map(item => item.text())).toEqual(['Edit', 'Lineage & Health', 'Rollback'])
+    expect(actionButtons.map(item => item.text())).toEqual(['Edit', 'Data Bootstrap', 'Lineage & Health', 'Rollback'])
 
     // Switching project via sidebar stays on the same pipeline step (/deployments) for p2.
     const ctx = useProjectContext(pinia)

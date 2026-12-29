@@ -5,14 +5,14 @@
 **English** · [简体中文](README.zh-CN.md)
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v1.9.1-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.9.5-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20Desktop%20%7C%20Docker-informational.svg)](#quick-start)
 
 **Open-source, local-first all-in-one platform for developing, evaluating, quality-gating, and deploying LLM & Agent apps.**
 Available as a zero-port **Windows Desktop App** or via **Docker Compose**.
 
-> **[Download AgentOpsFlow `v1.9.1` for Windows (GitHub Releases)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
-> Get the NSIS (`AgentOpsFlow_1.9.1_x64-setup.exe`) or MSI installer. Start managing local projects, virtualenvs, ports, and logs immediately — **no Docker required to begin**, with a built-in toggle to launch the isolated Docker CI engine on demand.
+> **[Download AgentOpsFlow `v1.9.5` for Windows (GitHub Releases)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
+> Get the NSIS (`AgentOpsFlow_1.9.5_x64-setup.exe`) or MSI installer. Start managing local projects, virtualenvs, ports, and logs immediately — **no Docker required to begin**, with a built-in toggle to launch the isolated Docker CI engine on demand.
 
 </div>
 
@@ -46,12 +46,12 @@ In the bundled [`order-support-agent`](examples/order-support-agent/README.md) d
 
 | Area | What You Get |
 | --- | --- |
-| **1. Local Dev Workspace** | Auto-discover local Python and Node.js projects inside authorized folders, choose virtual environments (`venv` / Conda / `uv`), start and stop multi-service apps cleanly with full process-tree cleanup, detect and resolve port conflicts (recommended or temporary ports), and inspect redacted live runtime logs. |
+| **1. Local Dev Workspace** | Auto-discover local Python and Node.js projects (reconciling authoritative entrypoints & ports against `Dockerfile` / `docker-compose`), match virtual environments (`venv` / Conda / `uv` / launch-script `.venv`), **auto-recognize & pre-start 50+ Docker middleware dependency containers** on `Start` (excluding `build:` apps/gateways, skipping externally satisfied ports, and auto-bridging `127.0.0.1` loopback ports for portless Compose services), bind services to `127.0.0.1` / Tailscale / LAN, and inspect redacted runtime logs with unified root-cause troubleshooting & optional AI diagnosis. |
 | **2. Private Git & Local Source Snapshots** | Connect public or private **GitHub**, **Gitee**, self-hosted **GitLab**, **Gitea / Forgejo**, or **Generic HTTPS / SSH Git** (Codeup, Coding, Bitbucket, LAN bare repos) with admin-managed internal host allowlists, custom CA certificates, SSH keys, and webhooks — or capture **1-click local folder snapshots** (via the built-in local companion or `.tar.gz`/`.zip` upload, auto-excluding `.env` and keys) to run full CI/CD with **no Git server at all**. |
 | **3. Unified Open-Source AI Evaluation** | Combine built-in zero-LLM **Deterministic** assertions (offline, zero API cost) with **DeepEval** (RAG & Agent semantic metrics such as Faithfulness, Answer Relevancy, and Context Recall) and **Promptfoo** (black-box HTTP E2E and AI red-team security testing for prompt injection, PII leakage, and jailbreaks). Ships with pinned default versions, optional `X.Y.Z` overrides, and automatic version-aware baseline comparability. |
-| **4. Deterministic 5-State Quality Gate & Comparison** | Enforce `PASS` / `FAIL` / `WARNING` / `SKIPPED` / `ERROR` gates combining unit tests, AI metrics, and baseline-delta rules. Fail-Closed on missing reports or engine drift, compare any two runs side-by-side, record audited human waivers, and run offline or optional LLM failure diagnostics. |
-| **5. Controlled Deployment & Volume-Preserving Rollback** | Deploy multi-container Docker Compose apps locally or to remote Linux servers over verified SSH (`StrictHostKeyChecking`), inject encrypted `.env` bundles safely, verify HTTP/TCP health probes under per-environment deployment locks, and automatically roll back on failure while preserving persistent data volumes. |
-| **6. Optional Ecosystem Integrations** | Pull read-only context from **Local Files**, **HTTP APIs**, **MySQL**, and **Milvus** into methodology **Evaluation Playbooks** for human-reviewed test generation; connect an optional external **Langfuse** instance for trace links and failed-trace import (zero extra default containers); and connect coding agents (**Cursor**, **Claude Code**, **Codex**, **Antigravity**) via the built-in **MCP Server** (16 scoped tools, revocable tokens). |
+| **4. Deterministic 5-State Quality Gate & Comparison** | Enforce `PASS` / `FAIL` / `WARNING` / `SKIPPED` / `ERROR` gates combining unit tests, AI metrics, and baseline-delta rules. Fail-Closed on missing reports or engine drift, compare any two runs side-by-side, record audited human waivers, and troubleshoot failures with offline guidance or optional local-first / redacted-preview cloud AI root-cause diagnosis. |
+| **5. Controlled Deployment, Data Persistence & Rollback** | Generate starter `docker-compose.yml` & `.env.example` manifests with the **First-Deploy Dependencies & Versions Customizer** (`COMPOSE` container vs `EXTERNAL` cloud URL), configure per-environment `compose_options` (service subsets, profiles, and image tag / `PROTECTED` `@sha256` overrides), deploy locally or over verified SSH, boot & health-poll infra containers before fail-closed pre-deploy schema migrations (with WAL-safe SQLite, volume archive, or container-internal `pg_dump` / `mysqldump` backups), seed data via `DataBootstrapJob`, and roll back while preserving persistent volumes. |
+| **6. Optional Ecosystem Integrations** | Pull read-only context from **Local Files** (UTF-8 CJK & GBK/BOM safe), **HTTP APIs**, **MySQL**, and **Milvus** into methodology **Evaluation Playbooks** for human-reviewed test generation; test local/cloud LLM connections directly in Settings; connect an optional external **Langfuse** instance for trace links and failed-trace import (zero extra default containers); and connect coding agents (**Cursor**, **Claude Code**, **Codex**, **Antigravity**) via the built-in **MCP Server** (18 scoped tools, revocable tokens). |
 
 ---
 
@@ -87,9 +87,9 @@ Choose the setup that fits your workflow best:
 
 Best for individual Windows developers who want an instant local workspace without configuring containers first.
 
-1. **Download the Installer:** Grab `AgentOpsFlow_1.9.1_x64-setup.exe` (NSIS, recommended) or `AgentOpsFlow_1.9.1_x64_en-US.msi` from **[GitHub Releases (`v1.9.1`)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**.
+1. **Download the Installer:** Grab `AgentOpsFlow_1.9.5_x64-setup.exe` (NSIS, recommended) or `AgentOpsFlow_1.9.5_x64_en-US.msi` from **[GitHub Releases (`v1.9.5`)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**.
 2. **Install & Launch:** Run the installer and open **AgentOpsFlow**. The app communicates over a private local pipe (**zero TCP ports exposed**) and stays accessible from the Windows system tray.
-3. **Authorize a Local Folder:** Open **Settings → Local Hosts** (or click **Discover Local Projects** on the Dashboard), use the native folder picker to authorize your workspace folder, and start/stop local Python or Node.js services with automatic port-conflict checks.
+3. **Authorize a Local Folder:** Open **Settings → Local Hosts** (or click **Discover Local Projects** on the Dashboard), use the native folder picker to authorize your workspace folder, and start/stop local Python or Node.js services with automatic port-conflict checks and optional Docker dependency container auto-start.
 4. **Run CI & AI Evaluation On Demand:** When you are ready to run isolated CI/Eval pipelines or 1-click local snapshot runs, click **Start CI Engine** in the top bar (uses Docker Desktop on demand; no source repo clone required).
 
 ### Option B: Docker Compose (Self-Hosted / Linux / Windows)
@@ -167,6 +167,23 @@ flowchart LR
 
 ## Release History
 
+### `v1.9.5`
+- **4-Layer Local Docker Dependency Recognition & Auto-Start (`aof-hostd`):** Automatically classifies 50+ middleware engines (SQL/poolers, caches, NoSQL/graph, AI vector DBs & local LLM servers, search/TSDB, message brokers/Temporal, object storage/emulators, IAM/Vault, OTLP/Jaeger, headless browser/document sidecars) while excluding `build:` app/gateway/migration containers, reconciles external containers & native host services across ports without collisions, auto-bridges `127.0.0.1` loopback ports for portless Compose infra services, pre-starts selected dependencies when clicking service `Start`, and persists custom selections per project (`Alembic 0023`).
+- **First-Deploy Compose Customizer, Per-Environment Overrides & Real SQL Backups:** Added interactive first-deploy Compose dependency & version generation (`COMPOSE` vs `EXTERNAL` URL) in Onboarding Readiness, per-environment `compose_options` (`selected_services`, `compose_profiles`, `image_overrides` with `PROTECTED` `@sha256` lock, `Alembic 0022`), first-deploy infra health bootstrap before migrations, and real container-internal `pg_dump` / `mysqldump` pre-migration backups.
+- **Global Root-Cause Troubleshooting, AI Error Diagnosis & Authoritative Entrypoints:** Added unified troubleshooting popup with optional local-first / redacted-preview cloud AI root-cause diagnosis, `Dockerfile`/`docker-compose` authoritative Python entrypoint reconciliation, and automatic stale crash banner clearing.
+
+### `v1.9.4`
+- **Smart Local Workspace & Network Host Binding (`aof-hostd`):** Added end-to-end `--host` binding (`127.0.0.1`, Tailscale, LAN `0.0.0.0`, custom IP), `--reload`, custom args/env, Uvicorn `--factory` & `python -m <pkg>` launch, Windows Conda-in-prefix `.venv`, strict dependency-scored `env_matcher` (with launch-script external `.venv` detection), 1-click observed-port fix, crash quick-fix diagnostics, and operator audited `UNKNOWN` runtime force-release.
+- **Generalized CI/Eval, Snapshot, Knowledge & Desktop CI Engine Hardening:** Fixed generated Jenkinsfiles for dynamic frontend dirs, Python extras/`requirements*.txt`, integration-test exit-5 handling, and no-Dockerfile `build_image` guards; synced composable DeepEval/Promptfoo credentials and surfaced redacted dispatch failure reasons; added `.aofignore`, safe public frontend build env & `.env.*.example` whitelisting, CJK/GBK/BOM knowledge decoding, SQLite `immediate_write_transaction` concurrency fix, Desktop startup `worker_fetch` reconciliation, opt-in Trusted CD (`--profile cd`) toggle, local LLM connection test + egress bypass + Docker loopback rewrite, MCP `get_host_command` & `list_source_snapshots` (18 tools), structured Pydantic field errors, split Comparison charts, Gate Human Review queue, and Knowledge edit/disable UX.
+- **3-Layer Generalized CD Data Persistence & Migration (ADR-0018):** Added Layer 1 state-profile & volume-coverage readiness checks (embedded SQLite/Chroma/FAISS, external DBs, migration tools, heavy assets, cross-engine advisory), Layer 2 fail-closed pre-deploy schema migration (`shell=False` argv locked in `authorization_snapshot_sha256` with `scripts/migrate.py` guidance, optional WAL-safe atomic backup, and rollback schema-compatibility confirmation), Layer 3 decoupled one-time Data Bootstrap (`IF_EMPTY` default + human-admin `BACKUP_AND_REPLACE` + `hostd` WAL-safe packaging), key-level `env_bundle` merge/remove, and `PENDING_APPROVAL` release cancel/reject.
+
+### `v1.9.3`
+- **Multi-Source Frontend/Backend Port Discovery (`aof-hostd`):** Backfills unspecified backend ports from frontend proxy targets (`vite.config.*`, `vue.config.*`, `nuxt.config.*`, `next.config.*`, `package.json` `"proxy"`), Python `os.getenv`/Flask/Uvicorn defaults, Node `listen`/env defaults, safe `.env.example` templates, `Dockerfile` `EXPOSE`, and non-infra `docker-compose*.yml` services (strictly zero code execution and never reads `.env`).
+- **Unified Bilingual Error UX & External Venv Validation:** Standardized readable Chinese/English error titles, actionable details, and subtle code/correlation footers across the console, replaced hardcoded external virtualenv placeholders with generic bilingual prompts, and added upfront form validation + specific backend validation details.
+
+### `v1.9.2`
+- **Cross-Environment Local Dev Runtime Fixes (`aof-hostd`):** Fixed `pnpm`/`yarn`/`npm` lookup to prefer real globally installed CLIs across custom prefixes and `PNPM_HOME` over Corepack (eliminating `PORT_NOT_LISTENING` hangs), added **External Shared Virtualenv (`external_venv`)** with 1-click Desktop folder browsing, skipped Windows Store `WindowsApps\python.exe` stubs, added `~/.conda/environments.txt` Conda discovery without PATH, and surfaced `PROCESS_EXITED_NONZERO` crash alerts with guaranteed pre-exit log flushing.
+
 ### `v1.9.1`
 - **Refusal-Aware Evaluation Metric Routing (`registry-v4`):** Automatically excludes explicit refusal cases from `AnswerRelevancy` (and contextless refusal cases from `Faithfulness`) in both the Control Plane registry and DeepEval worker, preventing false `ZERO_ASSERTION_SCORE` failures on compliant refusals while saving Judge LLM tokens.
 - **Baseline Guidance & Quick Re-Baselining UX:** Distinguishes `NO_BASELINE`, `INCOMPATIBLE`, and `LIMITED` baseline gate blocks with clear explanations, adds a one-click admin **Set This Evaluation as Baseline** action on run details, and shows a first-run baseline hint when loading `BASELINE_DELTA` rules without a baseline.
@@ -222,7 +239,7 @@ No. Langfuse integration is completely optional and disabled by default. AgentOp
 Yes. Under **Settings → Git & Network**, workspace admins can allowlist internal hostnames or CIDR subnets, upload custom internal CA certificates, store dedicated SSH private keys (`git_ssh`) with pinned `known_hosts`, and configure GitLab, Gitea/Forgejo, or Generic HTTPS/SSH Git projects (including Codeup, Coding, Bitbucket, or LAN bare repos).
 
 **6. What is the status of Team (`v2.0`) and Enterprise (`v3.0`) editions?**
-`v1.9.1` delivers the open-source **Developer Edition** (single-machine Desktop App or Docker Compose). **Team Edition (`v2.0`)** (PostgreSQL, Redis, S3/MinIO, multi-user RBAC) and **Enterprise Edition (`v3.0`)** (OIDC/SAML, Vault/KMS, Kubernetes ephemeral workers, HA) are **planned on the roadmap** and not yet implemented. See [Deployment Editions](docs/product/deployment-editions.md) for the exact boundaries.
+`v1.9.5` delivers the open-source **Developer Edition** (single-machine Desktop App or Docker Compose). **Team Edition (`v2.0`)** (PostgreSQL, Redis, S3/MinIO, multi-user RBAC) and **Enterprise Edition (`v3.0`)** (OIDC/SAML, Vault/KMS, Kubernetes ephemeral workers, HA) are **planned on the roadmap** and not yet implemented. See [Deployment Editions](docs/product/deployment-editions.md) for the exact boundaries.
 
 ---
 

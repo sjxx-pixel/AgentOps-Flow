@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { Camera, Container, Play, RefreshCw, Upload } from 'lucide-vue-next'
 import ProjectHeader from '../components/ProjectHeader.vue'
 import { useProjectContext } from '../projectContext'
@@ -38,7 +38,10 @@ const path = projectPath(props.id)
 const router = useRouter()
 const api = useApi()
 const projectContext = useProjectContext()
-const list = useAction(), info = useAction(), revisions = useAction(), refs = useAction(), trigger = useAction(), snapshotAct = useAction()
+const info = useAction(), revisions = useAction(), refs = useAction(), trigger = useAction(), snapshotAct = useAction()
+const listBusy = ref(false), listError = shallowRef<ApiError>()
+let listController: AbortController | null = null
+let listSeq = 0
 const result = ref<Page<Run>>(), project = ref<Project>(), gatePolicy = ref<GatePolicy>()
 const blueprints = ref<Blueprint[]>([]), branches = ref<Branch[]>([]), commits = ref<Commit[]>([])
 const snapshots = ref<SourceSnapshot[]>([]), canCaptureLocal = ref(false)
@@ -81,13 +84,28 @@ function openDesktopCiEngine() {
   window.dispatchEvent(new CustomEvent('aof:open-ci-engine'))
 }
 
-function load() {
-  return list.run(async () => {
+async function load() {
+  listController?.abort()
+  const controller = new AbortController()
+  listController = controller
+  const seq = ++listSeq
+  listBusy.value = true
+  listError.value = undefined
+  try {
     const query = new URLSearchParams({ page: String(page.value), page_size: String(size) })
     if (status.value) query.set('status', status.value)
     if (branch.value && !localOnly.value) query.set('branch', branch.value)
-    result.value = await api.json<Page<Run>>(path + '/runs?' + query)
-  })
+    const next = await api.json<Page<Run>>(path + '/runs?' + query, { signal: controller.signal })
+    if (controller.signal.aborted || seq !== listSeq) return
+    result.value = next
+  } catch (cause) {
+    if (controller.signal.aborted || seq !== listSeq) return
+    listError.value = cause instanceof ApiError
+      ? cause
+      : new ApiError(0, 'CLIENT_ERROR', cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : '')
+  } finally {
+    if (seq === listSeq) listBusy.value = false
+  }
 }
 function go(next: number) { page.value = next; void load() }
 
@@ -115,6 +133,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('aof:ci-status-changed', refreshDesktopCiStatus)
+  listController?.abort()
+  listController = null
 })
 
 watch([status, branch], () => go(1))
@@ -213,25 +233,25 @@ function submit() {
       :title="t('Save a blueprint revision before starting a run.')" type="info" show-icon :closable="false">
       <RouterLink :to="path + '/pipeline'" class="nav-btn nav-btn--subtle nav-btn--sm">{{ t('Configure pipeline') }}</RouterLink>
     </el-alert>
-    <section class="panel" v-loading="list.busy.value">
+    <section class="panel" v-loading="listBusy && !result">
       <div class="section-head">
         <div class="filters">
-          <el-select v-model="status" :placeholder="t('All statuses')" :disabled="list.busy.value" :aria-label="t('Status')">
+          <el-select v-model="status" :placeholder="t('All statuses')" :aria-label="t('Status')">
             <el-option :label="t('All statuses')" value="" />
             <el-option v-for="item in runStatuses" :key="item" :label="t(item)" :value="item" />
           </el-select>
-          <el-select v-if="!localOnly" v-model="branch" filterable :aria-label="t('Branch')" clearable :value-on-clear="''" :disabled="list.busy.value" :loading="refs.busy.value" :placeholder="t('Branch')" :no-data-text="t('No branches found')">
+          <el-select v-if="!localOnly" v-model="branch" filterable :aria-label="t('Branch')" clearable :value-on-clear="''" :loading="refs.busy.value" :placeholder="t('Branch')" :no-data-text="t('No branches found')">
             <el-option v-for="row in branches" :key="row.name" :label="row.name" :value="row.name" />
           </el-select>
         </div>
         <div class="toolbar">
-          <el-button v-if="status || branch" link type="primary" :disabled="list.busy.value" @click="status = ''; branch = ''">{{ t('Clear filters') }}</el-button>
-          <el-button :loading="list.busy.value" @click="load"><RefreshCw v-if="!list.busy.value" :size="15" />{{ t('Refresh') }}</el-button>
+          <el-button v-if="status || branch" link type="primary" @click="status = ''; branch = ''">{{ t('Clear filters') }}</el-button>
+          <el-button :loading="listBusy" @click="load"><RefreshCw v-if="!listBusy" :size="15" />{{ t('Refresh') }}</el-button>
         </div>
       </div>
-      <Failure :error="list.error.value || info.error.value || revisions.error.value || refs.error.value" />
+      <Failure :error="listError || info.error.value || revisions.error.value || refs.error.value" />
       <RunTable v-if="result" :rows="result.items" :blueprints="blueprints" :filtered="!!(branch || status)" />
-      <Pager :page="page" :size="size" :total="result?.total ?? 0" :busy="list.busy.value" @change="go" />
+      <Pager :page="page" :size="size" :total="result?.total ?? 0" :busy="listBusy" @change="go" />
     </section>
 
     <el-dialog v-model="dialog" :title="t('Trigger Run')" width="530">

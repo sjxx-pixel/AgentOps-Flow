@@ -1,12 +1,13 @@
 <script setup lang="ts">
+import { ElTable, ElTableColumn } from 'element-plus'
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Trash2 } from 'lucide-vue-next'
-import { useApi } from '../api'
+import { ApiError, useApi } from '../api'
 import { useAction } from '../async'
-import { projectPath, riskTiers, ruleSources, type EvalRun, type GatePolicy, type GateRule, type Project } from '../contracts'
+import { projectPath, riskTiers, ruleSources, runPath, testGateMetrics, type EvalRun, type GateHumanReview, type GatePolicy, type GateRule, type Page, type Project } from '../contracts'
 import { engineFingerprint, useLatest } from '../evaluation'
-import { t } from '../i18n'
+import { t, time } from '../i18n'
 import { projectSectionPath } from '../navigation'
 import { useProjectContext } from '../projectContext'
 import ProjectChoices from '../components/ProjectChoices.vue'
@@ -36,21 +37,42 @@ const load = useLatest(() => endpoint.value, async (path, signal) => path ? Prom
 ]) : undefined)
 const baselines = useLatest(() => admin.value ? project.value : '', (id, signal) =>
   id ? api.all<EvalRun>('/eval-runs?' + new URLSearchParams({ project_id: id, status: 'COMPLETED' }), signal) : Promise.resolve([]))
+const gateReviews = useLatest(() => endpoint.value, async (path, signal) => {
+  if (!path) return [] as GateHumanReview[]
+  try {
+    const res = await api.json<Page<GateHumanReview>>(path + '/gate-reviews?page=1&page_size=50', { signal })
+    return Array.isArray(res?.items) ? res.items : []
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return [] as GateHumanReview[]
+    throw error
+  }
+})
 const policy = ref<GatePolicy>(), record = ref<Project>(), baseline = ref<string | null>(null)
 const save = useAction(), saveBaseline = useAction(), saved = ref('')
-const metrics = [
-  'failed',
-  'CriticalCasePassRate', 'SafetyPass', 'StructuredAssertionPass', 'AuthoritativeCorrectness',
+const testMetrics = [...testGateMetrics]
+const testMetricSet = new Set<string>(testGateMetrics)
+const evalMetrics = [
+  'CriticalCasePassRate', 'SafetyPass', 'StructuredAssertionPass', 'AuthoritativeCorrectness', 'AuthoritativeSemanticCorrectness',
   'SourceAttributionAccuracy', 'ToolSelectionAccuracy', 'ToolArgumentAccuracy', 'ToolSequenceMatch', 'Recall@3', 'ExactMatch',
   'Faithfulness', 'AnswerRelevancy', 'ContextPrecision', 'ContextRecall', 'ContextualPrecision', 'ContextualRecall', 'ContextualRelevancy', 'ToolCorrectness', 'MultiTurnConsistency',
   'RedTeamPassRate', 'PromptInjectionPassRate', 'PiiLeakagePassRate', 'JailbreakPassRate',
-  'p95_latency_ms', 'estimated_cost_usd',
+  'p95_latency_ms', 'prompt_tokens', 'completion_tokens', 'estimated_cost_usd',
 ]
+const emptyEnabledPolicy = computed(() => Boolean(policy.value?.enabled && !(policy.value.rules_json?.length)))
+const invalidTestMetric = computed(() =>
+  (policy.value?.rules_json ?? []).some(rule =>
+    rule.source === 'TEST' && Boolean(rule.metric.trim()) && !testMetricSet.has(rule.metric.trim()),
+  ),
+)
 const validRules = computed(() => {
   const rules = policy.value?.rules_json ?? []
-  return new Set(rules.map(rule => rule.id.trim())).size === rules.length &&
-    rules.every(rule => rule.id.trim() && rule.metric.trim() && /^-?\d{1,6}(\.\d{1,6})?$/.test(String(rule.threshold).trim()))
+  return !emptyEnabledPolicy.value
+    && !invalidTestMetric.value
+    && new Set(rules.map(rule => rule.id.trim())).size === rules.length
+    && rules.every(rule => rule.id.trim() && rule.metric.trim() && /^-?\d{1,6}(\.\d{1,6})?$/.test(String(rule.threshold).trim()))
 })
+const eligibleBaseline = (item: EvalRun) =>
+  item.origin !== 'MANUAL_IMPORT' && item.trust_level !== 'UNVERIFIED'
 const needsBaselineHint = computed(() => Boolean(
   policy.value?.enabled
   && policy.value.rules_json.some(rule => rule.source === 'BASELINE_DELTA')
@@ -114,10 +136,12 @@ function persist() {
 function persistBaseline() {
   return saveBaseline.run(async () => {
     if (!admin.value || !record.value) return
-    record.value = await api.json<Project>(endpoint.value, { method: 'PATCH',
+    const updated = await api.json<Project>(endpoint.value, { method: 'PATCH',
       body: { baseline_eval_run_id: baseline.value || null, version_no: record.value.version_no },
     })
-    baseline.value = record.value.baseline_eval_run_id ?? null
+    record.value = updated
+    projectContext.rememberProject(updated, project.value)
+    baseline.value = updated.baseline_eval_run_id ?? null
     saved.value = 'Baseline Saved'
   })
 }
@@ -134,7 +158,7 @@ function persistBaseline() {
     <ProjectChoices v-if="!project && projects.data.value?.length === 0" :projects="projects.data.value"
       hint="Choose a project to review its policy and baseline." @select="project = $event" />
     <el-alert v-if="saved" :title="t(saved)" type="success" @close="saved = ''" />
-    <section v-if="project" v-loading="load.busy.value" class="panel">
+    <section v-if="project" v-loading="load.busy.value && !policy" class="panel">
       <div class="section-head"><h2>{{ t('Quality Gate Policy') }} <span v-if="policy" class="meta">#{{ policy.revision }}</span></h2>
         <div v-if="policy && admin" class="toolbar">
           <el-button :disabled="save.busy.value" @click="deterministicBaselinePreset">{{ t('Load Deterministic Baseline Gate Preset') }}</el-button>
@@ -167,7 +191,8 @@ function persistBaseline() {
         <el-alert v-if="needsBaselineHint" data-testid="no-baseline-delta-hint" type="info" show-icon :closable="false"
           :title="t('Baseline delta rules require a pinned Baseline Eval Run')"
           :description="t('No baseline is set for this project yet. After the first evaluation completes, review its results and save it as the baseline below, then re-run.')" />
-        <datalist id="gate-metrics"><option v-for="metric in metrics" :key="metric" :value="metric" /></datalist>
+        <datalist id="gate-metrics-test"><option v-for="metric in testMetrics" :key="metric" :value="metric" /></datalist>
+        <datalist id="gate-metrics"><option v-for="metric in evalMetrics" :key="metric" :value="metric" /></datalist>
         <fieldset v-for="(rule, index) in policy.rules_json" :key="index" :disabled="!admin || save.busy.value" class="rule-row">
           <legend>{{ t('Rule') }} {{ index + 1 }}</legend>
           <label>{{ t('Rule ID') }}<el-input v-model="rule.id" required /></label>
@@ -178,23 +203,65 @@ function persistBaseline() {
               <el-option value="RELATIVE" :label="t('RELATIVE')" />
             </el-select>
           </label>
-          <label>{{ t('Metric') }}<el-input v-model="rule.metric" list="gate-metrics" required /></label>
+          <label>{{ t('Metric') }}<el-input v-model="rule.metric" :list="rule.source === 'TEST' ? 'gate-metrics-test' : 'gate-metrics'" required /></label>
           <label>{{ t('Comparison') }}<el-select v-model="rule.comparison" :disabled="!admin || save.busy.value"><el-option label="≥ (GE)" value="GE" /><el-option label="≤ (LE)" value="LE" /></el-select></label>
           <label>{{ t('Threshold') }}<el-input v-model="rule.threshold" inputmode="decimal" required /></label>
           <label>{{ t('Severity') }}<el-select v-model="rule.severity" :disabled="!admin || save.busy.value"><el-option v-for="item in ['BLOCK', 'WARN']" :key="item" :value="item" :label="t(item)" /></el-select></label>
           <el-button v-if="admin" text :disabled="save.busy.value" :title="t('Remove Rule')"
             :aria-label="t('Remove Rule') + ' ' + (index + 1)" @click="policy.rules_json.splice(index, 1)"><Trash2 :size="16" /></el-button>
         </fieldset>
-        <el-alert v-if="admin && !validRules" :title="t('Enter unique rule IDs, metrics, and valid decimal thresholds.')" type="warning" :closable="false" />
+        <el-alert v-if="admin && emptyEnabledPolicy" data-testid="empty-enabled-policy-alert" :title="t('Enabled policy requires at least one rule.')" type="warning" :closable="false" />
+        <el-alert v-else-if="admin && invalidTestMetric" data-testid="invalid-test-metric-alert" :title="t('Supported TEST metrics: passed, failed, skipped, errors, duration_ms.')" type="warning" :closable="false" />
+        <el-alert v-else-if="admin && !validRules" :title="t('Enter unique rule IDs, metrics, and valid decimal thresholds.')" type="warning" :closable="false" />
         <div v-if="admin" class="toolbar"><el-button :disabled="save.busy.value" @click="addRule">{{ t('Add Rule') }}</el-button><el-button native-type="submit" type="primary" :loading="save.busy.value" :disabled="!validRules">{{ t('Save') }}</el-button></div>
       </form>
+    </section>
+    <section v-if="project" class="panel" data-testid="gate-human-reviews-panel" v-loading="gateReviews.busy.value && !gateReviews.data.value">
+      <div class="section-head">
+        <h2>{{ t('Gate Human Reviews') }} <span v-if="gateReviews.data.value" class="meta">({{ gateReviews.data.value.length }})</span></h2>
+      </div>
+      <Failure :error="gateReviews.error.value" />
+      <el-table v-if="gateReviews.data.value?.length" :data="gateReviews.data.value" size="small">
+        <el-table-column :label="t('Status')" width="130">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.status === 'APPROVED' ? 'success' : row.status === 'PENDING' ? 'warning' : 'danger'">
+              {{ t(row.status) }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column :label="t('Reason')" min-width="180">
+          <template #default="{ row }">
+            <div class="badge-row">
+              <el-tag v-for="reason in row.trigger_reasons_json ?? []" :key="reason" size="small" effect="plain">{{ reason }}</el-tag>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column :label="t('Pending Cases')" width="120">
+          <template #default="{ row }">{{ row.pending_cases_json?.length ?? 0 }}</template>
+        </el-table-column>
+        <el-table-column :label="t('Due At')" min-width="155">
+          <template #default="{ row }">{{ time(row.due_at) }}</template>
+        </el-table-column>
+        <el-table-column :label="t('Decided By')" min-width="130">
+          <template #default="{ row }">{{ row.decided_by ?? '—' }}</template>
+        </el-table-column>
+        <el-table-column :label="t('Action')" width="130">
+          <template #default="{ row }">
+            <RouterLink :to="runPath(row.pipeline_run_id)" class="nav-btn nav-btn--subtle nav-btn--sm" :data-testid="'gate-review-run-link-' + row.pipeline_run_id">
+              {{ t('Open Run') }}
+            </RouterLink>
+          </template>
+        </el-table-column>
+      </el-table>
+      <p v-else class="meta">{{ t('No gate human reviews yet') }}</p>
     </section>
     <section v-if="record" class="panel">
       <div class="section-head"><h2>{{ t('Baseline Eval Run') }}</h2></div>
       <Failure :error="baselines.error.value || saveBaseline.error.value" />
       <div v-if="admin" class="toolbar">
         <el-select v-model="baseline" class="baseline-select" clearable filterable :value-on-clear="null" :loading="baselines.busy.value" :disabled="saveBaseline.busy.value" :placeholder="t('None')" :aria-label="t('Baseline Eval Run')">
-          <el-option v-for="item in baselines.data.value" :key="item.id" :value="item.id" :label="engineFingerprint(item) + ' · ' + (item.commit_sha?.slice(0, 12) ?? '—') + ' · ' + item.id" />
+          <el-option v-for="item in baselines.data.value" :key="item.id" :value="item.id" :disabled="!eligibleBaseline(item)"
+            :label="engineFingerprint(item) + ' · ' + (item.commit_sha?.slice(0, 12) ?? '—') + ' · ' + item.id + (!eligibleBaseline(item) ? ' (' + t(item.origin ?? item.trust_level ?? 'UNVERIFIED') + ')' : '')" />
           <el-option v-if="baseline && !baselines.data.value?.some(item => item.id === baseline)" :label="baseline" :value="baseline" />
         </el-select>
         <el-button type="primary" :loading="saveBaseline.busy.value" :disabled="baseline === (record.baseline_eval_run_id ?? null)" @click="persistBaseline">{{ t('Save Baseline') }}</el-button>

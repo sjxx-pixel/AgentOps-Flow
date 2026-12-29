@@ -3,7 +3,10 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Mutex,
+};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -11,9 +14,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::ci_stack::{
-    auto_bind_workspace_jenkins, ci_stack_running as docker_ci_stack_running, preflight_ci_stack,
+    auto_bind_workspace_jenkins, ci_stack_running as docker_ci_stack_running,
+    compute_cd_agent_status, preflight_ci_stack, probe_running_ci_services,
     resolve_worker_fetch_binding, start_ci_containers, stop_ci_containers, CiPreflightStatus,
-    CiStackResult, DESKTOP_JENKINS_URL, DESKTOP_WORKER_FETCH_PORT,
+    CiStackResult, DESKTOP_JENKINS_URL, DESKTOP_TRUSTED_CD_AGENT_NAME, DESKTOP_WORKER_FETCH_PORT,
 };
 use crate::ipc::pipe_request;
 
@@ -31,6 +35,7 @@ pub struct DesktopStatus {
     pub sidecar_mode: String,
     pub http_url: Option<String>,
     pub ci_stack_running: bool,
+    pub cd_agent_running: bool,
     pub desktop_exe: Option<String>,
 }
 
@@ -192,7 +197,8 @@ pub struct BackendManager {
     hostd_op_lock: Mutex<()>,
     hostd_ready_lock: tokio::sync::Mutex<()>,
     ci_stack_lock: tokio::sync::Mutex<()>,
-    ci_stack_running_cache: Mutex<Option<(bool, Instant)>>,
+    ci_stack_running_cache: Mutex<Option<(bool, bool, Instant)>>,
+    stopping: AtomicBool,
     #[cfg(windows)]
     job: Option<Win32Job>,
 }
@@ -493,6 +499,7 @@ impl BackendManager {
             hostd_ready_lock: tokio::sync::Mutex::new(()),
             ci_stack_lock: tokio::sync::Mutex::new(()),
             ci_stack_running_cache: Mutex::new(None),
+            stopping: AtomicBool::new(false),
             #[cfg(windows)]
             job: Win32Job::create_kill_on_close(),
         }
@@ -896,6 +903,7 @@ impl BackendManager {
     }
 
     pub fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
         self.stop_hostd_process();
         let mut guard = self.child.lock().unwrap();
         if let Some(mut child) = guard.take() {
@@ -988,28 +996,57 @@ impl BackendManager {
         })
     }
 
-    fn set_ci_stack_running_cache(&self, running: bool) {
-        *self.ci_stack_running_cache.lock().unwrap() = Some((running, Instant::now()));
+    fn set_ci_stack_running_cache(&self, running: bool, cd_agent_running: bool) {
+        *self.ci_stack_running_cache.lock().unwrap() =
+            Some((running, cd_agent_running, Instant::now()));
     }
 
-    pub fn ci_stack_running(&self) -> bool {
+    pub fn ci_stack_running_pair(&self) -> (bool, bool) {
         {
             let guard = self.ci_stack_running_cache.lock().unwrap();
-            if let Some((cached, recorded_at)) = *guard {
+            if let Some((cached_running, cached_cd, recorded_at)) = *guard {
                 if recorded_at.elapsed() < CI_STACK_CACHE_TTL {
-                    return cached;
+                    return (cached_running, cached_cd);
                 }
             }
         }
-        let running = docker_ci_stack_running();
-        self.set_ci_stack_running_cache(running);
-        running
+        let (running, cd_running) = probe_running_ci_services();
+        self.set_ci_stack_running_cache(running, cd_running);
+        (running, cd_running)
     }
 
-    pub fn ci_preflight(&self) -> CiPreflightStatus {
-        let pre = preflight_ci_stack();
-        self.set_ci_stack_running_cache(pre.ci_stack_running);
-        pre
+    async fn reconcile_worker_fetch_for_state(&self, ci_running: bool) {
+        if self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        if ci_running {
+            let (bind_host, _) = resolve_worker_fetch_binding();
+            if let Err(err) = self.toggle_worker_fetch(true, Some(&bind_host)).await {
+                eprintln!("[aof-ci] failed reconciling worker_fetch start: {err}");
+            }
+        } else if let Err(err) = self.toggle_worker_fetch(false, None).await {
+            eprintln!("[aof-ci] failed reconciling worker_fetch stop: {err}");
+        }
+    }
+
+    pub async fn stop_worker_fetch_best_effort(&self) {
+        let _ = self.toggle_worker_fetch(false, None).await;
+    }
+
+    pub async fn ci_preflight_and_reconcile(&self) -> Result<CiPreflightStatus, String> {
+        let pre = tauri::async_runtime::spawn_blocking(preflight_ci_stack)
+            .await
+            .map_err(|e| format!("CI preflight task failed: {e}"))?;
+        self.set_ci_stack_running_cache(pre.ci_stack_running, pre.cd_agent_running);
+        if let Ok(_ci_guard) = self.ci_stack_lock.try_lock() {
+            self.reconcile_worker_fetch_for_state(pre.ci_stack_running)
+                .await;
+        }
+        Ok(pre)
+    }
+
+    pub async fn reconcile_ci_stack_on_startup(&self) -> Result<CiStackResult, String> {
+        self.control_ci_stack("status", None, None, None).await
     }
 
     async fn toggle_worker_fetch(&self, enable: bool, bind_host: Option<&str>) -> Result<(), String> {
@@ -1045,118 +1082,193 @@ impl BackendManager {
         Ok(())
     }
 
+    async fn start_and_bind_ci_stack(
+        &self,
+        access_token: Option<String>,
+        workspace_id: Option<String>,
+        enable_cd: bool,
+        is_restart: bool,
+    ) -> Result<CiStackResult, String> {
+        let (bind_host, container_url) = resolve_worker_fetch_binding();
+        self.toggle_worker_fetch(true, Some(&bind_host)).await?;
+
+        let data_dir = self.data_dir.clone();
+        let desktop_exe = self.desktop_exe.clone();
+        let repo_root = self.repo_root.clone();
+        let container_url_for_compose = container_url.clone();
+        let start_res = tauri::async_runtime::spawn_blocking(move || {
+            start_ci_containers(
+                &data_dir,
+                desktop_exe.as_deref(),
+                repo_root.as_deref(),
+                &container_url_for_compose,
+                enable_cd,
+            )
+        })
+        .await
+        .map_err(|e| format!("CI start task failed: {e}"))?;
+
+        let outcome = match start_res {
+            Ok(v) => v,
+            Err(err) => {
+                let still_running = tauri::async_runtime::spawn_blocking(docker_ci_stack_running)
+                    .await
+                    .unwrap_or(false);
+                if !still_running {
+                    let _ = self.toggle_worker_fetch(false, None).await;
+                }
+                return Err(err);
+            }
+        };
+        if !outcome.running {
+            let _ = self.toggle_worker_fetch(false, None).await;
+        }
+        self.set_ci_stack_running_cache(outcome.running, outcome.cd_agent_running);
+
+        let mut auto_configured = false;
+        let mut bind_note = String::new();
+        if outcome.healthy {
+            let auth_pair = match (access_token, workspace_id) {
+                (Some(tok), Some(ws)) if !tok.is_empty() && !ws.is_empty() => Some((tok, ws)),
+                _ => self
+                    .bootstrap_session()
+                    .await
+                    .ok()
+                    .map(|s| (s.access_token, s.workspace_id)),
+            };
+            if let Some((tok, ws)) = auth_pair {
+                match auto_bind_workspace_jenkins(
+                    &self.pipe_path,
+                    &tok,
+                    &ws,
+                    &outcome.jenkins_password,
+                )
+                .await
+                {
+                    Ok(()) => auto_configured = true,
+                    Err(err) => {
+                        bind_note = format!(" (auto-bind skipped: {err})");
+                    }
+                }
+            }
+        }
+
+        let verb = if is_restart { "restarted" } else { "started" };
+        let cd_note = if enable_cd && outcome.cd_agent_running {
+            format!(" with Trusted CD Agent ({DESKTOP_TRUSTED_CD_AGENT_NAME})")
+        } else if enable_cd && !outcome.cd_agent_running {
+            format!(" (Trusted CD Agent {DESKTOP_TRUSTED_CD_AGENT_NAME} is still starting)")
+        } else {
+            String::new()
+        };
+        let message = if outcome.healthy && auto_configured {
+            format!(
+                "Jenkins CI execution plane {verb}{cd_note} and auto-configured at {DESKTOP_JENKINS_URL}"
+            )
+        } else if outcome.healthy {
+            format!(
+                "Jenkins CI execution plane {verb}{cd_note} at {DESKTOP_JENKINS_URL}{bind_note}"
+            )
+        } else {
+            format!(
+                "Jenkins CI containers {verb}{cd_note} (still initializing; auto-bind skipped until healthy)"
+            )
+        };
+
+        let cd_status = compute_cd_agent_status(true, outcome.cd_agent_running, outcome.healthy);
+        Ok(CiStackResult {
+            running: outcome.running,
+            healthy: outcome.healthy,
+            auto_configured,
+            jenkins_url: DESKTOP_JENKINS_URL.to_string(),
+            message,
+            cd_agent_running: outcome.cd_agent_running,
+            cd_profile_active: outcome.cd_agent_running,
+            cd_agent_name: DESKTOP_TRUSTED_CD_AGENT_NAME.to_string(),
+            cd_agent_status: cd_status,
+        })
+    }
+
     pub async fn control_ci_stack(
         &self,
         action: &str,
         access_token: Option<String>,
         workspace_id: Option<String>,
+        enable_cd: Option<bool>,
     ) -> Result<CiStackResult, String> {
         match action {
             "status" => {
+                let _ci_guard = self.ci_stack_lock.lock().await;
                 let pre = tauri::async_runtime::spawn_blocking(preflight_ci_stack)
                     .await
                     .map_err(|e| format!("CI status check failed: {e}"))?;
-                self.set_ci_stack_running_cache(pre.ci_stack_running);
-                if pre.ci_stack_running {
-                    let (bind_host, _) = resolve_worker_fetch_binding();
-                    let _ = self.toggle_worker_fetch(true, Some(&bind_host)).await;
-                } else {
-                    let _ = self.toggle_worker_fetch(false, None).await;
-                }
+                self.set_ci_stack_running_cache(pre.ci_stack_running, pre.cd_agent_running);
+                self.reconcile_worker_fetch_for_state(pre.ci_stack_running)
+                    .await;
                 Ok(CiStackResult {
                     running: pre.ci_stack_running,
                     healthy: pre.jenkins_healthy,
                     auto_configured: false,
                     jenkins_url: pre.jenkins_url,
                     message: pre.detail,
+                    cd_agent_running: pre.cd_agent_running,
+                    cd_profile_active: pre.cd_profile_active,
+                    cd_agent_name: pre.cd_agent_name,
+                    cd_agent_status: pre.cd_agent_status,
                 })
             }
             "start" => {
                 let _ci_guard = self.ci_stack_lock.lock().await;
-                let (bind_host, container_url) = resolve_worker_fetch_binding();
-                self.toggle_worker_fetch(true, Some(&bind_host)).await?;
-
-                let data_dir = self.data_dir.clone();
-                let desktop_exe = self.desktop_exe.clone();
-                let repo_root = self.repo_root.clone();
-                let container_url_for_compose = container_url.clone();
-                let start_res = tauri::async_runtime::spawn_blocking(move || {
-                    start_ci_containers(
-                        &data_dir,
-                        desktop_exe.as_deref(),
-                        repo_root.as_deref(),
-                        &container_url_for_compose,
-                    )
-                })
+                self.start_and_bind_ci_stack(
+                    access_token,
+                    workspace_id,
+                    enable_cd.unwrap_or(false),
+                    false,
+                )
                 .await
-                .map_err(|e| format!("CI start task failed: {e}"))?;
-                let (running, healthy, jenkins_pw) = match start_res {
-                    Ok(v) => v,
-                    Err(err) => {
-                        let _ = self.toggle_worker_fetch(false, None).await;
-                        return Err(err);
-                    }
-                };
-                if !running {
-                    let _ = self.toggle_worker_fetch(false, None).await;
-                }
-                self.set_ci_stack_running_cache(running);
-
-                let mut auto_configured = false;
-                let mut bind_note = String::new();
-                if healthy {
-                    let auth_pair = match (access_token, workspace_id) {
-                        (Some(tok), Some(ws)) if !tok.is_empty() && !ws.is_empty() => Some((tok, ws)),
-                        _ => self
-                            .bootstrap_session()
-                            .await
-                            .ok()
-                            .map(|s| (s.access_token, s.workspace_id)),
-                    };
-                    if let Some((tok, ws)) = auth_pair {
-                        match auto_bind_workspace_jenkins(&self.pipe_path, &tok, &ws, &jenkins_pw).await {
-                            Ok(()) => auto_configured = true,
-                            Err(err) => {
-                                bind_note = format!(" (auto-bind skipped: {err})");
-                            }
-                        }
-                    }
-                }
-                let message = if healthy && auto_configured {
-                    format!("Jenkins CI execution plane started and auto-configured at {DESKTOP_JENKINS_URL}")
-                } else if healthy {
-                    format!("Jenkins CI execution plane started at {DESKTOP_JENKINS_URL}{bind_note}")
-                } else {
-                    "Jenkins CI containers started (still initializing; auto-bind skipped until healthy)".to_string()
-                };
-                Ok(CiStackResult {
-                    running,
-                    healthy,
-                    auto_configured,
-                    jenkins_url: DESKTOP_JENKINS_URL.to_string(),
-                    message,
-                })
+            }
+            "restart" => {
+                let _ci_guard = self.ci_stack_lock.lock().await;
+                let data_dir = self.data_dir.clone();
+                let (still_running, still_cd) =
+                    tauri::async_runtime::spawn_blocking(move || stop_ci_containers(&data_dir))
+                        .await
+                        .map_err(|e| format!("CI restart stop task failed: {e}"))??;
+                self.set_ci_stack_running_cache(still_running, still_cd);
+                self.start_and_bind_ci_stack(
+                    access_token,
+                    workspace_id,
+                    enable_cd.unwrap_or(false),
+                    true,
+                )
+                .await
             }
             "stop" => {
                 let _ci_guard = self.ci_stack_lock.lock().await;
                 let data_dir = self.data_dir.clone();
-                let running = tauri::async_runtime::spawn_blocking(move || stop_ci_containers(&data_dir))
-                    .await
-                    .map_err(|e| format!("CI stop task failed: {e}"))??;
+                let (running, cd_agent_running) =
+                    tauri::async_runtime::spawn_blocking(move || stop_ci_containers(&data_dir))
+                        .await
+                        .map_err(|e| format!("CI stop task failed: {e}"))??;
                 if !running {
                     let _ = self.toggle_worker_fetch(false, None).await;
                 }
-                self.set_ci_stack_running_cache(running);
+                self.set_ci_stack_running_cache(running, cd_agent_running);
+                let cd_status = compute_cd_agent_status(true, cd_agent_running, false);
                 Ok(CiStackResult {
                     running,
                     healthy: false,
                     auto_configured: false,
                     jenkins_url: DESKTOP_JENKINS_URL.to_string(),
-                    message: if running {
+                    message: if running || cd_agent_running {
                         "CI containers are still stopping".to_string()
                     } else {
                         "Jenkins CI execution plane stopped".to_string()
                     },
+                    cd_agent_running,
+                    cd_profile_active: cd_agent_running,
+                    cd_agent_name: DESKTOP_TRUSTED_CD_AGENT_NAME.to_string(),
+                    cd_agent_status: cd_status,
                 })
             }
             _ => Err(format!("Unsupported CI stack action '{action}'")),
@@ -1294,15 +1406,20 @@ impl BackendManager {
     }
 
     pub fn status(&self) -> DesktopStatus {
+        let (ci_stack_running, cd_agent_running) = self.ci_stack_running_pair();
+        let workspace_id = self.workspace_id.lock().unwrap().clone();
+        let host_id = self.resolved_host_id();
+        let hostd_running = self.hostd_running();
         DesktopStatus {
             pipe_path: self.pipe_path.clone(),
             data_dir: self.data_dir.to_string_lossy().to_string(),
-            workspace_id: self.workspace_id.lock().unwrap().clone(),
-            host_id: self.resolved_host_id(),
-            hostd_running: self.hostd_running(),
+            workspace_id,
+            host_id,
+            hostd_running,
             sidecar_mode: self.runtime.mode_label().to_string(),
             http_url: None,
-            ci_stack_running: self.ci_stack_running(),
+            ci_stack_running,
+            cd_agent_running,
             desktop_exe: self
                 .desktop_exe
                 .as_ref()
@@ -1338,6 +1455,7 @@ mod tests {
             hostd_ready_lock: tokio::sync::Mutex::new(()),
             ci_stack_lock: tokio::sync::Mutex::new(()),
             ci_stack_running_cache: Mutex::new(None),
+            stopping: AtomicBool::new(false),
             #[cfg(windows)]
             job: None,
         }
@@ -1611,9 +1729,131 @@ mod tests {
         let mgr = test_manager(SidecarRuntime::Bundled {
             sidecar_exe: PathBuf::from(r"C:\Program Files\AgentOpsFlow\sidecar\aof-sidecar.exe"),
         });
-        mgr.set_ci_stack_running_cache(true);
-        assert!(mgr.ci_stack_running());
-        mgr.set_ci_stack_running_cache(false);
-        assert!(!mgr.ci_stack_running());
+        mgr.set_ci_stack_running_cache(true, true);
+        assert_eq!(mgr.ci_stack_running_pair(), (true, true));
+        let st = mgr.status();
+        assert!(st.ci_stack_running);
+        assert!(st.cd_agent_running);
+
+        mgr.set_ci_stack_running_cache(true, false);
+        assert_eq!(mgr.ci_stack_running_pair(), (true, false));
+
+        mgr.set_ci_stack_running_cache(false, false);
+        assert_eq!(mgr.ci_stack_running_pair(), (false, false));
+    }
+
+    #[test]
+    fn control_ci_stack_rejects_unsupported_action() {
+        let mgr = test_manager(SidecarRuntime::Bundled {
+            sidecar_exe: PathBuf::from(r"C:\Program Files\AgentOpsFlow\sidecar\aof-sidecar.exe"),
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        let err = rt
+            .block_on(mgr.control_ci_stack("invalid_op", None, None, None))
+            .expect_err("unknown action must fail");
+        assert!(err.contains("Unsupported CI stack action"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reconcile_worker_fetch_sends_start_stop_and_respects_shutdown_flag() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+
+        rt.block_on(async {
+            let pipe_name = format!(
+                r"\\.\pipe\agentopsflow-test-wf-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+
+            async fn serve_one(pipe_name: &str) -> serde_json::Value {
+                let mut server = ServerOptions::new()
+                    .create(pipe_name)
+                    .expect("create mock named pipe");
+                server.connect().await.expect("connect mock named pipe");
+                let mut len_buf = [0u8; 4];
+                server.read_exact(&mut len_buf).await.expect("read req len");
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut req_bytes = vec![0u8; len];
+                server.read_exact(&mut req_bytes).await.expect("read req");
+                let req: serde_json::Value =
+                    serde_json::from_slice(&req_bytes).expect("parse req json");
+
+                let resp = serde_json::json!({
+                    "status": 200,
+                    "headers": { "content-type": "application/json" },
+                    "body_b64": B64.encode(b"{\"running\":true}"),
+                });
+                let raw = serde_json::to_vec(&resp).expect("serialize resp");
+                server
+                    .write_all(&(raw.len() as u32).to_be_bytes())
+                    .await
+                    .expect("write resp len");
+                server.write_all(&raw).await.expect("write resp");
+                server.flush().await.expect("flush resp");
+                req
+            }
+
+            let mut mgr = test_manager(SidecarRuntime::Bundled {
+                sidecar_exe: PathBuf::from(r"C:\Program Files\AgentOpsFlow\sidecar\aof-sidecar.exe"),
+            });
+            mgr.pipe_path = pipe_name.clone();
+            *mgr.worker_fetch_control_token.lock().unwrap() = Some("ctrl-tok-test".to_string());
+
+            // 1. Reconcile running=true -> starts worker_fetch on 127.0.0.1:18099
+            let pipe_for_start = pipe_name.clone();
+            let srv_start = tokio::spawn(async move { serve_one(&pipe_for_start).await });
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            mgr.reconcile_worker_fetch_for_state(true).await;
+            let req_start = srv_start.await.expect("join start server");
+            assert_eq!(req_start["method"], "POST");
+            assert_eq!(req_start["path"], "/_desktop/worker-fetch/start");
+            assert_eq!(
+                req_start["headers"]["X-AOF-Desktop-Control-Token"],
+                "ctrl-tok-test"
+            );
+            let body_raw = B64
+                .decode(req_start["body_b64"].as_str().unwrap())
+                .expect("decode start body");
+            let body_json: serde_json::Value =
+                serde_json::from_slice(&body_raw).expect("parse start body");
+            assert_eq!(body_json["host"], "127.0.0.1");
+            assert_eq!(body_json["port"], DESKTOP_WORKER_FETCH_PORT);
+
+            // 2. Reconcile running=false -> stops worker_fetch
+            let pipe_for_stop = pipe_name.clone();
+            let srv_stop = tokio::spawn(async move { serve_one(&pipe_for_stop).await });
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            mgr.reconcile_worker_fetch_for_state(false).await;
+            let req_stop = srv_stop.await.expect("join stop server");
+            assert_eq!(req_stop["method"], "POST");
+            assert_eq!(req_stop["path"], "/_desktop/worker-fetch/stop");
+
+            // 3. Shutdown best-effort stop sends /_desktop/worker-fetch/stop
+            let pipe_for_quit = pipe_name.clone();
+            let srv_quit = tokio::spawn(async move { serve_one(&pipe_for_quit).await });
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            mgr.stop_worker_fetch_best_effort().await;
+            let req_quit = srv_quit.await.expect("join quit server");
+            assert_eq!(req_quit["path"], "/_desktop/worker-fetch/stop");
+
+            // 4. Once stopping=true, reconcile_worker_fetch_for_state is a no-op (no pipe dial)
+            mgr.stopping.store(true, Ordering::SeqCst);
+            mgr.pipe_path = r"\\.\pipe\aof-nonexistent-should-not-dial".to_string();
+            mgr.reconcile_worker_fetch_for_state(true).await;
+        });
     }
 }

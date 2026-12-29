@@ -122,6 +122,9 @@ class LocalProjectBinding(Versioned, OwnedRow, Base):
     local_stack_evidence_json: Mapped[dict[str, Any] | None] = mapped_column(
         sa.JSON(none_as_null=True)
     )
+    compose_deps_config_json: Mapped[dict[str, Any] | None] = mapped_column(
+        sa.JSON(none_as_null=True), nullable=True
+    )
     directory_identity_json: Mapped[dict[str, Any] | None] = mapped_column(
         sa.JSON(none_as_null=True), nullable=True
     )
@@ -275,7 +278,7 @@ class DevelopmentHostCommand(Versioned, OwnedRow, Base):
         *_owned("development_host_commands"),
         _reference("development_host_commands", "host_id", "development_hosts"),
         sa.CheckConstraint(
-            "command_type IN ('DISCOVER', 'START', 'STOP', 'OBSERVE', 'SNAPSHOT')",
+            "command_type IN ('DISCOVER', 'START', 'STOP', 'OBSERVE', 'SNAPSHOT', 'DATA_PACKAGE', 'COMPOSE_DEPS')",
             name=constraint_name("ck_development_host_commands_command_type"),
         ),
         sa.CheckConstraint(

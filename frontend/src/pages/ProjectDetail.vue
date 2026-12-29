@@ -191,6 +191,11 @@ function openDesktopCiEngine() {
   window.dispatchEvent(new CustomEvent('aof:open-ci-engine'))
 }
 
+function scrollToReadinessPanel() {
+  const el = document.getElementById('project-readiness-anchor')
+  el?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
 onMounted(() => {
   refreshDesktopCiStatus()
   window.addEventListener('aof:ci-status-changed', refreshDesktopCiStatus)
@@ -241,6 +246,11 @@ function onProjectDeleted() {
   void router.push('/projects')
 }
 
+function openAttachDialog() {
+  attachSave.error.value = undefined
+  attachOpen.value = true
+}
+
 function attachGitRepo() {
   return attachSave.run(async () => {
     if (!project.value) return
@@ -279,6 +289,10 @@ function detectStack(snapshotId?: string) {
       : { version_no: current.version_no, branch: branch.value || undefined }
     const data = await api.json<Partial<StackProfile>>(path + '/detect-stack', { method: 'POST', body })
     if (data && data.effective) stack.value = data as StackProfile
+    if (typeof data?.version_no === 'number' && project.value) {
+      project.value = { ...project.value, version_no: data.version_no }
+      projectContext.rememberProject(project.value)
+    }
   })
 }
 
@@ -324,10 +338,18 @@ function openSnapshotRunModal() {
   snapshotRunForm.label = ''
   snapshotRunForm.run_eval = true
   snapshotRun.error.value = undefined
-  if (blueprints.value.length > 0) {
-    snapshotRunOpen.value = true
-  } else {
-    void captureLocalSnapshot()
+  snapshotRunOpen.value = true
+}
+
+function goPipelineDesignerFromModal() {
+  snapshotRunOpen.value = false
+  void router.push(path + '/pipeline')
+}
+
+async function captureSnapshotOnlyFromModal() {
+  await captureLocalSnapshot()
+  if (!snapshotCapture.error.value) {
+    snapshotRunOpen.value = false
   }
 }
 
@@ -380,6 +402,10 @@ function saveOverrides() {
     stack.value = await api.json<StackProfile>(path + '/stack-profile', {
       method: 'PUT', body: { version_no: stack.value.version_no, overrides: changes },
     })
+    if (project.value && typeof stack.value.version_no === 'number') {
+      project.value = { ...project.value, version_no: stack.value.version_no }
+      projectContext.rememberProject(project.value)
+    }
     overrides.value = false
   })
 }
@@ -416,7 +442,7 @@ function saveWebhookSettings() {
           :loading="restoreAction.busy.value"
           @click="restoreArchivedProject"
         >
-          <ArchiveRestore :size="14" />{{ t('Restore Project') }}
+          <ArchiveRestore v-if="!restoreAction.busy.value" :size="14" />{{ t('Restore Project') }}
         </el-button>
         <el-button
           v-if="project"
@@ -446,13 +472,14 @@ function saveWebhookSettings() {
       :show-snapshot-cta="localOnly"
       @loaded="onLocalWorkspaceLoaded"
       @snapshot-run-ci="openSnapshotRunModal"
+      @open-readiness="scrollToReadinessPanel"
     />
 
     <!-- Source & Snapshots (LOCAL_ONLY) or Repository (GIT_BOUND) -->
     <section
       class="panel"
       :data-testid="localOnly ? 'source-snapshots-card' : 'git-repository-card'"
-      v-loading="info.busy.value"
+      v-loading="info.busy.value && !project"
     >
       <div class="section-head">
         <h2>{{ t(localOnly ? 'Source & Snapshots' : 'Repository') }}</h2>
@@ -476,7 +503,7 @@ function saveWebhookSettings() {
             plain
             data-testid="attach-git-btn"
             :disabled="!project || project.status === 'ARCHIVED'"
-            @click="attachOpen = true"
+            @click="openAttachDialog"
           >
             <GitBranch :size="15" />{{ t('Attach Git Repository') }}
           </el-button>
@@ -561,6 +588,39 @@ function saveWebhookSettings() {
             </el-button>
           </div>
 
+          <el-alert
+            v-if="project.status === 'ACTIVE' && !canCaptureLocal"
+            type="info"
+            show-icon
+            :closable="false"
+            data-testid="local-capture-unavailable-hint"
+            :title="
+              !primaryBinding
+                ? t('Local folder snapshot capture is unavailable because no local directory is bound yet. Upload an archive above, or discover and attach your local folder.')
+                : primaryBinding.root_revoked_at
+                  ? t('Local folder snapshot capture is unavailable because the authorized directory was revoked. Re-authorize it in Local Hosts settings or upload an archive.')
+                  : t('Local folder snapshot capture is unavailable while the bound host is offline. Start the Desktop app or local host companion (aof-hostd), or upload an archive.')
+            "
+          >
+            <div class="toolbar" style="margin-top: 6px">
+              <RouterLink
+                v-if="!primaryBinding"
+                to="/projects"
+                class="nav-btn nav-btn--subtle nav-btn--sm"
+                data-testid="local-capture-bind-link"
+              >
+                {{ t('Discover Local Projects') }}
+              </RouterLink>
+              <RouterLink
+                :to="{ path: '/settings', query: { section: 'local-hosts' } }"
+                class="nav-btn nav-btn--subtle nav-btn--sm"
+                data-testid="local-capture-hosts-link"
+              >
+                {{ t('Go to Local Hosts Settings') }}
+              </RouterLink>
+            </div>
+          </el-alert>
+
           <details v-if="snapshots.length > 1" class="section-gap">
             <summary>{{ t('Recent Source Snapshots') }} ({{ snapshots.length }})</summary>
             <el-table class="section-gap" :data="snapshots.slice(0, 5)" size="small">
@@ -594,15 +654,17 @@ function saveWebhookSettings() {
       <p v-if="reachable" class="section-gap">{{ t('Repository reachable') }} · {{ time(reachable) }}</p>
     </section>
 
-    <ProjectReadinessPanel
-      v-if="project && project.status !== 'ARCHIVED'"
-      :project-id="id"
-      :project-name="project.name"
-      :environments="environments"
-      :source-snapshot-id="localOnly ? (latestSnapshot?.id ?? null) : null"
-    />
+    <div id="project-readiness-anchor">
+      <ProjectReadinessPanel
+        v-if="project && project.status !== 'ARCHIVED'"
+        :project-id="id"
+        :project-name="project.name"
+        :environments="environments"
+        :source-snapshot-id="localOnly ? (latestSnapshot?.id ?? null) : null"
+      />
+    </div>
 
-    <section v-if="!localOnly" class="panel" v-loading="commitBusy">
+    <section v-if="!localOnly" class="panel" v-loading="commitBusy && !commits">
       <div class="section-head">
         <h2>{{ t('Recent commits') }}</h2>
         <div class="filters">
@@ -624,7 +686,7 @@ function saveWebhookSettings() {
       </el-button>
     </section>
 
-    <section class="panel" data-testid="tech-stack-profile-panel" v-loading="profile.busy.value">
+    <section class="panel" data-testid="tech-stack-profile-panel" v-loading="profile.busy.value && !stack">
       <div class="section-head">
         <h2>{{ t('Tech Stack Profile') }}</h2>
         <div class="toolbar">
@@ -801,7 +863,34 @@ function saveWebhookSettings() {
           <Container :size="14" />{{ t('Start Built-in CI Engine') }}
         </el-button>
       </el-alert>
-      <form class="form-stack" data-testid="snapshot-run-dialog" @submit.prevent="executeCaptureAndRun">
+      <div v-if="!blueprints.length" class="form-stack" data-testid="no-blueprint-guidance">
+        <el-alert
+          type="info"
+          show-icon
+          :closable="false"
+          :title="t('No Pipeline Blueprint configured yet')"
+          :description="t('Create and save a Pipeline Blueprint in Pipeline Designer before triggering Snapshot & Run CI, or capture a local snapshot first to detect your stack.')"
+        />
+        <div class="toolbar dialog-footer">
+          <el-button :disabled="snapshotCapture.busy.value" @click="snapshotRunOpen = false">{{ t('Cancel') }}</el-button>
+          <el-button
+            v-if="canCaptureLocal"
+            data-testid="capture-snapshot-only-btn"
+            :loading="snapshotCapture.busy.value"
+            @click="captureSnapshotOnlyFromModal"
+          >
+            <Camera v-if="!snapshotCapture.busy.value" :size="14" />{{ t('Capture Local Snapshot') }}
+          </el-button>
+          <el-button
+            type="primary"
+            data-testid="go-pipeline-designer-btn"
+            @click="goPipelineDesignerFromModal"
+          >
+            <Workflow :size="14" />{{ t('Open Pipeline Designer') }}
+          </el-button>
+        </div>
+      </div>
+      <form v-else class="form-stack" data-testid="snapshot-run-dialog" @submit.prevent="executeCaptureAndRun">
         <p class="meta">
           {{ t('Captures a fresh immutable Source Snapshot from your bound local folder (auto-excluding .git/, .venv/, node_modules/, .env*, and keys) and triggers a CI Pipeline Run immediately.') }}
         </p>

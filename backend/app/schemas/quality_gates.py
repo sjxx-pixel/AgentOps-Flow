@@ -4,15 +4,31 @@ from typing import Annotated, Literal
 from pydantic import Field, JsonValue, StrictInt, StringConstraints, model_validator
 from app.schemas.governance import Input, Resource
 
+SUPPORTED_TEST_METRICS: tuple[str, ...] = (
+    "passed",
+    "failed",
+    "skipped",
+    "errors",
+    "duration_ms",
+)
+
 
 class Rule(Input):
     id: str = Field(min_length=1)
-    source: Literal["TEST","EVAL","BASELINE_DELTA"]
+    source: Literal["TEST", "EVAL", "BASELINE_DELTA"]
     delta_mode: Literal["ABSOLUTE", "RELATIVE"] = "ABSOLUTE"
     metric: str = Field(min_length=1)
-    comparison: Literal["GE","LE"]
-    threshold: Decimal = Field(max_digits=12,decimal_places=6,allow_inf_nan=False)
-    severity: Literal["BLOCK","WARN"]
+    comparison: Literal["GE", "LE"]
+    threshold: Decimal = Field(max_digits=12, decimal_places=6, allow_inf_nan=False)
+    severity: Literal["BLOCK", "WARN"]
+
+    @model_validator(mode="after")
+    def normalize_fields(self):
+        self.id = self.id.strip()
+        self.metric = self.metric.strip()
+        if not self.id or not self.metric:
+            raise ValueError("Rule id and metric must not be empty")
+        return self
 
 
 class PolicyInput(Input):

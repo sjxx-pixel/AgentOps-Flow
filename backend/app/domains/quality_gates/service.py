@@ -15,7 +15,11 @@ from app.models import (
     QualityGatePolicy,
 )
 from .engine import comparability
-from .policy import compile_gate_policy, evidence as evidence
+from .policy import (
+    compile_gate_policy,
+    evidence as evidence,
+    validate_policy_rules,
+)
 
 
 def ensure_default_policy(db, ctx, project: Project) -> QualityGatePolicy:
@@ -45,6 +49,7 @@ def policy(db, ctx, project_id):
 def update(db, ctx, project_id, data):
     if ctx.role != "admin":
         raise forbidden()
+    validate_policy_rules(data.rules)
     with immediate_write_transaction(db):
         prior = policy(db, ctx, project_id)
         if prior.revision != data.expected_revision:
@@ -167,16 +172,18 @@ def compare(db, ctx, project_id, base_id, target_id):
                 ),
             )
         )
-    newly_failed, fixed = [], []
+    newly_failed, newly_unknown, fixed = [], [], []
     if level in ("DIRECT", "LIMITED"):
         def statuses(identifier):
             return {c.case_key: (r.derived_status or r.status) for r, c in db.execute(results_query(ctx, identifier))}
 
         a, b = statuses(base_id), statuses(target_id)
         for k in sorted(a.keys() & b.keys()):
-            if a[k] == "PASS" and b[k] in ("FAIL", "ERROR"):
+            if a[k] == "PASS" and b[k] in ("FAIL", "ERROR", "UNKNOWN"):
                 newly_failed.append(k)
-            if b[k] == "PASS" and a[k] in ("FAIL", "ERROR"):
+                if b[k] == "UNKNOWN":
+                    newly_unknown.append(k)
+            if b[k] == "PASS" and a[k] in ("FAIL", "ERROR", "UNKNOWN"):
                 fixed.append(k)
     if level == "LIMITED" and (base.engine_versions or {}) != (target.engine_versions or {}):
         reason = "Evaluation engine versions differ"
@@ -195,5 +202,6 @@ def compare(db, ctx, project_id, base_id, target_id):
         target_engine_versions=target.engine_versions or {},
         metrics=metrics,
         newly_failed_cases=newly_failed,
+        newly_unknown_cases=newly_unknown,
         fixed_cases=fixed,
     )

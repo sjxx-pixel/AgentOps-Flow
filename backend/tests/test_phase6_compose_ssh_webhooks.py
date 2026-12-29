@@ -208,6 +208,7 @@ volumes:
             "version_no": env_body["version_no"],
             "container_port": 8008,
             "env_vars": {"ADMIN_JWT_SECRET": new_jwt},
+            "env_vars_mode": "REPLACE",
         },
     )
     assert patch_res.status_code == 200, patch_res.text

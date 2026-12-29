@@ -2845,3 +2845,149 @@ def test_final_closure_f04_cache_error_refs_and_f13_payload_scrubbing(kb_client)
         assert s_row.payload_json["item_ids"] is None
         assert s_row.result_json == {"mode": "knowledge_read", "scrubbed": True, "reason": "ttl_expired"}
         assert "NO_ITEMS_KEY_STALE" not in json.dumps(s_row.result_json)
+
+
+def test_local_file_control_plane_cjk_truncation_bom_gbk_and_missing_path_404(kb_client):
+    client, _app, headers, _ws, cp_root = kb_client
+
+    # 1. Non-existent relative_path returns clean 404 (never HTTP 500) on test-connection & snapshots
+    missing_src = client.post(
+        "/api/v1/knowledge/sources",
+        json={
+            "name": "cp-missing-dir",
+            "connector_kind": "LOCAL_FILE",
+            "authority_tier": "T1",
+            "config_json": {
+                "file_boundary_kind": "CONTROL_PLANE_ROOT",
+                "root_name": cp_root.parent.name,
+                "relative_path": "does_not_exist/sub",
+            },
+        },
+        headers=headers,
+    )
+    assert missing_src.status_code == 201, missing_src.text
+    missing_id = missing_src.json()["id"]
+
+    tc_missing = client.post(
+        f"/api/v1/knowledge/sources/{missing_id}/test-connection", headers=headers
+    )
+    assert tc_missing.status_code == 404
+    assert tc_missing.json()["error"]["code"] == "KNOWLEDGE_PATH_NOT_FOUND"
+
+    snap_missing = client.post(
+        f"/api/v1/knowledge/sources/{missing_id}/snapshots", json={}, headers=headers
+    )
+    assert snap_missing.status_code == 404
+    assert snap_missing.json()["error"]["code"] == "KNOWLEDGE_PATH_NOT_FOUND"
+
+    # Path pointing to a regular file instead of directory returns 422 INVALID_PATH (never 500)
+    file_src = client.post(
+        "/api/v1/knowledge/sources",
+        json={
+            "name": "cp-file-not-dir",
+            "connector_kind": "LOCAL_FILE",
+            "authority_tier": "T1",
+            "config_json": {
+                "file_boundary_kind": "CONTROL_PLANE_ROOT",
+                "root_name": cp_root.parent.name,
+                "relative_path": "refund_policy.md",
+            },
+        },
+        headers=headers,
+    ).json()
+    tc_file = client.post(
+        f"/api/v1/knowledge/sources/{file_src['id']}/test-connection", headers=headers
+    )
+    assert tc_file.status_code == 422
+    assert tc_file.json()["error"]["code"] == "INVALID_PATH"
+
+    # 2. UTF-8 CJK mid-char truncation + UTF-8 BOM + Windows GBK/CP936 docs
+    enc_dir = cp_root / "encoding_cases"
+    enc_dir.mkdir()
+    (enc_dir / "a_cjk_long.md").write_text("中文退款规范说明文档" * 200, encoding="utf-8")
+    (enc_dir / "b_bom.md").write_bytes(b"\xef\xbb\xbf" + "UTF8带BOM文档内容。".encode("utf-8"))
+    (enc_dir / "c_gbk.txt").write_bytes("Windows默认GBK编码知识库条目。".encode("gbk"))
+
+    # Direct connector test at exact equal budget (max_bytes == max_item_bytes == 1024, 1024 % 3 == 1)
+    from app.adapters.knowledge.local_files import LocalFileKnowledgeConnector
+
+    direct_conn = LocalFileKnowledgeConnector((cp_root.parent,))
+    direct_ctx = AccessContext(Principal("u1", _ws), _ws, "admin", new_id())
+    direct_res = direct_conn.read_snapshot(
+        direct_ctx,
+        {
+            "file_boundary_kind": "CONTROL_PLANE_ROOT",
+            "root_name": cp_root.parent.name,
+            "relative_path": "encoding_cases",
+            "allowed_extensions": [".md", ".txt"],
+        },
+        None,
+        {"item_ids": ["a_cjk_long.md"]},
+        KnowledgeReadBudget(max_items=10, max_bytes=1024, max_item_bytes=1024),
+    )
+    assert len(direct_res.items) == 1
+    assert direct_res.truncated is True
+    assert "\ufffd" not in direct_res.items[0].content_text
+    assert len(direct_res.items[0].content_text.encode("utf-8")) <= 1024
+
+    cjk_src = client.post(
+        "/api/v1/knowledge/sources",
+        json={
+            "name": "cp-cjk-truncate",
+            "connector_kind": "LOCAL_FILE",
+            "authority_tier": "T1",
+            "config_json": {
+                "file_boundary_kind": "CONTROL_PLANE_ROOT",
+                "root_name": cp_root.parent.name,
+                "relative_path": "encoding_cases",
+                "allowed_extensions": [".md", ".txt"],
+            },
+            "read_budget": {"max_items": 10, "max_bytes": 2048, "max_item_bytes": 1024},
+        },
+        headers=headers,
+    ).json()
+
+    # HTTP API snapshot with CJK mid-char truncation at max_item_bytes=1024 (1024 % 3 == 1)
+    cjk_snap = client.post(
+        f"/api/v1/knowledge/sources/{cjk_src['id']}/snapshots",
+        json={"item_ids": ["a_cjk_long.md"]},
+        headers=headers,
+    )
+    assert cjk_snap.status_code == 201, cjk_snap.text
+    cjk_body = cjk_snap.json()
+    assert cjk_body["captured_item_count"] == 1
+    assert cjk_body["truncated"] is True
+    cjk_text = cjk_body["items"][0]["content_text"]
+    assert "\ufffd" not in cjk_text
+    assert cjk_text.startswith("中文退款规范说明文档")
+    assert len(cjk_text.encode("utf-8")) <= 1024
+
+    # BOM + GBK/CP936 decoding without mojibake
+    full_src = client.post(
+        "/api/v1/knowledge/sources",
+        json={
+            "name": "cp-bom-gbk",
+            "connector_kind": "LOCAL_FILE",
+            "authority_tier": "T1",
+            "config_json": {
+                "file_boundary_kind": "CONTROL_PLANE_ROOT",
+                "root_name": cp_root.parent.name,
+                "relative_path": "encoding_cases",
+                "allowed_extensions": [".md", ".txt"],
+            },
+            "read_budget": {"max_items": 10, "max_bytes": 16384, "max_item_bytes": 4096},
+        },
+        headers=headers,
+    ).json()
+    enc_snap = client.post(
+        f"/api/v1/knowledge/sources/{full_src['id']}/snapshots",
+        json={"item_ids": ["b_bom.md", "c_gbk.txt"]},
+        headers=headers,
+    )
+    assert enc_snap.status_code == 201, enc_snap.text
+    by_id = {it["external_id"]: it for it in enc_snap.json()["items"]}
+    assert by_id["encoding_cases/b_bom.md"]["content_text"] == "UTF8带BOM文档内容。"
+    assert not by_id["encoding_cases/b_bom.md"]["content_text"].startswith("\ufeff")
+    assert by_id["encoding_cases/c_gbk.txt"]["content_text"] == "Windows默认GBK编码知识库条目。"
+    assert "\ufffd" not in by_id["encoding_cases/c_gbk.txt"]["content_text"]
+    assert by_id["encoding_cases/c_gbk.txt"]["metadata_json"]["encoding"] == "gb18030"

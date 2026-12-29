@@ -123,7 +123,8 @@ def test_symlink(tmp_path):
         dict(args=["-c", "pass"]),
         dict(args=["../other.py"]),
         dict(relative_root=".."),
-        dict(bind_address="0.0.0.0"),
+        dict(bind_address="not-an-ip"),
+        dict(bind_address="224.0.0.1"),
     ],
 )
 def test_revalidate(tmp_path, change):

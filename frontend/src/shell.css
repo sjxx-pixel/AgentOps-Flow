@@ -34,6 +34,7 @@
   padding: 0 14px 14px;
   overflow-y: auto;
   overflow-x: hidden;
+  scrollbar-width: thin;
 }
 
 .brand {
@@ -195,8 +196,10 @@
   border-radius: 9px;
   white-space: nowrap;
   flex-shrink: 0;
-  transition: border-color .15s;
+  transition: border-color .16s, background-color .16s, color .16s, transform .16s var(--ease);
 }
+
+.quick-trigger:active { transform: scale(.985); }
 
 .quick-trigger span {
   min-width: 0;
@@ -223,7 +226,7 @@
   font-weight: 550;
   color: var(--muted);
   white-space: nowrap;
-  transition: color .16s, background .16s;
+  transition: color .16s, background-color .16s, box-shadow .16s;
 }
 
 .languages button:hover { color: var(--accent); }
@@ -231,6 +234,9 @@
   color: var(--ink);
   box-shadow: 0 1px 4px rgb(25 47 86 / 12%);
   background: var(--surface);
+}
+:root.dark .languages [aria-pressed="true"] {
+  box-shadow: 0 1px 3px rgb(0 0 0 / 32%), 0 0 0 1px var(--border) inset;
 }
 
 .theme-toggle { color: var(--text); }
@@ -243,9 +249,9 @@
   border-radius: 999px;
   font-size: 12px;
   font-weight: 600;
-  color: var(--el-color-success-dark-2, #2f855a);
-  background: var(--el-color-success-light-9, rgba(47, 133, 90, 0.12));
-  border: 1px solid var(--el-color-success-light-5, rgba(47, 133, 90, 0.25));
+  color: var(--success);
+  background: var(--success-bg);
+  border: 1px solid color-mix(in srgb, var(--success) 28%, transparent);
   white-space: nowrap;
 }
 .desktop-ci-toggle {
@@ -262,9 +268,10 @@
   border-radius: 9px;
   white-space: nowrap;
   cursor: pointer;
-  transition: border-color .15s, color .15s;
+  transition: border-color .16s, color .16s, background-color .16s, transform .16s var(--ease);
 }
-.desktop-ci-toggle:hover:not(:disabled) { border-color: var(--focus); color: var(--accent); }
+.desktop-ci-toggle:hover:not(:disabled) { border-color: var(--focus); color: var(--accent); background: var(--active); }
+.desktop-ci-toggle:active:not(:disabled) { transform: scale(.98); }
 .desktop-ci-toggle:disabled { opacity: .6; cursor: wait; }
 .content {
   max-width: 1536px;
@@ -292,6 +299,7 @@
 .public-shell .brand { font-size: 22px; }
 
 @media (width > 900px) {
+  .shell { transition: grid-template-columns .22s var(--ease); }
   .compact .sidebar { padding-inline: 12px; }
   .compact .sidebar span, .compact .sidebar-project-picker { display: none; }
   .compact .brand { margin: 0 auto; }

@@ -210,6 +210,44 @@ class DiagnosticRouting(Input):
     deep_profile_id: str | None = None
 
 
+class ModelConnectionTestRequest(Input):
+    profile_id: Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")] | None = None
+    protocol: ProtocolKind | None = None
+    provider: ProtocolKind | None = None
+    endpoint: Endpoint | None = None
+    model: Annotated[str, Field(min_length=1, max_length=160)] | None = None
+    credential_id: UUID | None = None
+    api_key_credential_id: UUID | None = None
+    is_local: StrictBool | None = None
+    vendor: Annotated[str, Field(min_length=1, max_length=40)] | None = None
+
+    @model_validator(mode="after")
+    def validate_target(self) -> "ModelConnectionTestRequest":
+        if (
+            self.protocol is not None
+            and self.provider is not None
+            and self.protocol != self.provider
+        ):
+            raise ValueError("Conflicting protocol and provider values")
+        if (
+            self.credential_id is not None
+            and self.api_key_credential_id is not None
+            and self.credential_id != self.api_key_credential_id
+        ):
+            raise ValueError("Conflicting credential_id and api_key_credential_id values")
+        if self.profile_id is None and not self.endpoint:
+            raise ValueError("Either profile_id or endpoint is required")
+        return self
+
+
+class ModelConnectionTestView(BaseModel):
+    ok: bool
+    status_code: int | None = None
+    latency_ms: int
+    message: str
+    resolved_endpoint: str
+
+
 class ModelSettings(Input):
     endpoint: Endpoint | None = None
     model: Annotated[str, Field(min_length=1, max_length=160)] | None = None

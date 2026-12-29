@@ -7,6 +7,7 @@ import { useAction } from '../async'
 import { canDiagnose, isMissingEvaluationDecision, isSnapshotRun, projectPath, runPath, stageKeys, terminal,
   type EvalRun, type GateEvidence, type GateHumanReview, type GateWaiver, type Project, type Run, type RunDetail, type RunStatus, type Stage, type TestSummary } from '../contracts'
 import { evalEngineChips, evaluationPath } from '../evaluation'
+import { formatFailureReason } from '../errorFormat'
 import { number, t, time } from '../i18n'
 import { useProjectContext } from '../projectContext'
 import { consumeFrame, readFrames } from '../sse'
@@ -24,7 +25,7 @@ const run = ref<Run>(), stages = ref<Stage[]>([]), report = ref<TestSummary | nu
 const gate = useAction(), junit = useAction(), evaluation = useAction(), adjudicate = useAction()
 const evidence = ref<GateEvidence>(), gateReview = ref<GateHumanReview | null>(null)
 const reviewError = ref<ApiError>()
-const reviewNote = ref(''), isAdmin = ref(false), currentBaselineId = ref<string | null>(null)
+const reviewNote = ref(''), isAdmin = ref(false), adminChecked = ref(false), currentBaselineId = ref<string | null>(null)
 const reportOpen = ref(false), reportText = ref('')
 const evalRuns = ref<EvalRun[]>()
 const evalRun = computed(() =>
@@ -32,6 +33,14 @@ const evalRun = computed(() =>
   ?? evalRuns.value?.find(item => item.origin !== 'MANUAL_IMPORT')
 )
 const evalRunEngineChips = computed(() => evalEngineChips(evalRun.value))
+const runFailureReason = computed(() => {
+  const raw = run.value?.failure_reason?.trim()
+  if (!raw) return null
+  const formatted = formatFailureReason(raw)
+  if (!formatted) return { text: raw, code: undefined as string | undefined }
+  const text = formatted.detail ? `${formatted.title}: ${formatted.detail}` : formatted.title
+  return { text, code: formatted.code }
+})
 const evalStage = computed(() => stages.value.find(stage => stage.stage_key === 'eval'))
 const evalSkippedByUpstream = computed(() =>
   Boolean(
@@ -87,8 +96,29 @@ const counts = ['passed', 'failed', 'skipped', 'errors', 'duration_ms'] as const
 const countLabels = ['Passed', 'Failed', 'Skipped', 'Errors', 'Duration (ms)']
 const cancelAccepted = ref(false)
 const diagnosticsOpen = ref(false)
-const allowedCancel = computed(() => run.value && !terminal.has(run.value.status) && !run.value.cancel_requested_at && !cancelAccepted.value)
-const allowedRetry = computed(() => Boolean((run.value?.commit_sha || run.value?.source_snapshot_id) && run.value && terminal.has(run.value.status)))
+const allowedCancel = computed(() => Boolean(
+  run.value
+  && !terminal.has(run.value.status)
+  && run.value.status !== 'GATE_EVALUATING'
+  && !run.value.cancel_requested_at
+  && !cancelAccepted.value,
+))
+const allowedRetry = computed(() => Boolean(
+  (run.value?.commit_sha || run.value?.source_snapshot_id)
+  && run.value
+  && terminal.has(run.value.status)
+  && run.value.trigger_type !== 'REMEDIATION',
+))
+const reviewEvalRunId = computed(() =>
+  gateReview.value?.eval_run_id ?? evalRun.value?.id ?? evidence.value?.decision.eval_run_id ?? null,
+)
+function isGateHumanReview(raw: unknown): raw is GateHumanReview {
+  if (!raw || typeof raw !== 'object') return false
+  const candidate = raw as Record<string, unknown>
+  return typeof candidate.id === 'string'
+    && typeof candidate.status === 'string'
+    && Array.isArray(candidate.trigger_reasons_json)
+}
 let refreshing: Promise<unknown> | undefined
 function refresh() {
   if (refreshing || controller.signal.aborted) return refreshing
@@ -98,25 +128,6 @@ function refresh() {
       run.value = response.run
       projectContext.setActive(response.run.project_id)
       stages.value = response.stages
-      if (response.run.status === 'GATE_EVALUATING' || gateReview.value) {
-        try {
-          gateReview.value = await api.json<GateHumanReview>(path + '/gate-review', { signal: controller.signal })
-          reviewError.value = undefined
-          if (gateReview.value.status === 'PENDING' && !isAdmin.value) {
-            const me = await api.json<{ role: string }>('/auth/me', { signal: controller.signal }).catch(() => null)
-            if (me) isAdmin.value = me.role.toLowerCase() === 'admin'
-          }
-        } catch (error) {
-          if (error instanceof ApiError && error.status === 404) {
-            gateReview.value = null
-            reviewError.value = undefined
-          } else {
-            reviewError.value = error instanceof ApiError
-              ? error
-              : new ApiError(0, 'ERROR', error instanceof Error ? error.message : String(error))
-          }
-        }
-      }
     }),
     tests.run(async () => {
       report.value = (await api.json<{ summary: TestSummary | null }>(path + '/tests', { signal: controller.signal })).summary
@@ -133,15 +144,38 @@ function refresh() {
       evalRuns.value = await api.all<EvalRun>('/eval-runs?' + new URLSearchParams({ pipeline_run_id: props.runId }), controller.signal)
     }),
   ]).then(async () => {
+    if (controller.signal.aborted || !run.value) return
+    const shouldLoadReview = run.value.status === 'GATE_EVALUATING'
+      || run.value.status === 'GATE_BLOCKED'
+      || run.value.status === 'WAIVED'
+      || Boolean(evidence.value)
+      || Boolean(gateReview.value)
+    if (shouldLoadReview) {
+      try {
+        const fetched = await api.json<unknown>(path + '/gate-review', { signal: controller.signal })
+        gateReview.value = isGateHumanReview(fetched) ? fetched : null
+        reviewError.value = undefined
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 404) {
+          gateReview.value = null
+          reviewError.value = undefined
+        } else {
+          reviewError.value = error instanceof ApiError
+            ? error
+            : new ApiError(0, 'ERROR', error instanceof Error ? error.message : String(error))
+        }
+      }
+    }
+    if (!adminChecked.value && (gateReview.value || evidence.value)) {
+      adminChecked.value = true
+      const me = await api.json<{ role?: string }>('/auth/me', { signal: controller.signal }).catch(() => null)
+      if (me && typeof me.role === 'string') isAdmin.value = me.role.toLowerCase() === 'admin'
+    }
     if (
       !controller.signal.aborted
       && evidence.value?.decision.error_classification === 'INCOMPATIBLE_BASELINE'
       && run.value?.project_id
     ) {
-      if (!isAdmin.value) {
-        const me = await api.json<{ role: string }>('/auth/me', { signal: controller.signal }).catch(() => null)
-        if (me) isAdmin.value = me.role.toLowerCase() === 'admin'
-      }
       const proj = await api.json<Project>(projectPath(run.value.project_id), { signal: controller.signal }).catch(() => null)
       if (proj) currentBaselineId.value = proj.baseline_eval_run_id ?? null
     }
@@ -283,7 +317,10 @@ function mutate(action: 'cancel' | 'retry') {
         method: 'POST', idempotencyKey: pending.key, body: action === 'cancel' ? { version_no: version } : {},
       })
     } catch (error) {
-      if (error instanceof ApiError && error.status >= 400 && error.status < 500) pending = undefined
+      if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
+        pending = undefined
+        if (error.status === 409) void refresh()
+      }
       throw error
     }
     pending = undefined
@@ -344,6 +381,20 @@ onBeforeUnmount(() => {
       <a v-if="evidence" href="#gate" class="nav-btn nav-btn--subtle nav-btn--sm">{{ t('Quality Gate Decision') }} · {{ t(evidence.decision.verdict) }}</a>
       <a v-if="canDiagnose(run.status)" href="#diagnostics" class="nav-btn nav-btn--subtle nav-btn--sm">{{ t('Failure Diagnostics') }}</a>
     </div>
+    <el-alert
+      v-if="runFailureReason"
+      type="error"
+      show-icon
+      :closable="false"
+      class="run-failure-alert"
+      data-testid="run-failure-reason"
+      :title="t('Run Failure Reason')"
+    >
+      <p class="run-failure-text">{{ runFailureReason.text }}</p>
+      <p v-if="runFailureReason.code" class="failure-meta">
+        <span>{{ t('Error Code') }}: <code>{{ runFailureReason.code }}</code></span>
+      </p>
+    </el-alert>
     <div class="execution">
       <section class="panel" v-loading="details.busy.value && !run">
         <div class="section-head"><h2>{{ t('Stage Execution Timeline') }}</h2></div>
@@ -409,9 +460,28 @@ onBeforeUnmount(() => {
       </div>
       <div class="badge-row">
         <el-tag v-for="reason in gateReview.trigger_reasons_json" :key="reason" size="small" effect="plain">{{ reason }}</el-tag>
-        <span class="meta">{{ time(gateReview.due_at) }}</span>
+        <span class="meta">{{ t('Due At') }}: {{ time(gateReview.due_at) }}</span>
+        <span v-if="gateReview.decided_by" class="meta">{{ t('Decided By') }}: {{ gateReview.decided_by }} ({{ time(gateReview.decided_at) }})</span>
+        <RouterLink v-if="reviewEvalRunId" :to="evaluationPath(reviewEvalRunId)" class="nav-btn nav-btn--subtle nav-btn--sm" data-testid="gate-review-eval-link">
+          {{ t('Open Evaluation') }}
+        </RouterLink>
       </div>
-      <p v-if="gateReview.decision_note" class="meta">{{ gateReview.decision_note }}</p>
+      <div v-if="gateReview.pending_cases_json?.length" class="pending-cases section-gap" data-testid="gate-review-pending-cases">
+        <h3>{{ t('Pending Cases') }} ({{ gateReview.pending_cases_json.length }})</h3>
+        <ul class="pending-case-list">
+          <li v-for="item in gateReview.pending_cases_json" :key="item.case_key">
+            <div class="badge-row">
+              <RouterLink v-if="reviewEvalRunId" :to="{ path: evaluationPath(reviewEvalRunId), query: { case_key: item.case_key } }">
+                <code>{{ item.case_key }}</code>
+              </RouterLink>
+              <code v-else>{{ item.case_key }}</code>
+              <el-tag v-if="item.derived_status" size="small" type="warning" effect="plain">{{ t(item.derived_status) }}</el-tag>
+              <el-tag v-for="r in item.reasons ?? []" :key="r" size="small" effect="plain">{{ t(r) }}</el-tag>
+            </div>
+          </li>
+        </ul>
+      </div>
+      <p v-if="gateReview.decision_note" class="meta section-gap">{{ gateReview.decision_note }}</p>
       <Failure :error="adjudicate.error.value" />
       <div v-if="gateReview.status === 'PENDING' && isAdmin" class="form-stack section-gap">
         <el-input v-model="reviewNote" :placeholder="t('Review Decision Note')" :aria-label="t('Review Decision Note')" />
@@ -420,10 +490,14 @@ onBeforeUnmount(() => {
           <el-button type="danger" :loading="adjudicate.busy.value" :disabled="!reviewNote.trim()" @click="submitReview('REJECT')">{{ t('Reject Gate Review') }}</el-button>
         </div>
       </div>
+      <p v-else-if="gateReview.status === 'PENDING'" class="meta section-gap" data-testid="gate-review-non-admin-note">
+        {{ t('Only workspace admins can adjudicate pending gate human reviews.') }}
+      </p>
     </section>
     <GateDecisionCard v-if="evidence" id="gate" :run-id="runId" :evidence="evidence"
       :project-id="run?.project_id" :eval-run-id="evalRun?.id ?? evidence.decision.eval_run_id ?? null"
       :eval-run-status="evalRun?.status ?? null" :is-admin="isAdmin" :current-baseline-id="currentBaselineId"
+      :run-status="run?.status ?? null" :trigger-type="run?.trigger_type ?? null" :gate-review-status="gateReview?.status ?? null"
       @waived="applyWaiver" @baseline-updated="currentBaselineId = $event" />
     <section v-if="run && canDiagnose(run.status)" id="diagnostics" class="panel">
       <div class="section-head"><h2>{{ t('Failure Diagnostics') }}</h2>
@@ -436,7 +510,7 @@ onBeforeUnmount(() => {
     </section>
     <el-drawer v-model="reportOpen" :title="t('View Sanitized JUnit Report')" size="min(760px, 94vw)">
       <Failure :error="junit.error.value" />
-      <div v-loading="junit.busy.value"><pre class="code-block">{{ reportText || '—' }}</pre></div>
+      <div v-loading="junit.busy.value && !reportText"><pre class="code-block">{{ reportText || '—' }}</pre></div>
     </el-drawer>
   </section>
 </template>
@@ -457,8 +531,11 @@ h1 code { font-weight: 500; color: var(--muted); font-size: .8em; }
   font-weight: 550;
 }
 .run-meta a { font-size: 13px; font-weight: 550; }
+.run-failure-alert { margin-block: 4px; }
+.run-failure-text { margin: 0; font-size: 13px; line-height: 1.5; word-break: break-word; }
 .execution { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
-.timeline { list-style: none; padding: 0; margin: 0; max-height: 45vh; overflow-y: auto; }
+.execution h2 { display: inline-flex; align-items: center; gap: 8px; }
+.timeline { list-style: none; padding: 0; margin: 0; max-height: 45vh; overflow-y: auto; scrollbar-width: thin; font-variant-numeric: tabular-nums; }
 .timeline li {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -473,6 +550,8 @@ h1 code { font-weight: 500; color: var(--muted); font-size: .8em; }
 .timeline .meta { font-size: 12px; grid-column: 1 / -1; }
 .execution .code-block { min-height: 190px; max-height: 45vh; }
 .execution .toolbar { gap: 8px; }
+.pending-cases h3 { margin: 0 0 8px; font-size: 13.5px; }
+.pending-case-list { margin: 0; padding-inline-start: 18px; display: grid; gap: 6px; }
 #gate, #diagnostics { scroll-margin-top: 84px; }
 @media (width >= 1140px) {
   .execution { grid-template-columns: minmax(305px, 34%) minmax(0, 1fr); }

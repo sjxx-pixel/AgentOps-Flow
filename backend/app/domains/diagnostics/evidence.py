@@ -202,6 +202,94 @@ def selected_eval_runs(
     return evals
 
 
+def _decision_rule_sources(
+    db: Session,
+    ctx: AccessContext,
+    decision: QualityGateDecision,
+) -> tuple[dict[str, str], bool]:
+    policy = db.scalar(
+        scoped(ctx, QualityGatePolicy).where(
+            QualityGatePolicy.id == decision.policy_id
+        )
+    )
+    sources = (
+        {rule["id"]: rule["source"] for rule in policy.rules_json} if policy else {}
+    )
+    has_failed_eval_rule = False
+    for result in decision.rule_results_json:
+        if result.get("outcome") not in {"FAIL", "ERROR", "WARNING"}:
+            continue
+        source = sources.get(result.get("id"))
+        if source in EVAL_RULE_SOURCES and (
+            result.get("outcome") == "FAIL"
+            or (
+                result.get("outcome") == "ERROR"
+                and (result.get("reason") or decision.error_classification)
+                != "MISSING_REPORT"
+            )
+        ):
+            has_failed_eval_rule = True
+            break
+    return sources, has_failed_eval_rule
+
+
+def peek_diagnostic_tier(
+    db: Session,
+    ctx: AccessContext,
+    run: PipelineRun,
+    eval_id: str | None,
+) -> str:
+    """Determine FAST vs DEEP routing tier from DB facts without decrypting workspace secrets."""
+    if run.status == "GATE_BLOCKED":
+        return "DEEP"
+    eval_stage_failed = (
+        db.scalar(
+            scoped(ctx, StageExecution)
+            .where(
+                StageExecution.pipeline_run_id == run.id,
+                StageExecution.stage_key == "eval",
+                StageExecution.status.in_(FAILED),
+            )
+            .limit(1)
+        )
+        is not None
+    )
+    if eval_stage_failed:
+        return "DEEP"
+    decision = db.scalar(
+        scoped(ctx, QualityGateDecision).where(
+            QualityGateDecision.pipeline_run_id == run.id
+        )
+    )
+    if decision is not None:
+        _, has_failed_eval_rule = _decision_rule_sources(db, ctx, decision)
+        if has_failed_eval_rule:
+            return "DEEP"
+    evals = selected_eval_runs(db, ctx, run, eval_id, decision)
+    effective_status = func.coalesce(EvalCaseResult.derived_status, EvalCaseResult.status)
+    critical_failed = (
+        db.scalar(
+            select(EvalCaseResult.id)
+            .join(
+                EvalCase,
+                and_(
+                    EvalCase.workspace_id == EvalCaseResult.workspace_id,
+                    EvalCase.id == EvalCaseResult.case_id,
+                ),
+            )
+            .where(
+                EvalCaseResult.workspace_id == ctx.workspace_id,
+                EvalCaseResult.eval_run_id.in_(evals.with_only_columns(EvalRun.id)),
+                EvalCase.is_critical.is_(True),
+                effective_status == "FAIL",
+            )
+            .limit(1)
+        )
+        is not None
+    )
+    return "DEEP" if critical_failed else "FAST"
+
+
 def collect_records(
     db: Session,
     ctx: AccessContext,
@@ -256,31 +344,14 @@ def collect_records(
     rule_sources: set[str] = set()
     gate = None
     if decision:
-        policy = db.scalar(
-            scoped(ctx, QualityGatePolicy).where(
-                QualityGatePolicy.id == decision.policy_id
-            )
-        )
-        sources = (
-            {rule["id"]: rule["source"] for rule in policy.rules_json} if policy else {}
-        )
+        sources, has_failed_eval_rule = _decision_rule_sources(db, ctx, decision)
         failures: list[JsonObject] = []
-        has_failed_eval_rule = False
         for result in decision.rule_results_json:
             if result.get("outcome") not in {"FAIL", "ERROR", "WARNING"}:
                 continue
             source = sources.get(result.get("id"))
             if source:
                 rule_sources.add(source)
-            if source in EVAL_RULE_SOURCES and (
-                result.get("outcome") == "FAIL"
-                or (
-                    result.get("outcome") == "ERROR"
-                    and (result.get("reason") or decision.error_classification)
-                    != "MISSING_REPORT"
-                )
-            ):
-                has_failed_eval_rule = True
             if len(failures) < 40:
                 failures.append(
                     {

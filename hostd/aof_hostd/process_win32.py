@@ -13,6 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 from .log_buffer import PipeCollector
+from .network_addrs import is_ipv6_address, normalize_bind_address
 from .process import ManagedProcessIdentity, launch
 from .win32_ports import (
     inspect_port_owner as _win32_inspect_port_owner,
@@ -147,25 +148,23 @@ class Win32ProcessManager:
             raise NotImplementedError("Win32ProcessManager requires Windows")
         self.owned = {}
         self._collectors: OrderedDict[ManagedProcessIdentity, PipeCollector] = OrderedDict()
+        self._exit_codes: OrderedDict[ManagedProcessIdentity, int] = OrderedDict()
 
     def check_port_available(self, bind_address: str, port: int) -> bool:
-        if (
-            bind_address not in {"127.0.0.1", "::1"}
-            or type(port) is not int
-            or not 1 <= port <= 65535
-        ):
+        normalized = normalize_bind_address(bind_address)
+        if normalized is None or type(port) is not int or not 1 <= port <= 65535:
             return False
-        listeners = _win32_list_tcp_listeners(bind_address)
+        listeners = _win32_list_tcp_listeners(normalized)
         if listeners is not None and any(
             listen_port == port for listen_port, _pid in listeners
         ):
             return False
         with socket.socket(
-            socket.AF_INET6 if bind_address == "::1" else socket.AF_INET
+            socket.AF_INET6 if is_ipv6_address(normalized) else socket.AF_INET
         ) as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             try:
-                sock.bind((bind_address, port))
+                sock.bind((normalized, port))
                 return True
             except OSError:
                 return False
@@ -220,6 +219,7 @@ class Win32ProcessManager:
             code = w.DWORD()
             _check(exit_code(process, code))
             if code.value != STILL_ACTIVE:
+                self._record_exit_code(identity, int(code.value))
                 return "EXITED"
             if not re.fullmatch(r"Local\\aof-[0-9a-f]{32}", identity.job_name):
                 return "UNKNOWN"
@@ -301,7 +301,16 @@ class Win32ProcessManager:
         if collector is not None:
             collector.buffer.ack(high_seq, dropped_lines, dropped_bytes)
 
+    def _record_exit_code(self, identity: ManagedProcessIdentity, code: int) -> None:
+        self._exit_codes[identity] = code
+        while len(self._exit_codes) > MAX_RETAINED_BUFFERS:
+            self._exit_codes.popitem(last=False)
+
+    def last_exit_code(self, identity: ManagedProcessIdentity) -> int | None:
+        return self._exit_codes.get(identity)
+
     def discard_logs(self, identity: ManagedProcessIdentity) -> None:
         collector = self._collectors.pop(identity, None)
+        self._exit_codes.pop(identity, None)
         if collector is not None:
             collector.join(timeout=0.1)

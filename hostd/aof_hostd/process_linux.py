@@ -25,6 +25,7 @@ from .linux_ports import (
     process_started_at_iso as _linux_process_started_at_iso,
 )
 from .log_buffer import PipeCollector
+from .network_addrs import is_ipv6_address, normalize_bind_address
 from .process import ManagedProcessIdentity, launch
 
 PGID_NAME_RE = re.compile(r"^pgid:([1-9][0-9]*)$")
@@ -107,15 +108,13 @@ class LinuxProcessManager:
             raise NotImplementedError("LinuxProcessManager requires Linux")
         self.owned: dict[ManagedProcessIdentity, _OwnedLinuxProcess] = {}
         self._collectors: OrderedDict[ManagedProcessIdentity, PipeCollector] = OrderedDict()
+        self._exit_codes: OrderedDict[ManagedProcessIdentity, int] = OrderedDict()
 
     def check_port_available(self, bind_address: str, port: int) -> bool:
-        if (
-            bind_address not in {"127.0.0.1", "::1"}
-            or type(port) is not int
-            or not 1 <= port <= 65535
-        ):
+        normalized = normalize_bind_address(bind_address)
+        if normalized is None or type(port) is not int or not 1 <= port <= 65535:
             return False
-        family = socket.AF_INET6 if bind_address == "::1" else socket.AF_INET
+        family = socket.AF_INET6 if is_ipv6_address(normalized) else socket.AF_INET
         with socket.socket(family, socket.SOCK_STREAM) as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             if family == socket.AF_INET6 and hasattr(socket, "IPV6_V6ONLY"):
@@ -124,7 +123,7 @@ class LinuxProcessManager:
                 except OSError:
                     pass
             try:
-                sock.bind((bind_address, port))
+                sock.bind((normalized, port))
                 return True
             except OSError:
                 return False
@@ -199,6 +198,14 @@ class LinuxProcessManager:
             return "UNKNOWN", None, None
         return "RUNNING", pgid, cg_dir
 
+    def _record_exit_code(self, identity: ManagedProcessIdentity, code: int) -> None:
+        self._exit_codes[identity] = code
+        while len(self._exit_codes) > MAX_RETAINED_BUFFERS:
+            self._exit_codes.popitem(last=False)
+
+    def last_exit_code(self, identity: ManagedProcessIdentity) -> int | None:
+        return self._exit_codes.get(identity)
+
     def _cleanup_owned(self, identity: ManagedProcessIdentity, cg_dir: Path | None) -> None:
         owned = self.owned.pop(identity, None)
         if owned is not None:
@@ -206,6 +213,8 @@ class LinuxProcessManager:
                 owned.proc.wait(timeout=0.5)
             except subprocess.TimeoutExpired:
                 pass
+            if owned.proc.returncode is not None:
+                self._record_exit_code(identity, int(owned.proc.returncode))
             owned.collector.join(timeout=0.3)
             if cg_dir is None:
                 cg_dir = owned.cgroup_dir
@@ -350,5 +359,6 @@ class LinuxProcessManager:
 
     def discard_logs(self, identity: ManagedProcessIdentity) -> None:
         collector = self._collectors.pop(identity, None)
+        self._exit_codes.pop(identity, None)
         if collector is not None:
             collector.join(timeout=0.1)

@@ -154,7 +154,14 @@ class PipelineBlueprints:
             self._check_revision(ctx, project_id, expected)
         existing = data.existing_jenkinsfile_mode == "EXISTING"
         self._validate_eval_stages(ctx, project_id, data, existing=existing)
-        stack = stack_profile(project).effective.model_dump()
+        profile = stack_profile(project)
+        stack = profile.effective.model_dump()
+        detected_paths = (
+            tuple(item.path for item in profile.detected.evidence)
+            if profile.detected is not None
+            else ()
+        )
+        stack_detected = profile.detected is not None
         version = project.version_no
         source_mode = require_source_binding(project)
         resolved_snap_id: str | None = None
@@ -226,6 +233,8 @@ class PipelineBlueprints:
             commit_sha=sha,
             existing_jenkinsfile=jenkinsfile.content,
             source_snapshot_id=resolved_snap_id if existing else None,
+            detected_paths=detected_paths,
+            stack_detected=stack_detected,
         )
         result = self.generator.render(ctx, spec)
         return BlueprintPreview(

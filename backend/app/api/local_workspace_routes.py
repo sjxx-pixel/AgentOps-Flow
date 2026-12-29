@@ -214,6 +214,58 @@ def binding(id: UUID, ctx: Context, service: Service) -> s.LocalProjectBindingVi
     )
 
 
+@router.patch("/bindings/{id}/evidence")
+def update_binding_evidence(
+    id: UUID,
+    data: s.LocalBindingEvidenceUpdate,
+    ctx: Context,
+    service: Service,
+) -> s.LocalProjectBindingView:
+    return service.update_binding_evidence(ctx, str(id), data)
+
+
+@router.patch("/bindings/{id}/compose-deps-config")
+def update_compose_deps_config(
+    id: UUID,
+    data: s.LocalBindingComposeDepsConfigUpdate,
+    ctx: Context,
+    service: Service,
+) -> s.LocalProjectBindingView:
+    return service.update_compose_deps_config(ctx, str(id), data)
+
+
+@router.post("/bindings/{id}/compose-deps/inspect", status_code=202)
+def inspect_compose_deps(
+    id: UUID,
+    ctx: Context,
+    service: Service,
+    data: s.ComposeDepsInspectInput | None = None,
+) -> s.HostCommandView:
+    return service.inspect_compose_deps(ctx, str(id), data)
+
+
+@router.post("/bindings/{id}/compose-deps/start", status_code=202)
+def start_compose_deps(
+    id: UUID,
+    ctx: Context,
+    service: Service,
+    key: Key = "",
+    data: s.ComposeDepsActionInput | None = None,
+) -> s.HostCommandView:
+    return service.start_compose_deps(ctx, str(id), key, data)
+
+
+@router.post("/bindings/{id}/compose-deps/stop", status_code=202)
+def stop_compose_deps(
+    id: UUID,
+    ctx: Context,
+    service: Service,
+    key: Key = "",
+    data: s.ComposeDepsActionInput | None = None,
+) -> s.HostCommandView:
+    return service.stop_compose_deps(ctx, str(id), key, data)
+
+
 @router.post("/bindings/{id}/services", status_code=201)
 def create_service(
     id: UUID, data: s.DevelopmentServiceCreate, ctx: Context, service: Service
@@ -280,6 +332,16 @@ def stop(
     id: UUID, ctx: Context, service: Service, key: Key = ""
 ) -> s.DevelopmentRuntimeView:
     return service.stop_runtime(ctx, str(id), key)
+
+
+@router.post("/runtimes/{id}/force-release")
+def force_release_runtime(
+    id: UUID,
+    data: s.ForceReleaseRuntimeInput,
+    ctx: Context,
+    service: Service,
+) -> s.DevelopmentRuntimeView:
+    return service.force_release_runtime(ctx, str(id), data)
 
 
 @router.get("/runtimes/{id}")

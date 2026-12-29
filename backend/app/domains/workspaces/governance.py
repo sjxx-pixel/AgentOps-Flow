@@ -6,12 +6,15 @@ from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 from threading import Lock
-from typing import Literal
+import time
+from typing import Any, Literal
 from uuid import UUID
 from cryptography.exceptions import InvalidTag
+import httpx
 from pydantic import SecretBytes
 from sqlalchemy import or_, select, func
 from sqlalchemy.orm import Session
+from app.adapters.git.remote import PinnedGitTransport
 from app.adapters.observability.langfuse import (
     LANGFUSE_CREDENTIAL_KIND,
     parse_langfuse_credential,
@@ -21,11 +24,12 @@ from app.core.config import Settings
 from app.core.context import AccessContext
 from app.core.errors import ServiceError, forbidden, missing
 from app.core.eval_policy import is_local_endpoint
-from app.core.redaction import TOKENS, StreamingRedactor
+from app.core.redaction import MASK, TOKENS, Redactor, StreamingRedactor
 from app.core.security_guards import (
     GitNetworkPolicy,
     extract_endpoint_host_port,
     jail_path,
+    resolve_endpoint,
     validate_ca_bundle_pem,
     validate_git_ssh_private_key,
     validate_outbound_url,
@@ -39,6 +43,8 @@ from app.schemas.governance import (
     NewCredential,
     Rotation,
     JenkinsSettings,
+    ModelConnectionTestRequest,
+    ModelConnectionTestView,
     ModelSettings,
     ObservabilityConnectionView,
     ObservabilitySettings,
@@ -305,6 +311,116 @@ def retire_credential(root: Path, workspace_id: str, record: Credential):
             tmp.flush()
             os.fsync(tmp.fileno())
         Path(tmp.name).replace(path)
+
+
+_MODEL_PROBE_CONNECT_TIMEOUT_S = 5.0
+_MODEL_PROBE_READ_TIMEOUT_S = 8.0
+_MODEL_PROBE_MAX_BYTES = 64 * 1024
+_GEMINI_MODEL_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
+
+
+def _scrub_probe_text(text: str, redactor: Redactor, token: str | None) -> str:
+    cleaned = redactor.redact(text)
+    if token:
+        cleaned = cleaned.replace(token, MASK)
+    return cleaned
+
+
+def _build_model_probe_request(
+    protocol: str,
+    endpoint: str,
+    model: str | None,
+    token: str | None,
+) -> tuple[httpx.URL, dict[str, str]]:
+    parsed = httpx.URL(endpoint.rstrip("/"))
+    path = parsed.path.rstrip("/")
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if protocol == "anthropic_messages":
+        if path.endswith("/messages"):
+            probe_path = path[: -len("/messages")] + "/models"
+        elif path.endswith("/models"):
+            probe_path = path
+        elif path.endswith("/v1"):
+            probe_path = path + "/models"
+        else:
+            probe_path = path + "/v1/models"
+        headers["anthropic-version"] = "2023-06-01"
+        if token:
+            headers["x-api-key"] = token
+    elif protocol == "gemini_generate_content":
+        if path.endswith(":generateContent"):
+            idx = path.rfind("/models/")
+            path = path[:idx] if idx >= 0 else "/v1beta"
+        clean_model = model.strip() if isinstance(model, str) else ""
+        base_models = path if path.endswith("/models") else (path or "/v1beta") + "/models"
+        if clean_model and _GEMINI_MODEL_RE.fullmatch(clean_model):
+            probe_path = f"{base_models}/{clean_model}"
+        else:
+            probe_path = base_models
+        if token:
+            headers["x-goog-api-key"] = token
+    else:
+        if path.endswith("/chat/completions"):
+            probe_path = path[: -len("/chat/completions")] + "/models"
+        elif path.endswith("/models"):
+            probe_path = path
+        else:
+            probe_path = (path or "/v1") + "/models"
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+    return parsed.copy_with(path=probe_path, query=None, fragment=None), headers
+
+
+def _extract_probe_error_hint(
+    body: bytes, redactor: Redactor, token: str | None
+) -> str | None:
+    try:
+        parsed = json.loads(body.decode("utf-8", errors="replace"))
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    err = parsed.get("error")
+    msg: Any = err.get("message") if isinstance(err, dict) else (err or parsed.get("message"))
+    if isinstance(msg, str) and msg.strip():
+        cleaned = _scrub_probe_text(msg.strip(), redactor, token)
+        return cleaned[:160]
+    return None
+
+
+def _evaluate_probe_response(
+    status_code: int,
+    body: bytes,
+    model: str | None,
+    redactor: Redactor,
+    token: str | None,
+) -> tuple[bool, str]:
+    if 200 <= status_code < 300:
+        clean_model = model.strip() if isinstance(model, str) else ""
+        if clean_model:
+            try:
+                parsed = json.loads(body.decode("utf-8", errors="replace"))
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                entries = parsed.get("data") if isinstance(parsed.get("data"), list) else parsed.get("models")
+                if isinstance(entries, list):
+                    ids = {
+                        str(item.get("id") or item.get("name") or "")
+                        for item in entries
+                        if isinstance(item, dict)
+                    }
+                    if clean_model in ids or f"models/{clean_model}" in ids:
+                        return True, f"Connected (HTTP {status_code}; model available)"
+                elif parsed.get("name") in (clean_model, f"models/{clean_model}"):
+                    return True, f"Connected (HTTP {status_code}; model available)"
+        return True, f"Connected (HTTP {status_code})"
+    if status_code in (401, 403):
+        return False, f"Authentication failed (HTTP {status_code})"
+    hint = _extract_probe_error_hint(body, redactor, token)
+    if hint:
+        return False, f"Endpoint returned HTTP {status_code}: {hint}"
+    return False, f"Endpoint returned HTTP {status_code}"
 
 
 class Governance:
@@ -633,4 +749,168 @@ class Governance:
             provider=current.provider,
             checked_at=utcnow(),
             detail=status.detail,
+        )
+
+    def _resolve_model_test_target(
+        self,
+        workspace: Workspace,
+        data: ModelConnectionTestRequest,
+    ) -> tuple[str, str, str | None, UUID | None, bool]:
+        saved_settings = ModelSettings.model_validate(workspace.model_settings_json or {})
+        if data.profile_id is not None:
+            saved = saved_settings.by_id.get(data.profile_id)
+            if saved is None:
+                raise missing()
+            protocol = data.protocol or data.provider or saved.protocol
+            endpoint = data.endpoint if data.endpoint is not None else saved.endpoint
+            model = data.model if data.model is not None else saved.model
+            is_local = data.is_local if data.is_local is not None else bool(saved.is_local)
+            if (
+                "credential_id" in data.model_fields_set
+                or "api_key_credential_id" in data.model_fields_set
+            ):
+                cred_id = data.credential_id or data.api_key_credential_id
+            else:
+                cred_id = saved.credential_id
+            return protocol, endpoint, model, cred_id, is_local
+        assert data.endpoint is not None
+        protocol = data.protocol or data.provider or "openai_compatible"
+        cred_id = data.credential_id or data.api_key_credential_id
+        is_local = bool(data.is_local) if data.is_local is not None else False
+        return protocol, data.endpoint, data.model, cred_id, is_local
+
+    def _open_model_test_token(
+        self, ctx: AccessContext, credential_id: UUID | None
+    ) -> str | None:
+        if credential_id is None:
+            return None
+        record = self._credential(ctx, str(credential_id))
+        if record.kind not in MODEL_CREDENTIAL_KINDS:
+            raise ServiceError(422, "VALIDATION_ERROR", "Incompatible credential kind")
+        try:
+            token = (
+                self.secrets.open(
+                    ctx,
+                    record.id,
+                    SealedSecret(record.ciphertext, record.key_version),
+                )
+                .get_secret_value()
+                .decode("ascii")
+            )
+        except (InvalidTag, ValueError):
+            raise ServiceError(
+                422, "VALIDATION_ERROR", "Model credential secret is invalid"
+            ) from None
+        if not token or any(not 33 <= ord(ch) <= 126 for ch in token):
+            raise ServiceError(
+                422, "VALIDATION_ERROR", "Model credential secret is invalid"
+            )
+        return token
+
+    def test_model_connection(
+        self,
+        ctx: AccessContext,
+        data: ModelConnectionTestRequest,
+        *,
+        transport: httpx.BaseTransport | None = None,
+    ) -> ModelConnectionTestView:
+        self._admin(ctx)
+        workspace = self.db.scalars(
+            select(Workspace).where(Workspace.id == ctx.workspace_id)
+        ).one()
+        protocol, endpoint, model, cred_id, is_local = self._resolve_model_test_target(
+            workspace, data
+        )
+        if is_local and not is_local_endpoint(endpoint):
+            raise ServiceError(
+                422,
+                "VALIDATION_ERROR",
+                "Local model profile requires a loopback or private LAN endpoint",
+            )
+        started = time.perf_counter()
+        address: str | None = None
+        dns_unresolved = False
+        try:
+            address = resolve_endpoint(
+                endpoint,
+                allow_operator_local=True,
+                model_endpoint=not is_local,
+            )
+        except ValueError as exc:
+            if str(exc) == "Unresolvable endpoint":
+                dns_unresolved = True
+            else:
+                raise ServiceError(
+                    422, "VALIDATION_ERROR", "Invalid or disallowed model endpoint"
+                ) from None
+
+        token = self._open_model_test_token(ctx, cred_id)
+        redactor = Redactor([token] if token else ())
+        probe_url, headers = _build_model_probe_request(protocol, endpoint, model, token)
+        resolved_endpoint = _scrub_probe_text(str(probe_url), redactor, token)
+        # Close short DB transaction before outbound network probe (AGENTS.md §5).
+        self.db.commit()
+
+        ok = False
+        status_code: int | None = None
+        message = ""
+        if dns_unresolved:
+            message = "Could not resolve endpoint hostname"
+        else:
+            assert address is not None
+            timeout = httpx.Timeout(
+                connect=_MODEL_PROBE_CONNECT_TIMEOUT_S,
+                read=_MODEL_PROBE_READ_TIMEOUT_S,
+                write=_MODEL_PROBE_CONNECT_TIMEOUT_S,
+                pool=_MODEL_PROBE_CONNECT_TIMEOUT_S,
+            )
+            try:
+                with (
+                    httpx.Client(
+                        transport=transport or PinnedGitTransport(address),
+                        timeout=timeout,
+                        follow_redirects=False,
+                        trust_env=False,
+                    ) as client,
+                    client.stream("GET", probe_url, headers=headers) as response,
+                ):
+                    status_code = response.status_code
+                    body = bytearray()
+                    for chunk in response.iter_bytes(chunk_size=4096):
+                        remaining = _MODEL_PROBE_MAX_BYTES - len(body)
+                        if remaining <= 0:
+                            break
+                        body.extend(chunk[:remaining])
+                ok, message = _evaluate_probe_response(
+                    status_code, bytes(body), model, redactor, token
+                )
+            except httpx.TimeoutException:
+                message = "Connection timed out"
+            except (httpx.HTTPError, OSError) as exc:
+                message = _scrub_probe_text(
+                    f"Connection failed ({type(exc).__name__})", redactor, token
+                )
+
+        latency_ms = max(0, int((time.perf_counter() - started) * 1000))
+        append(
+            self.db,
+            ctx,
+            "POST /settings/models/test",
+            "workspace",
+            ctx.workspace_id,
+            {
+                "ok": ok,
+                "status_code": status_code,
+                "protocol": protocol,
+                "is_local": is_local,
+                "profile_id": data.profile_id,
+            },
+        )
+        self.db.commit()
+        return ModelConnectionTestView(
+            ok=ok,
+            status_code=status_code,
+            latency_ms=latency_ms,
+            message=message,
+            resolved_endpoint=resolved_endpoint,
         )

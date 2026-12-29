@@ -390,6 +390,7 @@ function openCi() {
   border: 1px solid var(--border);
   background: var(--surface);
   min-width: 0;
+  transition: border-color .18s var(--ease), background-color .18s var(--ease), box-shadow .18s var(--ease);
 }
 
 .step-card.step--done {

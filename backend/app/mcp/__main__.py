@@ -62,7 +62,7 @@ def _wake_desktop_background(
     *,
     desktop_exe: Path | None,
     stderr: TextIO,
-    wait_seconds: float = 15.0,
+    wait_seconds: float = 60.0,
     launcher: Callable[[Path], Any] | None = None,
 ) -> bool:
     if desktop_exe is None:

@@ -2800,6 +2800,12 @@ def edit_candidate(
         raise conflict("Version mismatch")
     if row.published_dataset_version_id is not None:
         raise conflict("Published candidates are immutable; create a new draft instead")
+    if row.approval_status == "SUPERSEDED":
+        raise ServiceError(
+            409,
+            "CANDIDATE_SUPERSEDED",
+            "Superseded candidates are immutable; create a new draft instead",
+        )
 
     case_dict = data.case.model_dump()
     if is_assertion_envelope(case_dict["expected_output_json"]):
@@ -2953,6 +2959,18 @@ def review_candidate(
     row = one(
         db, scoped(ctx, EvaluationCandidate).where(EvaluationCandidate.id == candidate_id)
     )
+    if row.published_dataset_version_id is not None:
+        raise ServiceError(
+            409,
+            "CANDIDATE_ALREADY_PUBLISHED",
+            "Published candidates are immutable and cannot be reviewed again",
+        )
+    if row.approval_status == "SUPERSEDED":
+        raise ServiceError(
+            409,
+            "CANDIDATE_SUPERSEDED",
+            "Superseded candidates are immutable and cannot be reviewed",
+        )
     if row.version_no != data.version_no:
         raise conflict("Version mismatch")
     recomputed = candidate_content_sha256(row.case_json, row.provenance_json)

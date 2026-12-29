@@ -161,5 +161,5 @@ function submitPassword() {
 .pref-row > div { flex: 1 1 260px; min-width: 0; }
 .pref-warn { font-size: 12.5px; color: var(--warning); background: var(--warning-bg); padding: 8px 10px; border-radius: 7px; }
 .password-form { max-width: 460px; }
-.callout { padding: 12px 14px; border-radius: 10px; background: var(--el-color-success-light-9, rgba(47, 133, 90, 0.12)); border: 1px solid var(--el-color-success-light-5, rgba(47, 133, 90, 0.25)); color: var(--el-color-success-dark-2, #2f855a); font-size: 13px; }
+.callout { padding: 12px 14px; border-radius: 10px; background: var(--success-bg); border: 1px solid color-mix(in srgb, var(--success) 32%, transparent); color: var(--success); font-size: 13px; }
 </style>

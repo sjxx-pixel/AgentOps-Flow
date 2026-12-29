@@ -2,10 +2,12 @@
 import { ElTable, ElTableColumn } from 'element-plus'
 import { ArrowLeft, ArrowRightLeft, ExternalLink, ListChecks } from 'lucide-vue-next'
 import { computed, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { useApi } from '../api'
 import { useAction } from '../async'
-import { caseStatuses, reviewStatuses, runPath, type CaseResult, type Dataset, type EngineCaseResult, type EvalCaseRow, type EvalRun, type MetricStats, type Page, type TrialStats } from '../contracts'
+import { caseFilterStatuses, reviewStatuses, runPath, type CaseResult, type Dataset, type EngineCaseResult, type EvalCaseRow, type EvalRun, type MetricStats, type Page, type TrialStats } from '../contracts'
 import { caseCanBePromoted, datasetPath, evalEngineChips, evalRunPath, evaluationPath, metricSummary, safeExternalUrl, useLatest } from '../evaluation'
+import { formatFailureReason } from '../errorFormat'
 import { number, t } from '../i18n'
 import { projectSectionPath } from '../navigation'
 import { useProjectContext } from '../projectContext'
@@ -19,15 +21,17 @@ const TrialStatsColumn = ElTableColumn<MetricStats & { metric: string }>
 
 const props = defineProps<{ id: string }>()
 const api = useApi(), path = evalRunPath(props.id)
+const route = useRoute()
 const projectContext = useProjectContext()
 const run = useLatest(() => path, (url, signal) => api.json<EvalRun>(url, { signal }))
 watch(run.data, value => {
   if (value?.project_id) projectContext.setActive(value.project_id)
 })
-const filter = ref(''), page = ref(1), pageSize = 20
-const cases = useLatest(() => [filter.value, page.value] as const, ([status, current], signal) => {
+const filter = ref(''), reviewFilter = ref(''), page = ref(1), pageSize = 20
+const cases = useLatest(() => [filter.value, reviewFilter.value, page.value] as const, ([status, reviewStatus, current], signal) => {
   const query = new URLSearchParams({ page: String(current), page_size: String(pageSize) })
   if (status) query.set('status', status)
+  if (reviewStatus) query.set('review_status', reviewStatus)
   return api.json<Page<EvalCaseRow>>(path + '/cases?' + query, { signal })
 }, { keepPrevious: true })
 const review = useAction(), staging = useAction()
@@ -37,6 +41,36 @@ const stageDialog = ref(false), dataset = ref(''), stagedNotice = ref('')
 const rows = computed(() => (cases.data.value?.items ?? []).map(row => ({
   ...row, result: reviewed.value[row.result.id] ?? row.result,
 })))
+const activeDetail = computed(() => {
+  if (!detail.value) return undefined
+  return {
+    ...detail.value,
+    result: reviewed.value[detail.value.result.id] ?? detail.value.result,
+  }
+})
+const autoOpenedCaseKey = ref('')
+watch(rows, list => {
+  const targetKey = typeof route?.query?.case_key === 'string' ? route.query.case_key : ''
+  if (!targetKey || autoOpenedCaseKey.value === targetKey) return
+  const matched = list.find(item => item.case_key === targetKey)
+  if (matched) {
+    detail.value = matched
+    autoOpenedCaseKey.value = targetKey
+  }
+})
+const trustTagType = (level?: EvalRun['trust_level']) =>
+  level === 'ATTESTED' ? 'success' : level === 'OBSERVED' ? 'primary' : level === 'SELF_REPORTED' ? 'warning' : 'info'
+const integrityTagType = (status?: EvalRun['integrity_status']) =>
+  status === 'VERIFIED' ? 'success' : status === 'FAILED' ? 'danger' : 'info'
+function formatPayload(value: unknown): string {
+  if (value === undefined || value === null) return '—'
+  if (typeof value === 'string') return value
+  try {
+    return JSON.stringify(value, null, 2)
+  } catch {
+    return String(value)
+  }
+}
 const runEngineChips = computed(() => evalEngineChips(run.data.value))
 const detailTraceUrl = computed(() => safeExternalUrl(detail.value?.result.external_trace_url))
 const datasets = useLatest(() => stageDialog.value ? run.data.value?.project_id : undefined,
@@ -171,7 +205,7 @@ function stageAsCandidates() {
       </div>
     </div>
     <Failure :error="run.error.value" />
-    <section v-loading="run.busy.value" class="panel">
+    <section v-loading="run.busy.value && !run.data.value" class="panel">
       <div class="section-head">
         <h2>{{ t('Aggregate Metrics') }}</h2>
         <div v-if="run.data.value" class="badge-row">
@@ -186,6 +220,21 @@ function stageAsCandidates() {
         </div>
       </div>
       <template v-if="run.data.value">
+        <div
+          v-if="run.data.value.trust_level || run.data.value.integrity_status || run.data.value.origin"
+          class="badge-row engine-chips"
+          data-testid="eval-provenance-badges"
+        >
+          <el-tag v-if="run.data.value.trust_level" size="small" :type="trustTagType(run.data.value.trust_level)" effect="plain">
+            {{ t('Trust Level') }}: {{ t(run.data.value.trust_level) }}
+          </el-tag>
+          <el-tag v-if="run.data.value.integrity_status" size="small" :type="integrityTagType(run.data.value.integrity_status)" effect="plain">
+            {{ t('Integrity') }}: {{ t(run.data.value.integrity_status) }}
+          </el-tag>
+          <el-tag v-if="run.data.value.origin" size="small" type="info" effect="plain">
+            {{ t('Origin') }}: {{ t(run.data.value.origin) }}
+          </el-tag>
+        </div>
         <div v-if="runEngineChips.length" class="badge-row engine-chips" data-testid="eval-engine-chips">
           <span class="meta">{{ t('Evaluation Engines') }}</span>
           <el-tag
@@ -198,7 +247,12 @@ function stageAsCandidates() {
             {{ chip.label }}<template v-if="chip.versionSource === 'user_override'"> · {{ t('override') }}</template>
           </el-tag>
         </div>
-        <el-alert v-if="run.data.value.failure_reason" type="error" :closable="false" :title="run.data.value.failure_reason" />
+        <el-alert
+          v-if="run.data.value.failure_reason"
+          type="error"
+          :closable="false"
+          :title="formatFailureReason(run.data.value.failure_reason)?.title ?? run.data.value.failure_reason"
+        />
         <EvalMetricsChart :metrics="run.data.value.metrics_json" />
         <div class="metrics-summary">
           <p class="meta">{{ metricSummary(run.data.value.metrics_json) }}</p>
@@ -223,14 +277,23 @@ function stageAsCandidates() {
     </section>
     <section class="panel">
       <div class="section-head"><h2>{{ t('Case Results') }}</h2><div class="toolbar">
-        <el-select v-model="filter" clearable :placeholder="t('All statuses')" :aria-label="t('Status')" @change="page = 1">
-          <el-option v-for="item in caseStatuses" :key="item" :label="t(item)" :value="item" />
+        <el-select v-model="filter" clearable data-testid="case-status-filter" :placeholder="t('All statuses')" :aria-label="t('Status')" @change="page = 1">
+          <el-option v-for="item in caseFilterStatuses" :key="item" :label="t(item)" :value="item" />
+        </el-select>
+        <el-select v-model="reviewFilter" clearable data-testid="case-review-status-filter" :placeholder="t('All review statuses')" :aria-label="t('Review Status')" @change="page = 1">
+          <el-option v-for="item in reviewStatuses" :key="item" :label="t(item)" :value="item" />
         </el-select>
         <el-button type="primary" :disabled="!selected.size || !run.data.value" data-testid="stage-failures-btn" @click="staging.error.value = undefined; stageDialog = true">{{ t('Stage as Regression Candidate') }} ({{ selected.size }})</el-button>
       </div></div>
       <Failure :error="cases.error.value || review.error.value" />
-      <el-alert v-if="stagedNotice" type="success" :title="stagedNotice" @close="stagedNotice = ''" />
-      <el-table v-loading="cases.busy.value" :data="rows" row-key="case_key" size="small">
+      <el-alert v-if="stagedNotice" type="success" :title="stagedNotice" @close="stagedNotice = ''">
+        <RouterLink
+          :to="run.data.value?.project_id ? { path: '/datasets', query: { project_id: run.data.value.project_id } } : '/datasets'"
+          class="nav-btn nav-btn--subtle nav-btn--sm"
+          data-testid="staged-notice-datasets-link"
+        >{{ t('Review in Datasets') }}</RouterLink>
+      </el-alert>
+      <el-table v-loading="cases.busy.value && !cases.data.value" :data="rows" row-key="case_key" size="small">
         <EvalCaseRowColumn width="50"><template #default="{ row }"><el-checkbox v-if="caseCanBePromoted(row.result.derived_status ?? row.result.status)" :model-value="selected.has(row.result.id)" :aria-label="t('Select Case') + ' ' + row.case_key" @change="toggle(row.result.id, $event === true)" /></template></EvalCaseRowColumn>
         <EvalCaseRowColumn :label="t('Case')" min-width="170"><template #default="{ row }"><div class="badge-row"><span>{{ row.case_key }}</span>
           <el-tag v-if="row.is_critical ?? row.result.is_critical" type="danger" effect="plain">{{ t('Critical') }}</el-tag>
@@ -262,13 +325,38 @@ function stageAsCandidates() {
       </el-table>
       <Pager v-if="cases.data.value" :page="page" :size="pageSize" :total="cases.data.value.total" @change="page = $event" />
     </section>
-    <el-drawer :model-value="!!detail" :title="detail?.case_key" size="min(580px, 94vw)" @close="detail = undefined">
-      <div class="case-detail">
-        <div v-if="detailTraceUrl" class="toolbar trace-bar">
-          <a :href="detailTraceUrl" target="_blank" rel="noopener noreferrer" class="nav-btn nav-btn--subtle nav-btn--sm" data-testid="open-trace-link">
+    <el-drawer :model-value="!!activeDetail" :title="activeDetail?.case_key" size="min(620px, 94vw)" @close="detail = undefined">
+      <div v-if="activeDetail" class="case-detail">
+        <div class="toolbar trace-bar">
+          <el-select
+            :model-value="activeDetail.result.review_status"
+            size="small"
+            data-testid="drawer-review-status-select"
+            :aria-label="t('Human Review') + ' ' + activeDetail.case_key"
+            :disabled="review.busy.value"
+            @change="reviewCase(activeDetail.result, $event)"
+          >
+            <el-option v-for="item in reviewStatuses" :key="item" :label="t(item)" :value="item" />
+          </el-select>
+          <a v-if="detailTraceUrl" :href="detailTraceUrl" target="_blank" rel="noopener noreferrer" class="nav-btn nav-btn--subtle nav-btn--sm" data-testid="open-trace-link">
             <ExternalLink :size="14" />{{ t('Open Trace') }}
           </a>
         </div>
+        <section v-if="activeDetail.input !== undefined || activeDetail.expected_output !== undefined || activeDetail.actual_output !== undefined" data-testid="case-io-section">
+          <el-alert v-if="activeDetail.output_truncated" type="info" :closable="false" :title="t('Output truncated for display.')" />
+          <template v-if="activeDetail.input !== undefined">
+            <h3>{{ t('Case Input') }}</h3>
+            <pre class="code-block io-block" data-testid="case-input-block">{{ formatPayload(activeDetail.input) }}</pre>
+          </template>
+          <template v-if="activeDetail.expected_output !== undefined">
+            <h3>{{ t('Expected Output') }}</h3>
+            <pre class="code-block io-block" data-testid="case-expected-output-block">{{ formatPayload(activeDetail.expected_output) }}</pre>
+          </template>
+          <template v-if="activeDetail.actual_output !== undefined">
+            <h3>{{ t('Actual Output') }}</h3>
+            <pre class="code-block io-block" data-testid="case-actual-output-block">{{ formatPayload(activeDetail.actual_output) }}</pre>
+          </template>
+        </section>
         <h3>{{ t('Metrics') }}</h3>
         <p v-if="!Object.keys(detail?.result.metric_scores_json ?? {}).length" class="meta">—</p>
         <dl v-else class="metric-list">
@@ -389,6 +477,7 @@ function stageAsCandidates() {
 .engine-chips { margin-bottom: 12px; }
 .metrics-summary { margin-top: 14px; display: grid; gap: 6px; }
 .trace-bar { margin-bottom: 12px; }
+.io-block { max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
 .case-detail > section, .case-detail > h3:not(:first-child) { margin-top: 18px; }
 .case-detail h3, .trial-stats h3 { margin-bottom: 8px; }
 .metric-list { margin: 0; }

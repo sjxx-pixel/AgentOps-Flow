@@ -12,6 +12,8 @@ import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from .network_addrs import addrs_conflict, is_ipv6_address, normalize_bind_address
+
 _BOOT_TIME_CACHE: int | None = None
 _TCP_LISTEN_STATE = "0A"
 
@@ -162,12 +164,8 @@ def _parse_proc_tcp_table(
         ip = _decode_ipv6_hex(hex_ip) if ipv6 else _decode_ipv4_hex(hex_ip)
         if ip is None:
             continue
-        if bind_address == "127.0.0.1":
-            if ip in ("127.0.0.1", "0.0.0.0", "::", "::ffff:127.0.0.1"):
-                matches.append((port, inode))
-        elif bind_address == "::1":
-            if ip in ("::1", "::"):
-                matches.append((port, inode))
+        if addrs_conflict(bind_address, ip):
+            matches.append((port, inode))
     return matches
 
 
@@ -208,17 +206,18 @@ def _map_socket_inodes_to_pids(target_inodes: set[int]) -> dict[int, int]:
 
 
 def list_tcp_listeners(bind_address: str) -> list[tuple[int, int]] | None:
-    """Return [(port, pid)] for loopback TCP listeners on Linux, or None if /proc unavailable."""
-    if not sys.platform.startswith("linux") or bind_address not in ("127.0.0.1", "::1"):
+    """Return [(port, pid)] for conflicting TCP listeners on Linux, or None if /proc unavailable."""
+    normalized = normalize_bind_address(bind_address)
+    if not sys.platform.startswith("linux") or normalized is None:
         return None
     if not Path("/proc/net/tcp").is_file():
         return None
     entries: list[tuple[int, int]] = []
-    if bind_address == "127.0.0.1":
-        entries.extend(_parse_proc_tcp_table("/proc/net/tcp", ipv6=False, bind_address=bind_address))
-        entries.extend(_parse_proc_tcp_table("/proc/net/tcp6", ipv6=True, bind_address=bind_address))
+    if not is_ipv6_address(normalized):
+        entries.extend(_parse_proc_tcp_table("/proc/net/tcp", ipv6=False, bind_address=normalized))
+        entries.extend(_parse_proc_tcp_table("/proc/net/tcp6", ipv6=True, bind_address=normalized))
     else:
-        entries.extend(_parse_proc_tcp_table("/proc/net/tcp6", ipv6=True, bind_address=bind_address))
+        entries.extend(_parse_proc_tcp_table("/proc/net/tcp6", ipv6=True, bind_address=normalized))
     if not entries:
         return []
     inodes = {inode for _, inode in entries}

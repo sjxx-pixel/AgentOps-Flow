@@ -9,6 +9,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
+use std::time::Duration;
 
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
@@ -226,10 +227,7 @@ async fn desktop_get_status(state: State<'_, DesktopState>) -> Result<DesktopSta
 
 #[tauri::command]
 async fn desktop_ci_preflight(state: State<'_, DesktopState>) -> Result<CiPreflightStatus, String> {
-    let backend = state.backend.clone();
-    tauri::async_runtime::spawn_blocking(move || backend.ci_preflight())
-        .await
-        .map_err(|e| format!("CI preflight task failed: {e}"))
+    state.backend.ci_preflight_and_reconcile().await
 }
 
 #[tauri::command]
@@ -239,15 +237,20 @@ async fn desktop_control_ci_stack(
     action: String,
     access_token: Option<String>,
     workspace_id: Option<String>,
+    enable_cd: Option<bool>,
 ) -> Result<CiStackResult, String> {
     let res = state
         .backend
-        .control_ci_stack(&action, access_token, workspace_id)
+        .control_ci_stack(&action, access_token, workspace_id, enable_cd)
         .await?;
-    if action == "start" || action == "stop" {
+    if matches!(action.as_str(), "start" | "stop" | "restart") {
         if let Err(err) = app.emit(
             "aof-ci-stack-changed",
-            serde_json::json!({ "running": res.running }),
+            serde_json::json!({
+                "running": res.running,
+                "cd_agent_running": res.cd_agent_running,
+                "cd_profile_active": res.cd_profile_active,
+            }),
         ) {
             eprintln!("[aof-ci] failed emitting aof-ci-stack-changed event: {err}");
         }
@@ -471,11 +474,15 @@ fn setup_tray(app: &AppHandle, initial_locale: TrayLocale) -> Result<(), Box<dyn
                 let backend = app.state::<DesktopState>().backend.clone();
                 let app_handle = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    match backend.control_ci_stack("start", None, None).await {
+                    match backend.control_ci_stack("start", None, None, None).await {
                         Ok(res) => {
                             if let Err(err) = app_handle.emit(
                                 "aof-ci-stack-changed",
-                                serde_json::json!({ "running": res.running }),
+                                serde_json::json!({
+                                    "running": res.running,
+                                    "cd_agent_running": res.cd_agent_running,
+                                    "cd_profile_active": res.cd_profile_active,
+                                }),
                             ) {
                                 eprintln!(
                                     "[aof-tray] failed emitting aof-ci-stack-changed event: {err}"
@@ -492,11 +499,15 @@ fn setup_tray(app: &AppHandle, initial_locale: TrayLocale) -> Result<(), Box<dyn
                 let backend = app.state::<DesktopState>().backend.clone();
                 let app_handle = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    match backend.control_ci_stack("stop", None, None).await {
+                    match backend.control_ci_stack("stop", None, None, None).await {
                         Ok(res) => {
                             if let Err(err) = app_handle.emit(
                                 "aof-ci-stack-changed",
-                                serde_json::json!({ "running": res.running }),
+                                serde_json::json!({
+                                    "running": res.running,
+                                    "cd_agent_running": res.cd_agent_running,
+                                    "cd_profile_active": res.cd_profile_active,
+                                }),
                             ) {
                                 eprintln!(
                                     "[aof-tray] failed emitting aof-ci-stack-changed event: {err}"
@@ -535,6 +546,10 @@ fn setup_tray(app: &AppHandle, initial_locale: TrayLocale) -> Result<(), Box<dyn
                 for handle in handles {
                     handle.abort();
                 }
+                let _ = tauri::async_runtime::block_on(tokio::time::timeout(
+                    Duration::from_millis(500),
+                    st.backend.stop_worker_fetch_best_effort(),
+                ));
                 st.backend.stop();
                 app.exit(0);
             }
@@ -577,6 +592,33 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 if let Err(err) = hostd_backend.ensure_hostd_ready().await {
                     eprintln!("[aof-hostd] auto-pair/start skipped or failed: {err}");
+                }
+            });
+            let ci_backend = backend.clone();
+            let ci_app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                match ci_backend.reconcile_ci_stack_on_startup().await {
+                    Ok(res) => {
+                        if res.running || res.cd_agent_running {
+                            if let Err(err) = ci_app_handle.emit(
+                                "aof-ci-stack-changed",
+                                serde_json::json!({
+                                    "running": res.running,
+                                    "cd_agent_running": res.cd_agent_running,
+                                    "cd_profile_active": res.cd_profile_active,
+                                }),
+                            ) {
+                                eprintln!(
+                                    "[aof-ci] failed emitting startup aof-ci-stack-changed event: {err}"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[aof-ci] startup CI stack reconciliation skipped or failed: {err}"
+                        );
+                    }
                 }
             });
             let initial_locale = load_initial_tray_locale(&backend.data_dir);

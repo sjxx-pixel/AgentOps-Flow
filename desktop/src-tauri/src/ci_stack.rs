@@ -17,6 +17,8 @@ pub const DESKTOP_JENKINS_URL: &str = "http://127.0.0.1:18080";
 pub const DESKTOP_JENKINS_USER: &str = "aof_jenkins_admin";
 pub const DESKTOP_JENKINS_CRED_NAME: &str = "Desktop Built-in Jenkins";
 pub const DESKTOP_WORKER_FETCH_PORT: u16 = 18099;
+pub const DESKTOP_TRUSTED_CD_AGENT_NAME: &str = "trusted-cd-1";
+pub const DESKTOP_TRUSTED_CD_SERVICE: &str = "jenkins-agent-trusted";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CiPreflightStatus {
@@ -30,6 +32,10 @@ pub struct CiPreflightStatus {
     pub jenkins_url: String,
     pub state: String,
     pub detail: String,
+    pub cd_agent_running: bool,
+    pub cd_profile_active: bool,
+    pub cd_agent_name: String,
+    pub cd_agent_status: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -39,6 +45,34 @@ pub struct CiStackResult {
     pub auto_configured: bool,
     pub jenkins_url: String,
     pub message: String,
+    pub cd_agent_running: bool,
+    pub cd_profile_active: bool,
+    pub cd_agent_name: String,
+    pub cd_agent_status: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CiStartOutcome {
+    pub running: bool,
+    pub healthy: bool,
+    pub cd_agent_running: bool,
+    pub jenkins_password: String,
+}
+
+pub fn compute_cd_agent_status(
+    docker_running: bool,
+    cd_agent_running: bool,
+    jenkins_healthy: bool,
+) -> String {
+    if !docker_running {
+        "UNAVAILABLE".to_string()
+    } else if cd_agent_running && jenkins_healthy {
+        "RUNNING".to_string()
+    } else if cd_agent_running {
+        "STARTING".to_string()
+    } else {
+        "STOPPED".to_string()
+    }
 }
 
 fn apply_no_window(cmd: &mut Command) {
@@ -146,23 +180,44 @@ pub fn jenkins_http_ready(addr: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn ci_stack_running() -> bool {
-    probe_command_stdout(
+fn parse_compose_services_from_labels(raw: &str) -> Vec<String> {
+    let mut services = Vec::new();
+    for line in raw.lines() {
+        for part in line.split(',') {
+            if let Some(svc) = part.trim().strip_prefix("com.docker.compose.service=") {
+                let svc_trimmed = svc.trim();
+                if !svc_trimmed.is_empty() {
+                    services.push(svc_trimmed.to_string());
+                }
+            }
+        }
+    }
+    services
+}
+
+pub fn probe_running_ci_services() -> (bool, bool) {
+    let Some(raw) = probe_command_stdout(
         "docker",
         &[
             "ps",
             "--filter",
             &format!("label=com.docker.compose.project={DESKTOP_CI_PROJECT}"),
             "--filter",
-            "label=com.docker.compose.service=jenkins-controller",
-            "--filter",
             "status=running",
             "--format",
-            "{{.Names}}",
+            "{{.Labels}}",
         ],
-    )
-    .map(|s| !s.trim().is_empty())
-    .unwrap_or(false)
+    ) else {
+        return (false, false);
+    };
+    let services = parse_compose_services_from_labels(&raw);
+    let controller_running = services.iter().any(|s| s == "jenkins-controller");
+    let cd_running = services.iter().any(|s| s == DESKTOP_TRUSTED_CD_SERVICE);
+    (controller_running, cd_running)
+}
+
+pub fn ci_stack_running() -> bool {
+    probe_running_ci_services().0
 }
 
 fn controller_health_status() -> Option<String> {
@@ -209,6 +264,10 @@ pub fn preflight_ci_stack() -> CiPreflightStatus {
             jenkins_url: DESKTOP_JENKINS_URL.to_string(),
             state: "NO_DOCKER".to_string(),
             detail: "Docker Desktop is not installed. Install Docker Desktop to run isolated Jenkins CI & container delivery.".to_string(),
+            cd_agent_running: false,
+            cd_profile_active: false,
+            cd_agent_name: DESKTOP_TRUSTED_CD_AGENT_NAME.to_string(),
+            cd_agent_status: compute_cd_agent_status(false, false, false),
         };
     }
 
@@ -225,10 +284,14 @@ pub fn preflight_ci_stack() -> CiPreflightStatus {
             jenkins_url: DESKTOP_JENKINS_URL.to_string(),
             state: "DOCKER_STOPPED".to_string(),
             detail: "Docker is installed, but the Docker engine is not running yet.".to_string(),
+            cd_agent_running: false,
+            cd_profile_active: false,
+            cd_agent_name: DESKTOP_TRUSTED_CD_AGENT_NAME.to_string(),
+            cd_agent_status: compute_cd_agent_status(false, false, false),
         };
     }
 
-    let running = ci_stack_running();
+    let (running, cd_running) = probe_running_ci_services();
     let http_ok = running && jenkins_http_ready("127.0.0.1:18080");
     let healthy = running
         && http_ok
@@ -236,6 +299,7 @@ pub fn preflight_ci_stack() -> CiPreflightStatus {
             controller_health_status().as_deref(),
             Some("healthy") | None
         );
+    let cd_status = compute_cd_agent_status(true, cd_running, healthy);
 
     let (state, detail) = if healthy {
         (
@@ -265,6 +329,10 @@ pub fn preflight_ci_stack() -> CiPreflightStatus {
         jenkins_url: DESKTOP_JENKINS_URL.to_string(),
         state,
         detail,
+        cd_agent_running: cd_running,
+        cd_profile_active: cd_running,
+        cd_agent_name: DESKTOP_TRUSTED_CD_AGENT_NAME.to_string(),
+        cd_agent_status: cd_status,
     }
 }
 
@@ -412,7 +480,43 @@ fn build_ci_compose_up_command(
     data_dir: &Path,
     password: &str,
     control_plane_url: &str,
+    enable_cd: bool,
 ) -> Command {
+    let mut cmd = Command::new("docker");
+    let compose_str = compose_file.to_string_lossy().to_string();
+    let mut args = vec![
+        "compose".to_string(),
+        "-p".to_string(),
+        DESKTOP_CI_PROJECT.to_string(),
+        "-f".to_string(),
+        compose_str,
+    ];
+    if enable_cd {
+        args.push("--profile".to_string());
+        args.push("cd".to_string());
+    }
+    args.extend([
+        "up".to_string(),
+        "-d".to_string(),
+        "--build".to_string(),
+        "jenkins-controller".to_string(),
+        "jenkins-agent-untrusted".to_string(),
+    ]);
+    if enable_cd {
+        args.push(DESKTOP_TRUSTED_CD_SERVICE.to_string());
+    }
+    cmd.current_dir(compose_file.parent().unwrap_or(data_dir))
+        .args(&args)
+        .env("JENKINS_PORT", DESKTOP_JENKINS_PORT)
+        .env("JENKINS_ADMIN_USER", DESKTOP_JENKINS_USER)
+        .env("JENKINS_ADMIN_PASSWORD", password)
+        .env("AOF_CONTROL_PLANE_URL", control_plane_url)
+        .stdin(Stdio::null());
+    apply_no_window(&mut cmd);
+    cmd
+}
+
+fn build_ci_compose_stop_command(compose_file: &Path, data_dir: &Path) -> Command {
     let mut cmd = Command::new("docker");
     cmd.current_dir(compose_file.parent().unwrap_or(data_dir))
         .args([
@@ -421,16 +525,12 @@ fn build_ci_compose_up_command(
             DESKTOP_CI_PROJECT,
             "-f",
             &compose_file.to_string_lossy(),
-            "up",
-            "-d",
-            "--build",
-            "jenkins-controller",
-            "jenkins-agent-untrusted",
+            "--profile",
+            "cd",
+            "stop",
         ])
         .env("JENKINS_PORT", DESKTOP_JENKINS_PORT)
-        .env("JENKINS_ADMIN_USER", DESKTOP_JENKINS_USER)
-        .env("JENKINS_ADMIN_PASSWORD", password)
-        .env("AOF_CONTROL_PLANE_URL", control_plane_url)
+        .env("JENKINS_ADMIN_PASSWORD", "stop-only-placeholder")
         .stdin(Stdio::null());
     apply_no_window(&mut cmd);
     cmd
@@ -441,7 +541,8 @@ pub fn start_ci_containers(
     desktop_exe: Option<&Path>,
     repo_root: Option<&Path>,
     control_plane_url: &str,
-) -> Result<(bool, bool, String), String> {
+    enable_cd: bool,
+) -> Result<CiStartOutcome, String> {
     let pre = preflight_ci_stack();
     if !pre.docker_installed {
         return Err("Docker Desktop is not installed yet.".to_string());
@@ -452,8 +553,13 @@ pub fn start_ci_containers(
     let compose_file = materialize_ci_stack(data_dir, desktop_exe, repo_root)?;
     let password = ensure_jenkins_password(data_dir)?;
 
-    let mut cmd =
-        build_ci_compose_up_command(&compose_file, data_dir, &password, control_plane_url);
+    let mut cmd = build_ci_compose_up_command(
+        &compose_file,
+        data_dir,
+        &password,
+        control_plane_url,
+        enable_cd,
+    );
     let output = cmd
         .output()
         .map_err(|e| format!("Failed invoking Docker Compose: {e}"))?;
@@ -476,29 +582,33 @@ pub fn start_ci_containers(
         }
         std::thread::sleep(Duration::from_secs(2));
     }
-    let running = ci_stack_running();
-    Ok((running, healthy, password))
+
+    let (mut running, mut cd_agent_running) = probe_running_ci_services();
+    if enable_cd && healthy && !cd_agent_running {
+        let cd_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < cd_deadline {
+            std::thread::sleep(Duration::from_millis(500));
+            let (r, cd) = probe_running_ci_services();
+            running = r;
+            cd_agent_running = cd;
+            if cd_agent_running {
+                break;
+            }
+        }
+    }
+
+    Ok(CiStartOutcome {
+        running,
+        healthy,
+        cd_agent_running,
+        jenkins_password: password,
+    })
 }
 
-pub fn stop_ci_containers(data_dir: &Path) -> Result<bool, String> {
+pub fn stop_ci_containers(data_dir: &Path) -> Result<(bool, bool), String> {
     let compose_file = data_dir.join("ci-stack").join("ci-compose.yml");
     if compose_file.is_file() {
-        let mut cmd = Command::new("docker");
-        cmd.current_dir(compose_file.parent().unwrap_or(data_dir))
-            .args([
-                "compose",
-                "-p",
-                DESKTOP_CI_PROJECT,
-                "-f",
-                &compose_file.to_string_lossy(),
-                "stop",
-                "jenkins-controller",
-                "jenkins-agent-untrusted",
-            ])
-            .env("JENKINS_PORT", DESKTOP_JENKINS_PORT)
-            .env("JENKINS_ADMIN_PASSWORD", "stop-only-placeholder")
-            .stdin(Stdio::null());
-        apply_no_window(&mut cmd);
+        let mut cmd = build_ci_compose_stop_command(&compose_file, data_dir);
         let output = cmd
             .output()
             .map_err(|e| format!("Failed stopping CI containers: {e}"))?;
@@ -525,7 +635,7 @@ pub fn stop_ci_containers(data_dir: &Path) -> Result<bool, String> {
             let _ = cmd.output();
         }
     }
-    Ok(ci_stack_running())
+    Ok(probe_running_ci_services())
 }
 
 pub async fn auto_bind_workspace_jenkins(
@@ -761,7 +871,17 @@ mod tests {
             data_dir,
             "secret-token-value",
             "http://host.docker.internal:18099",
+            false,
         );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(!args.iter().any(|a| a == "--profile"));
+        assert!(!args.iter().any(|a| a == DESKTOP_TRUSTED_CD_SERVICE));
+        assert!(args.iter().any(|a| a == "jenkins-controller"));
+        assert!(args.iter().any(|a| a == "jenkins-agent-untrusted"));
+
         let envs: HashMap<String, String> = cmd
             .get_envs()
             .filter_map(|(k, v)| {
@@ -784,6 +904,67 @@ mod tests {
             envs.get("AOF_CONTROL_PLANE_URL").map(String::as_str),
             Some("http://host.docker.internal:18099")
         );
+    }
+
+    #[test]
+    fn compose_up_command_enables_cd_profile_and_trusted_agent_when_opted_in() {
+        let data_dir = Path::new("/tmp/aof-ci-cd-test");
+        let compose = data_dir.join("ci-stack").join("ci-compose.yml");
+        let cmd = build_ci_compose_up_command(
+            &compose,
+            data_dir,
+            "secret-token-value",
+            "http://host.docker.internal:18099",
+            true,
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        let profile_pos = args.iter().position(|a| a == "--profile").expect("--profile");
+        assert_eq!(args.get(profile_pos + 1).map(String::as_str), Some("cd"));
+        let up_pos = args.iter().position(|a| a == "up").expect("up");
+        assert!(profile_pos < up_pos, "--profile cd must precede 'up'");
+        assert!(args.iter().any(|a| a == "jenkins-controller"));
+        assert!(args.iter().any(|a| a == "jenkins-agent-untrusted"));
+        assert!(args.iter().any(|a| a == DESKTOP_TRUSTED_CD_SERVICE));
+    }
+
+    #[test]
+    fn compose_stop_command_always_includes_cd_profile_to_prevent_orphaned_trusted_agent() {
+        let data_dir = Path::new("/tmp/aof-ci-stop-test");
+        let compose = data_dir.join("ci-stack").join("ci-compose.yml");
+        let cmd = build_ci_compose_stop_command(&compose, data_dir);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        let profile_pos = args.iter().position(|a| a == "--profile").expect("--profile");
+        assert_eq!(args.get(profile_pos + 1).map(String::as_str), Some("cd"));
+        let stop_pos = args.iter().position(|a| a == "stop").expect("stop");
+        assert!(profile_pos < stop_pos, "--profile cd must precede 'stop'");
+    }
+
+    #[test]
+    fn parse_compose_services_and_cd_agent_status_handle_all_states() {
+        let labels = concat!(
+            "com.docker.compose.project=agentopsflow-desktop-ci,com.docker.compose.service=jenkins-controller\n",
+            "com.docker.compose.service=jenkins-agent-untrusted,other=1\n",
+            "com.docker.compose.project=agentopsflow-desktop-ci,com.docker.compose.service=jenkins-agent-trusted\n",
+        );
+        let svcs = parse_compose_services_from_labels(labels);
+        assert_eq!(
+            svcs,
+            vec![
+                "jenkins-controller",
+                "jenkins-agent-untrusted",
+                "jenkins-agent-trusted",
+            ]
+        );
+        assert_eq!(compute_cd_agent_status(false, false, false), "UNAVAILABLE");
+        assert_eq!(compute_cd_agent_status(true, false, true), "STOPPED");
+        assert_eq!(compute_cd_agent_status(true, true, false), "STARTING");
+        assert_eq!(compute_cd_agent_status(true, true, true), "RUNNING");
     }
 
     #[test]

@@ -2,6 +2,93 @@
 
 All notable user-facing changes to **AgentOpsFlow (Developer Edition)** are documented in this file.
 
+## 1.9.5
+
+### Local Dev Workspace Docker Dependency Recognition, 3-State Port Reconciliation & Auto-Start
+
+- Added **4-layer structural Docker Compose dependency recognition** (`hostd/aof_hostd/{dep_catalog,compose_deps}.py`) covering **50+ middleware engines** across 10 categories (relational/distributed SQL & PgBouncer/ProxySQL poolers, Redis/Valkey/Memcached/etcd/Consul/ZooKeeper, MongoDB/Cassandra/Neo4j/ArangoDB/SurrealDB, Qdrant/Milvus/Weaviate/ChromaDB/Meilisearch/Typesense/Ollama/vLLM/TEI, Elasticsearch/OpenSearch/ClickHouse/InfluxDB, RabbitMQ/Kafka/Redpanda/Pulsar/NATS/MQTT/Temporal, MinIO/LocalStack/Azurite/DynamoDB, Keycloak/Vault/PostgREST/Hasura/Mailpit, OTLP/Jaeger/Prometheus, Browserless/Selenium/Gotenberg/Tika) and expanding static package discovery to **75+ Python** and **65+ Node.js/TypeScript** packages:
+  - Expands `${VAR:-default}` variables statically without reading `.env` secrets, supports YAML anchors and overlay Compose files (`docker-compose.*.yml`), classifies admin UIs (`pgadmin4`, `phpmyadmin`, `redisinsight`, `temporal-ui`, `kafka-ui`, `kibana`, `grafana`, `attu`) as opt-in `DEV_TOOL`, recognizes corporate private-registry containers via canonical port + data volume signatures and `APP` `depends_on` graph topology, and strictly excludes `build:` apps, local-service port overlaps, reverse-proxy gateways, one-shot migration jobs, and `-worker`/`-consumer` images.
+- Added **3-state runtime container & port reconciliation** (`RUNNING_COMPOSE`, `SATISFIED_EXTERNAL`, `PORT_CONFLICT`) plus **ephemeral `127.0.0.1` loopback port bridging** for full-container Compose manifests omitting host `ports:` mappings (zero project directory mutation):
+  - Automatically skips starting duplicate containers when an external Docker container (including port-range mappings) or native host service already satisfies the target port — even when Docker Desktop is stopped — while blocking unrelated port conflicts before running `docker compose up -d`.
+- Upgraded **`LocalDevWorkspacePanel.vue`** (`Alembic 0023` `LocalProjectBinding.compose_deps_config_json` & `COMPOSE_DEPS` host command):
+  - Added live Docker dependency status badges, independent **Start / Stop Dependencies** controls, default-ON **Auto-start with app** linkage (keeping dependency containers running on service `Stop` + `More -> Stop All (incl. Dependencies)`), per-project **Customize Dependencies** persistence preserved across `Re-detect`, and Compose-less local port probing with 1-click jump to Onboarding Readiness.
+
+### First-Deploy Compose Customizer, Per-Environment Compose Options & Pre-Migration SQL Backups
+
+- Added **First-Deploy Dependencies & Versions Customizer** (`backend/app/compose_dependencies.py`, `GET /api/v1/projects/{id}/compose-manifest-services`, `POST /api/v1/projects/{id}/starter-compose-preview`, `ProjectReadinessPanel.vue`), letting users select auto-detected or catalog dependencies, toggle **Run in Compose** (persistent volume + healthcheck) vs **External / Cloud Service** (`env_bundle` URL only), pick image tags or `@sha256` digests, and preview `compose_guard`-validated `docker-compose.yml` & `.env.example` templates.
+- Added **Per-Environment `compose_options`** (`Alembic 0022`, `selected_services`, `compose_profiles`, `image_overrides` with `PROTECTED` `@sha256` enforcement & in-transaction TOCTOU re-validation, locked into `environment_config_sha256` & `authorization_snapshot_sha256`) with minimal `.aof-override.yml` rendering and OpenSSH `stdin`-piped `finally` cleanup (`Deployments.vue`).
+- Hardened first-deploy & update CD execution (`backend/app/adapters/deploy/__init__.py`): automatically boots and health-polls Compose infrastructure services (45s bounded) before `pre_deploy_migration`, and executes real container-internal `pg_dump` / `mysqldump` (`mariadb-dump`) pre-migration `.sql` backups without host CLI `argv` password exposure (`initial-empty-skip` on brand-new deployments).
+
+### Global Root-Cause Troubleshooting Dialog, Redacted AI Error Diagnosis & Authoritative Entrypoints
+
+- Added a global **Root Cause & Troubleshooting Guide** dialog (`ErrorTroubleshootDialog.vue`, `errorGuidance.ts`, `troubleshoot.ts`) with optional **AI Root-Cause Diagnosis** (`GET /api/v1/diagnostics/model-readiness`, `POST /api/v1/diagnostics/explain-error`): local-model direct execution, cloud-model redacted payload preview + explicit `allow_cloud_send` confirmation (`409 CLOUD_CONFIRMATION_REQUIRED`), `RESTRICTED` egress enforcement (`403 EGRESS_DENIED`), and `<HOST_PATH>` + secret masking.
+- Reconciled authoritative Python entrypoints and ports against `Dockerfile` (`ENTRYPOINT`/`CMD`) and `docker-compose*.yml` (`command`) to eliminate legacy sibling `backend-2` false detections, decluttered the Local Dev Workspace toolbar into a `More` menu, and automatically cleared stale crash banners once service configuration is updated.
+- Updated workspace packages and Windows installers to `1.9.5`.
+
+---
+
+## 1.9.4
+
+### Python Factory / Module Launch, Conda-Prefix `.venv`, Crash Diagnostics & Health Probe UX
+
+- Added **Uvicorn `--factory`** and **`python -m <pkg>`** support end-to-end across static discovery (`hostd/aof_hostd/project_discovery.py`), launch validation (`backend/app/domains/local_workspace/__init__.py` & `hostd/aof_hostd/process.py`), and the Local Dev Workbench configuration UI (`LocalDevWorkspacePanel.vue`):
+  - Automatically detects zero-argument FastAPI application factories (e.g., `def create_app() -> FastAPI:`) and relative package imports (`from .context import ...`) as `python -m uvicorn <pkg>.app:create_app --factory` from the project root, extracts sibling `__main__.py` `argparse --port` defaults, and supports project-local `python -m <pkg>` services (rejecting non-local stdlib modules).
+  - Defaults FastAPI health probes to `TCP` when no `/health` route is defined in the entrypoint, avoiding false `404` unhealthy alerts out of the box.
+- Added Windows **Conda-in-prefix `.venv`** support (recognizing root `.venv\python.exe` with `conda-meta/` alongside standard `.venv\Scripts\python.exe`, and configuring `CONDA_PREFIX` and `Library\bin` `PATH`).
+- Fixed `HostAgent._recover()` (`hostd/aof_hostd/agent.py`) to flush buffered crash logs and report `PROCESS_EXITED_NONZERO` when a process exits with a non-zero status between poll ticks, preventing silent `EXITED` states without error banners.
+- Clarified running-but-unhealthy service status labels (`Health Check Failing` / `Health Check Failed` and `健康检查异常` / `健康检查未通过`) and added an inline warning hint on running unhealthy service cards explaining the active probe target and how to adjust it or switch to `TCP`.
+
+### Smart Local Workspace, Host Binding & UI Stability
+
+- Added end-to-end **Host Binding (`--host`)** support (`127.0.0.1`, Tailscale `100.64.0.0/10`, LAN `0.0.0.0`, custom IP), `--reload`, `extra_args`, and `env_vars` across `aof-hostd`, backend lease overlap checks, and the Local Dev Workbench UI (`LocalDevWorkspacePanel.vue`), plus static `env_matcher.py` dependency matching (with `>= 80%` `AUTO` threshold and launch-script external `.venv` extraction), `Re-detect` with live-service guards, 1-click observed-port recovery, and crash quick-fix suggestions.
+- Hardened frontend stability: preserved `Settings.vue` tab state across query changes, resolved `projectContext.ts` sidebar cache races, eliminated all 13 duplicate keys in `i18n.ts`, added structured field-level Pydantic validation error formatting, and unified dark-mode tokens & viewport-safe dialogs.
+
+### Generalized CI/Eval, Snapshot, Knowledge & Product Completeness Hardening
+
+- **CI Generator & Composable Eval Sync:** Dynamically discovers frontend `package.json` directories (npm/pnpm/yarn/bun), installs `pyproject.toml` optional extras & `requirements*.txt`, guards pytest exit code `5` for integration tests, disables `build_image` by default when no `Dockerfile` exists (with `docker build` fallback), syncs composable `DeepEval`/`Promptfoo` engine credentials identically to `dispatch.py`, and surfaces redacted pre-dispatch failure reasons in `RunDetail`.
+- **Snapshots, Discovery & CJK Knowledge Encoding:** Removed `src` exclusion and added depth-2 Python entrypoint & single-folder container discovery; structurally whitelisted `.env.*.example`/`.sample`/`.template` and verified non-secret public frontend build env files while keeping all real secrets strictly blocked; added `.aofignore` and offending-path cap diagnostics; prioritized manifests & tests over 64-file truncation; fixed UTF-8 CJK mid-character truncation, UTF-8 BOM, Windows GBK/CP936 decoding, missing-path `404` mapping, and SQLite `immediate_write_transaction` concurrency locking.
+- **Desktop CI Stack, Local LLM & MCP:** Added automatic startup `worker_fetch` (`127.0.0.1:18099`) reconciliation on Desktop restart, opt-in **Trusted CD Agent (`--profile cd`)** toggle & live `trusted-cd-1` status in `CiEngineDialog`, explicit Desktop `git_mirrors_dir`/`git_ca_bundles_dir`, local LLM `is_local` egress bypass + `POST /api/v1/settings/models/test` probe + Docker eval loopback rewrite (`host.docker.internal`), and MCP `get_host_command` + `list_source_snapshots` (18 scoped tools total) with 60s cold-wake timeout.
+- **Governance & Console Polish:** Enforced published/superseded candidate immutability (`409`), canonical JUnit `TEST` metric validation on `QualityGatePolicy` (`422`), `PASS -> UNKNOWN` comparison tracking, dual-axis split charts in `ComparisonResult`, `QualityGates` human review queue, `EvaluationDetail` bounded case IO drawer, `Knowledge` edit/disable & confirmation UX, and `ProjectContextDrawer` `IO_CONTRACT` template/validation/edit.
+
+### Controlled CD Closure & 3-Layer Generalized Data Persistence & Migration (ADR-0018)
+
+- **CD Reliability & Deadlock Removal:** Preserved redacted `DispatchRejected` reasons, added DooD relative bind-mount detection (`AOF_RELEASE_STAGING_DIR` shared staging), validated `services.*.env_file`, aligned `PROTECTED` `require_digest_locked` checks in readiness and exposed explicit `STANDARD` vs `PROTECTED` selector in `Deployments.vue`, switched `env_bundle` patching to safe key-level `MERGE` + explicit key removal, and added audited `POST /releases/{id}/cancel` (`PENDING_APPROVAL`) and `POST /local-workspace/runtimes/{id}/force-release` (`UNKNOWN`).
+- **Layer 1 — State Profile Detection (`state_profile.py` & `ProjectReadiness`):** Structurally detects embedded state (SQLite/Chroma/FAISS/LanceDB/DuckDB), external RDBMS/cache services, schema migration tools (Alembic/Prisma/Django/Drizzle/Knex), heavy local model assets, and Compose volume coverage, explicitly distinguishing same-engine persistence from cross-engine upgrades (zero auto SQL dialect conversion).
+- **Layer 2 — Environment Persistence Policy & Fail-Closed Pre-Deploy Migration:** Added `DeploymentEnvironment.persistence_policy_json` and `Release.migration_command_sha256` / `migration_result_json` (Alembic `0021`), locked into `authorization_snapshot_sha256`. Enforces strict `shell=False` `argv` commands (blocking `sh -c`/`&&`/`;`/`|`, with an in-app popover recommending `scripts/migrate.py` for multi-step migrations), optional atomic pre-migration backup (WAL-safe `sqlite3.backup()` / volume archive / DB dump) before traffic cutover, and forward-compatibility confirmation on rollback across differing migration digests.
+- **Layer 3 — Decoupled One-Time Data Bootstrap (`DataBootstrapJob`):** Separated operational seed import from `SourceSnapshot` and untrusted CI, adding `aof-hostd` `DATA_PACKAGE` (WAL-safe SQLite backup & jailed PAX `.tar.gz`), environment mutex locking, `IF_EMPTY` safe default (`409 TARGET_NOT_EMPTY`), and human-admin-only `BACKUP_AND_REPLACE` with environment-name confirmation, verified atomic backup, and ephemeral staging cleanup.
+- Updated workspace packages and Windows installers to `1.9.4`.
+
+---
+
+## 1.9.3
+
+### Smart Frontend/Backend Port Discovery & Unified Bilingual Error UX
+
+- Added multi-source, zero-execution static port discovery (`hostd/aof_hostd/port_inference.py` & `project_discovery.py`):
+  - Backfills unspecified Python/Node backend ports using detected frontend proxy targets (`vite.config.*`, `vue.config.*`, `nuxt.config.*`, `next.config.*`, `package.json` `"proxy"`, and `.env.example` API URL hints) when a project has a single unspecified backend, eliminating false `8000` fallbacks.
+  - Parses explicit backend ports from Python `uvicorn.run` / Flask `app.run`, module-level constants, and `os.getenv` / `os.environ.get` defaults, as well as Node `process.env.PORT` / `.listen(...)` entrypoints.
+  - Fixed `vite.config.*` brace-balanced `server.port` extraction when `proxy: { ... }` appears before `port:`, and added fallback port hints from safe non-secret templates (`.env.example` / `.env.sample` / `.env.template`), `Dockerfile` `EXPOSE`, and non-infrastructure `docker-compose*.yml` services while strictly never reading `.env`.
+- Unified bilingual (`zh-CN` / `en-US`) error presentation across the console (`frontend/src/errorFormat.ts`, `Failure.vue`, `LocalDevWorkspacePanel.vue`, `EvaluationDetail.vue`):
+  - Displays clear, natural localized error titles and actionable details in the active language without cluttering headlines with raw `SCREAMING_SNAKE_CASE` error codes or leaking untranslated English boilerplate / Python tracebacks into Chinese UI; error codes and correlation IDs are shown cleanly in a muted footer.
+- Improved **External Shared Virtualenv (`external_venv`)** launch profile UX:
+  - Replaced misleading example path placeholder with a generic bilingual placeholder, added explicit client-side form validation before submit, and returned specific actionable backend validation details for empty/invalid `external_venv`, Conda, and Uvicorn launch profiles.
+- Updated workspace packages and Windows installers to `1.9.3`.
+
+---
+
+## 1.9.2
+
+### Cross-Environment Local Dev Runtime Reliability
+
+- Fixed Windows/Linux/macOS package manager resolution in `aof-hostd` (`pnpm` / `yarn` / `npm`) to prefer real globally installed package manager binaries and CLIs across `PATH` shim directories (e.g., custom `npm` global prefixes, `NPM_CONFIG_PREFIX`, `PNPM_HOME`, `%LOCALAPPDATA%\pnpm`, `%APPDATA%\npm`) before falling back to Corepack — preventing `corepack` from hanging on background downloads and causing `PORT_NOT_LISTENING` errors. When Corepack fallback is used, `COREPACK_ENABLE_DOWNLOAD_PROMPT=0` is set automatically.
+- Added **External Shared Virtualenv (`external_venv`)** support across backend validation, `aof-hostd`, and the Local Dev Workbench UI (including a one-click Desktop folder picker), allowing projects that share an external `.venv` (e.g., `C:\path\to\shared\.venv` or Poetry virtualenvs) to launch cleanly while strictly rejecting UNC shares, drive roots, traversal, symlinks, and non-Python directories.
+- Hardened Windows default Python resolution to skip 0-byte `Microsoft\WindowsApps\python.exe` Store alias stubs and fall back cleanly to real installed Python binaries.
+- Expanded Conda environment discovery and launch resolution to read `~/.conda/environments.txt` and standard Anaconda / Miniconda / Miniforge / Mambaforge directories even when Conda is not added to system `PATH`.
+- Improved crash diagnostics for short-lived local services: `aof-hostd` now captures non-zero exit codes, flushes buffered crash logs before reporting `EXITED`, surfaces `PROCESS_EXITED_NONZERO` on the service card, and provides a direct **View Logs** button inside the error banner.
+- Updated workspace packages and Windows installers to `1.9.2`.
+
+---
+
 ## 1.9.1
 
 ### Refusal-Aware Evaluation Metric Routing

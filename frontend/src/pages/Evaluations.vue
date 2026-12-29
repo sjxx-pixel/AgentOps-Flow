@@ -59,7 +59,7 @@ const runs = useLatest(() => [project.value, status.value, page.value, refresh.v
         <el-button :loading="runs.busy.value" @click="refresh++"><RefreshCw v-if="!runs.busy.value" :size="15" />{{ t('Refresh') }}</el-button>
       </div>
       <Failure :error="projects.error.value || runs.error.value" />
-      <el-table v-loading="runs.busy.value" :data="runs.data.value?.items ?? []" :empty-text="t('No evaluation runs yet')" size="small">
+      <el-table v-loading="runs.busy.value && !runs.data.value" :data="runs.data.value?.items ?? []" :empty-text="t('No evaluation runs yet')" size="small">
         <el-table-column :label="t('Project') + ' / ' + t('Commit')" min-width="175">
           <template #default="{ row }">
             <RouterLink :to="evaluationPath(row.id)">{{ byId.get(row.project_id) ?? row.project_id }}</RouterLink>
@@ -100,3 +100,7 @@ const runs = useLatest(() => [project.value, status.value, page.value, refresh.v
     </section>
   </section>
 </template>
+
+<style scoped>
+.engine-list { margin-top: 6px; }
+</style>

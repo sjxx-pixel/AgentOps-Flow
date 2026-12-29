@@ -52,6 +52,7 @@ class RunView(Resource):
     queued_at: datetime | None
     started_at: datetime | None
     finished_at: datetime | None
+    failure_reason: str | None = None
     version_no: int
 
     @computed_field

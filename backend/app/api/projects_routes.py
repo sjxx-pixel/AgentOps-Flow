@@ -19,11 +19,18 @@ from app.domains.projects import (
 )
 from app.domains.quality_gates.service import ensure_default_policy
 from app.domains.remediations.patch_guard import normalize_allowed_source_roots
+from app.compose_dependencies import (
+    ComposeManifestServicesView,
+    StarterComposePreviewRequest,
+    StarterComposePreviewView,
+)
 from app.project_context import ProjectContextView, read_project_context
 from app.project_readiness import (
     ProjectReadinessView,
     ReadinessTarget,
     evaluate_project_readiness,
+    inspect_project_compose_manifest,
+    preview_project_starter_compose,
 )
 from app.project_deletion import (
     assert_project_archivable,
@@ -164,6 +171,41 @@ def get_project_readiness(
         source_snapshot_id=str(source_snapshot_id) if source_snapshot_id else None,
         include_templates=include_templates,
     )
+
+
+@router.get("/{id}/compose-manifest-services")
+def get_compose_manifest_services(
+    id: UUID,
+    ctx: Context,
+    request: Request,
+    response: Response,
+    db: Database,
+    compose_file: Annotated[str, Query(max_length=255)] = "docker-compose.yml",
+    branch: Annotated[str | None, Query(max_length=160)] = None,
+    source_snapshot_id: UUID | None = None,
+) -> ComposeManifestServicesView:
+    response.headers["Cache-Control"] = "no-store"
+    return inspect_project_compose_manifest(
+        db,
+        request.app.state,
+        ctx,
+        str(id),
+        compose_file=compose_file,
+        branch=branch,
+        source_snapshot_id=str(source_snapshot_id) if source_snapshot_id else None,
+    )
+
+
+@router.post("/{id}/starter-compose-preview")
+def post_starter_compose_preview(
+    id: UUID,
+    data: StarterComposePreviewRequest,
+    ctx: Context,
+    response: Response,
+    db: Database,
+) -> StarterComposePreviewView:
+    response.headers["Cache-Control"] = "no-store"
+    return preview_project_starter_compose(db, ctx, str(id), data)
 
 
 @router.get("/{id}/context-notes")

@@ -44,10 +44,89 @@ DEFAULT_EXCLUDED_DIRS = frozenset(
         "target",
     }
 )
-_ALLOWED_ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template"})
+_ALLOWED_ENV_TEMPLATE_SUFFIXES = (".example", ".sample", ".template")
+_PUBLIC_FRONTEND_ENV_NAMES = frozenset(
+    {".env.production", ".env.development", ".env.staging", ".env.test", ".env.preview"}
+)
+_PUBLIC_FRONTEND_VAR_PREFIXES = (
+    "VITE_",
+    "NEXT_PUBLIC_",
+    "NUXT_PUBLIC_",
+    "REACT_APP_",
+    "VUE_APP_",
+    "PUBLIC_",
+    "EXPO_PUBLIC_",
+    "ASTRO_PUBLIC_",
+    "SVELTE_PUBLIC_",
+    "GATSBY_",
+)
+_SECRET_ENV_KEY_TOKENS = frozenset(
+    {
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "PWD",
+        "PASS",
+        "TOKEN",
+        "PRIVATE",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "BEARER",
+        "JWT",
+        "SIGNING",
+        "APIKEY",
+        "KEY",
+        "CERT",
+        "PEM",
+        "SSH",
+        "COOKIE",
+        "SESSION",
+        "MASTER",
+        "ENCRYPTION",
+    }
+)
+_SECRET_ENV_KEY_SUBSTRINGS = ("SECRET", "PASSWORD", "PASSWD", "TOKEN", "PRIVATE", "CREDENTIAL", "APIKEY")
+_ENV_ASSIGN_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
+_SECRET_ENV_VALUE_RE = re.compile(
+    r"(?:-----BEGIN\s+|(?:^|[\s'\"=])(?:sk-|sk_live_|sk_test_|pk_live_|ghp_|gho_|ghu_|ghs_|ghr_|"
+    r"github_pat_|glpat-|xox[bpa]-|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|Bearer\s+|"
+    r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})|://[^/\s:@]+:[^/\s:@]+@)",
+    re.IGNORECASE,
+)
+_MAX_PUBLIC_ENV_BYTES = 64 * 1024
 _SECRET_EXACT_NAMES = frozenset({"id_rsa", "id_ed25519"})
 _SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
 _SOFT_WARNING_NAMES = frozenset({"secrets.json", "credentials.json", "secret.json"})
+
+
+class SnapshotLimitError(ValueError):
+    """Raised when snapshot packaging exceeds file count, per-file, or total byte caps."""
+
+    def __init__(
+        self,
+        code: str,
+        *,
+        offending_path: str | None = None,
+        size_bytes: int | None = None,
+        limit_bytes: int | None = None,
+        file_count: int | None = None,
+        max_files: int | None = None,
+    ) -> None:
+        self.code = code
+        self.offending_path = offending_path
+        self.size_bytes = size_bytes
+        self.limit_bytes = limit_bytes
+        self.file_count = file_count
+        self.max_files = max_files
+        detail_parts: list[str] = []
+        if offending_path:
+            detail_parts.append(offending_path)
+        if size_bytes is not None and limit_bytes is not None:
+            detail_parts.append(f"({size_bytes} bytes > limit {limit_bytes} bytes)")
+        elif file_count is not None and max_files is not None:
+            detail_parts.append(f"({file_count} files > limit {max_files} files)")
+        msg = f"{code}: {' '.join(detail_parts)}" if detail_parts else code
+        super().__init__(msg)
 
 
 @dataclass(frozen=True)
@@ -68,17 +147,73 @@ class _GitIgnoreRule:
     dir_only: bool
     anchored: bool
     base_prefix: str
+    source: str = "gitignore"
 
 
 def is_secret_filename(name: str) -> bool:
     low = name.casefold()
-    if low in _ALLOWED_ENV_TEMPLATES:
+    if low.startswith(".env.") and low.endswith(_ALLOWED_ENV_TEMPLATE_SUFFIXES):
         return False
     if low == ".env" or low.startswith(".env."):
         return True
     if low in _SECRET_EXACT_NAMES:
         return True
     return any(low.endswith(ext) for ext in _SECRET_SUFFIXES)
+
+
+def is_public_frontend_env_filename(name: str) -> bool:
+    return name.casefold() in _PUBLIC_FRONTEND_ENV_NAMES
+
+
+def is_safe_public_frontend_env_content(raw: bytes) -> bool:
+    """Return True iff every assignment is a non-secret public frontend build variable."""
+    if len(raw) > _MAX_PUBLIC_ENV_BYTES or b"\x00" in raw:
+        return False
+    try:
+        text = raw.decode("utf-8-sig", errors="strict")
+    except UnicodeDecodeError:
+        return False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _ENV_ASSIGN_RE.match(line)
+        if not match:
+            return False
+        key_upper = match.group(1).upper()
+        if not key_upper.startswith(_PUBLIC_FRONTEND_VAR_PREFIXES):
+            return False
+        tokens = set(key_upper.split("_"))
+        if tokens & _SECRET_ENV_KEY_TOKENS:
+            return False
+        if any(sub in key_upper for sub in _SECRET_ENV_KEY_SUBSTRINGS):
+            return False
+        val = match.group(2).split(" #", 1)[0].strip().strip("'\"")
+        if val and _SECRET_ENV_VALUE_RE.search(val):
+            return False
+    return True
+
+
+def _is_frontend_package_dir(directory: Path) -> bool:
+    pkg = directory / "package.json"
+    try:
+        st = os.lstat(pkg)
+    except OSError:
+        return False
+    return not _is_reparse_or_symlink(st) and stat.S_ISREG(st.st_mode)
+
+
+def _is_allowed_public_frontend_env(path: Path, name: str, size: int) -> bool:
+    if not is_public_frontend_env_filename(name) or size > _MAX_PUBLIC_ENV_BYTES:
+        return False
+    if not _is_frontend_package_dir(path.parent):
+        return False
+    try:
+        with path.open("rb") as fh:
+            raw = fh.read(_MAX_PUBLIC_ENV_BYTES + 1)
+    except OSError:
+        return False
+    return len(raw) <= _MAX_PUBLIC_ENV_BYTES and is_safe_public_frontend_env_content(raw)
 
 
 def _is_reparse_or_symlink(info: os.stat_result) -> bool:
@@ -153,8 +288,11 @@ def _strip_unescaped_trailing_spaces(line: str) -> str:
     return line[:end]
 
 
-def parse_gitignore_lines(lines: list[str], base_prefix: str = "") -> list[_GitIgnoreRule]:
+def parse_gitignore_lines(
+    lines: list[str], base_prefix: str = "", *, source: str = "gitignore"
+) -> list[_GitIgnoreRule]:
     rules: list[_GitIgnoreRule] = []
+    flags = re.IGNORECASE if os.name == "nt" else 0
     for raw in lines:
         line = _strip_unescaped_trailing_spaces(raw.rstrip("\r\n"))
         if not line or line.startswith("#"):
@@ -178,7 +316,7 @@ def parse_gitignore_lines(lines: list[str], base_prefix: str = "") -> list[_GitI
         if not line:
             continue
         try:
-            compiled = re.compile(_glob_to_regex(line))
+            compiled = re.compile(_glob_to_regex(line), flags)
         except re.error:
             continue
         rules.append(
@@ -188,30 +326,40 @@ def parse_gitignore_lines(lines: list[str], base_prefix: str = "") -> list[_GitI
                 dir_only=dir_only,
                 anchored=anchored,
                 base_prefix=base_prefix,
+                source=source,
             )
         )
     return rules
 
 
-def _load_gitignore(directory: Path, base_prefix: str) -> list[_GitIgnoreRule]:
-    gi_path = directory / ".gitignore"
+def _load_ignore_file(
+    directory: Path, filename: str, base_prefix: str, *, source: str
+) -> list[_GitIgnoreRule]:
+    ig_path = directory / filename
     try:
-        st = os.lstat(gi_path)
+        st = os.lstat(ig_path)
     except OSError:
         return []
     if _is_reparse_or_symlink(st) or not stat.S_ISREG(st.st_mode) or st.st_size > 256 * 1024:
         return []
     try:
-        text = gi_path.read_text(encoding="utf-8", errors="ignore")
+        text = ig_path.read_text(encoding="utf-8-sig", errors="ignore")
     except OSError:
         return []
-    return parse_gitignore_lines(text.splitlines(), base_prefix=base_prefix)
+    return parse_gitignore_lines(text.splitlines(), base_prefix=base_prefix, source=source)
 
 
-def _is_gitignored(
+def _load_ignore_rules(directory: Path, base_prefix: str) -> list[_GitIgnoreRule]:
+    return [
+        *_load_ignore_file(directory, ".gitignore", base_prefix, source="gitignore"),
+        *_load_ignore_file(directory, ".aofignore", base_prefix, source="aofignore"),
+    ]
+
+
+def _match_ignore_source(
     rel_posix: str, *, is_dir: bool, rules: list[_GitIgnoreRule]
-) -> bool:
-    ignored = False
+) -> str | None:
+    ignored_source: str | None = None
     for rule in rules:
         if rule.dir_only and not is_dir:
             continue
@@ -224,8 +372,14 @@ def _is_gitignored(
             sub_path = rel_posix
         candidate = sub_path if rule.anchored else sub_path.rsplit("/", 1)[-1]
         if rule.regex.match(candidate):
-            ignored = not rule.negated
-    return ignored
+            ignored_source = None if rule.negated else rule.source
+    return ignored_source
+
+
+def _is_gitignored(
+    rel_posix: str, *, is_dir: bool, rules: list[_GitIgnoreRule]
+) -> bool:
+    return _match_ignore_source(rel_posix, is_dir=is_dir, rules=rules) is not None
 
 
 class _SnapshotCollector:
@@ -249,6 +403,7 @@ class _SnapshotCollector:
             "default_dirs": 0,
             "secret_files": 0,
             "gitignore": 0,
+            "aofignore": 0,
             "symlinks": 0,
         }
         self.warnings: list[str] = []
@@ -267,7 +422,7 @@ class _SnapshotCollector:
     def walk(self, directory: Path, rel_prefix: str, depth: int, rules: list[_GitIgnoreRule]) -> None:
         if depth > MAX_DEPTH:
             raise ValueError("UNSAFE_PATH")
-        local_rules = _load_gitignore(directory, rel_prefix)
+        local_rules = _load_ignore_rules(directory, rel_prefix)
         active_rules = [*rules, *local_rules] if local_rules else rules
         try:
             with os.scandir(directory) as scanner:
@@ -302,8 +457,9 @@ class _SnapshotCollector:
             if name.casefold() in DEFAULT_EXCLUDED_DIRS:
                 self.excluded_counts["default_dirs"] += 1
                 return
-            if _is_gitignored(rel_posix, is_dir=True, rules=rules):
-                self.excluded_counts["gitignore"] += 1
+            ig_src = _match_ignore_source(rel_posix, is_dir=True, rules=rules)
+            if ig_src is not None:
+                self.excluded_counts[ig_src] += 1
                 return
             if not self._check_real_inside_base(path):
                 self.excluded_counts["symlinks"] += 1
@@ -313,11 +469,12 @@ class _SnapshotCollector:
         if not stat.S_ISREG(st.st_mode):
             self.excluded_counts["symlinks"] += 1
             return
-        if is_secret_filename(name):
+        if is_secret_filename(name) and not _is_allowed_public_frontend_env(path, name, st.st_size):
             self.excluded_counts["secret_files"] += 1
             return
-        if _is_gitignored(rel_posix, is_dir=False, rules=rules):
-            self.excluded_counts["gitignore"] += 1
+        ig_src = _match_ignore_source(rel_posix, is_dir=False, rules=rules)
+        if ig_src is not None:
+            self.excluded_counts[ig_src] += 1
             return
         self._register_file(rel_posix, name, path, st)
 
@@ -332,11 +489,26 @@ class _SnapshotCollector:
             raise ValueError("SNAPSHOT_CASE_COLLISION")
         self.seen_folded.add(folded)
         if len(self.entries) >= self.max_files:
-            raise ValueError("SNAPSHOT_TOO_MANY_FILES")
+            raise SnapshotLimitError(
+                "SNAPSHOT_TOO_MANY_FILES",
+                offending_path=rel_posix,
+                file_count=len(self.entries) + 1,
+                max_files=self.max_files,
+            )
         if st.st_size > self.max_file_bytes:
-            raise ValueError("SNAPSHOT_FILE_TOO_LARGE")
+            raise SnapshotLimitError(
+                "SNAPSHOT_FILE_TOO_LARGE",
+                offending_path=rel_posix,
+                size_bytes=st.st_size,
+                limit_bytes=self.max_file_bytes,
+            )
         if self.total_uncompressed + st.st_size > self.max_uncompressed_bytes:
-            raise ValueError("SNAPSHOT_UNCOMPRESSED_TOO_LARGE")
+            raise SnapshotLimitError(
+                "SNAPSHOT_UNCOMPRESSED_TOO_LARGE",
+                offending_path=rel_posix,
+                size_bytes=self.total_uncompressed + st.st_size,
+                limit_bytes=self.max_uncompressed_bytes,
+            )
         if name.casefold() in _SOFT_WARNING_NAMES:
             self._record_warning(
                 f"Included '{rel_posix}' (soft secret-like filename); verify no live secrets are stored."
@@ -366,9 +538,19 @@ def _write_canonical_tar_gz(
                         fst = os.fstat(fh.fileno())
                         size = fst.st_size
                         if size > max_file_bytes:
-                            raise ValueError("SNAPSHOT_FILE_TOO_LARGE")
+                            raise SnapshotLimitError(
+                                "SNAPSHOT_FILE_TOO_LARGE",
+                                offending_path=rel_posix,
+                                size_bytes=size,
+                                limit_bytes=max_file_bytes,
+                            )
                         if total_written + size > max_uncompressed_bytes:
-                            raise ValueError("SNAPSHOT_UNCOMPRESSED_TOO_LARGE")
+                            raise SnapshotLimitError(
+                                "SNAPSHOT_UNCOMPRESSED_TOO_LARGE",
+                                offending_path=rel_posix,
+                                size_bytes=total_written + size,
+                                limit_bytes=max_uncompressed_bytes,
+                            )
                         head = fh.read(2)
                         fh.seek(0)
                         is_exec = (
@@ -439,7 +621,12 @@ def package_local_directory(
         )
         archive_sha256, size_bytes = _sha256_file(archive_path)
         if size_bytes > max_compressed_bytes:
-            raise ValueError("SNAPSHOT_ARCHIVE_TOO_LARGE")
+            raise SnapshotLimitError(
+                "SNAPSHOT_ARCHIVE_TOO_LARGE",
+                offending_path="archive.tar.gz",
+                size_bytes=size_bytes,
+                limit_bytes=max_compressed_bytes,
+            )
         return SnapshotPackage(
             archive_path=archive_path,
             archive_sha256=archive_sha256,

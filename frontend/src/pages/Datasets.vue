@@ -38,7 +38,7 @@ const refresh = ref(0)
 const refreshVersions = ref(0)
 const refreshCandidates = ref(0)
 const refreshRuns = ref(0)
-const candidateFilter = ref<'' | 'DRAFT' | 'APPROVED' | 'REJECTED'>('')
+const candidateFilter = ref<'' | 'DRAFT' | 'APPROVED' | 'REJECTED' | 'SUPERSEDED'>('')
 const selectedCandidateIds = ref(new Set<string>())
 const pendingSnapshotId = ref('')
 
@@ -115,7 +115,7 @@ const referenceSnapshots = computed(() =>
   (projectSnapshots.data.value ?? []).filter(s => s.authority_tier === 'T1' || s.authority_tier === 'T2'),
 )
 const runtimeSnapshots = computed(() =>
-  (projectSnapshots.data.value ?? []).filter(s => s.authority_tier === 'T4'),
+  (projectSnapshots.data.value ?? []).filter(s => s.authority_tier === 'T3' || s.authority_tier === 'T4'),
 )
 const modelProfiles = computed(() => modelSettings.data.value?.profiles ?? [])
 const selectedPlaybook = computed(() =>
@@ -127,6 +127,7 @@ const dialog = ref<'create' | 'import' | 'generate' | 'editCandidate' | 'publish
 const save = useAction()
 const downloadAction = useAction()
 const reviewAction = useAction()
+const reviewingCandidateKey = ref('')
 const notice = ref('')
 
 // Create / import state
@@ -238,7 +239,12 @@ function openGenerateDialog() {
   dialog.value = 'generate'
 }
 
+function isCandidateImmutable(cand: EvaluationCandidate) {
+  return Boolean(cand.published_dataset_version_id) || cand.approval_status === 'SUPERSEDED'
+}
+
 function openEditCandidate(cand: EvaluationCandidate) {
+  if (isCandidateImmutable(cand)) return
   save.error.value = undefined
   editJsonError.value = ''
   editingCandidate.value = cand
@@ -283,13 +289,29 @@ function updateSensitivity() {
 }
 
 function toggleCandidate(cand: EvaluationCandidate, checked: boolean) {
-  if (cand.approval_status !== 'APPROVED') return
+  if (cand.approval_status !== 'APPROVED' || isCandidateImmutable(cand)) return
   if (checked) selectedCandidateIds.value.add(cand.id)
   else selectedCandidateIds.value.delete(cand.id)
 }
 
 const confirmedOracleSupport = ref(new Set<string>())
 const selectedEvalModes = ref<Record<string, 'DETERMINISTIC_COMPONENT' | 'HYBRID' | 'SEMANTIC_OR_HUMAN'>>({})
+const selectedSemanticVerifiers = ref<Record<string, 'JUDGE' | 'HUMAN_REVIEW'>>({})
+
+function defaultHybridVerifier(): 'JUDGE' | 'HUMAN_REVIEW' {
+  if (selected.value && !selected.value.allow_external_llm && !modelProfiles.value.some(p => p.is_local)) {
+    return 'HUMAN_REVIEW'
+  }
+  return 'JUDGE'
+}
+
+function effectiveHybridVerifier(cand: EvaluationCandidate): 'JUDGE' | 'HUMAN_REVIEW' {
+  return selectedSemanticVerifiers.value[oracleConfirmKey(cand)] ?? defaultHybridVerifier()
+}
+
+function setSelectedSemanticVerifier(cand: EvaluationCandidate, verifier: 'JUDGE' | 'HUMAN_REVIEW') {
+  selectedSemanticVerifiers.value = { ...selectedSemanticVerifiers.value, [oracleConfirmKey(cand)]: verifier }
+}
 
 function oracleConfirmKey(cand: EvaluationCandidate) {
   return `${cand.id}:${cand.content_sha256}`
@@ -308,7 +330,7 @@ function candidateNeedsOracleConfirm(cand: EvaluationCandidate) {
 }
 
 function candidateNeedsScopeDecision(cand: EvaluationCandidate) {
-  return Boolean(cand.provenance_json.test_design?.requires_scope_decision) && cand.approval_status !== 'APPROVED'
+  return Boolean(cand.provenance_json.test_design?.requires_scope_decision) && cand.approval_status !== 'APPROVED' && !isCandidateImmutable(cand)
 }
 
 function effectiveEvalMode(cand: EvaluationCandidate) {
@@ -328,6 +350,7 @@ function setSelectedEvalMode(
 }
 
 function approveDisabled(cand: EvaluationCandidate) {
+  if (isCandidateImmutable(cand)) return true
   const key = oracleConfirmKey(cand)
   if (candidateNeedsOracleConfirm(cand) && !confirmedOracleSupport.value.has(key)) return true
   if (candidateNeedsScopeDecision(cand) && !selectedEvalModes.value[key]) return true
@@ -335,29 +358,38 @@ function approveDisabled(cand: EvaluationCandidate) {
 }
 
 async function reviewCandidate(cand: EvaluationCandidate, decision: 'APPROVED' | 'REJECTED') {
+  if (isCandidateImmutable(cand)) return
   const key = oracleConfirmKey(cand)
   const needsOracleConfirm = decision === 'APPROVED' && candidateNeedsOracleConfirm(cand)
   const chosenMode = decision === 'APPROVED' ? selectedEvalModes.value[key] : undefined
-  const chosenVerifier = chosenMode === 'HYBRID' ? 'JUDGE' : undefined
-  await reviewAction.run(async () => {
-    const updated = await api.json<EvaluationCandidate>(`/candidates/${encodeURIComponent(cand.id)}/review`, {
-      method: 'POST',
-      body: {
-        version_no: cand.version_no,
-        expected_content_sha256: cand.content_sha256,
-        decision,
-        confirm_oracle_support: needsOracleConfirm ? confirmedOracleSupport.value.has(key) : false,
-        ...(chosenMode ? { evaluation_mode: chosenMode } : {}),
-        ...(chosenVerifier ? { semantic_verifier: chosenVerifier } : {}),
-      },
+  const chosenVerifier = chosenMode === 'HYBRID' ? effectiveHybridVerifier(cand) : undefined
+  reviewingCandidateKey.value = `${cand.id}:${decision}`
+  try {
+    await reviewAction.run(async () => {
+      const updated = await api.json<EvaluationCandidate>(`/candidates/${encodeURIComponent(cand.id)}/review`, {
+        method: 'POST',
+        body: {
+          version_no: cand.version_no,
+          expected_content_sha256: cand.content_sha256,
+          decision,
+          confirm_oracle_support: needsOracleConfirm ? confirmedOracleSupport.value.has(key) : false,
+          ...(chosenMode ? { evaluation_mode: chosenMode } : {}),
+          ...(chosenVerifier ? { semantic_verifier: chosenVerifier } : {}),
+        },
+      })
+      confirmedOracleSupport.value.delete(key)
+      const nextModes = { ...selectedEvalModes.value }
+      delete nextModes[key]
+      selectedEvalModes.value = nextModes
+      const nextVerifiers = { ...selectedSemanticVerifiers.value }
+      delete nextVerifiers[key]
+      selectedSemanticVerifiers.value = nextVerifiers
+      if (updated.approval_status !== 'APPROVED') selectedCandidateIds.value.delete(updated.id)
+      refreshCandidates.value++
     })
-    confirmedOracleSupport.value.delete(key)
-    const nextModes = { ...selectedEvalModes.value }
-    delete nextModes[key]
-    selectedEvalModes.value = nextModes
-    if (updated.approval_status !== 'APPROVED') selectedCandidateIds.value.delete(updated.id)
-    refreshCandidates.value++
-  })
+  } finally {
+    reviewingCandidateKey.value = ''
+  }
 }
 
 function submit() {
@@ -518,6 +550,11 @@ onMounted(() => {
   if (qSnapshot) pendingSnapshotId.value = qSnapshot
 })
 
+watch(() => [route?.query?.project_id, route?.query?.snapshot_id] as const, ([qProject, qSnapshot]) => {
+  if (typeof qProject === 'string' && qProject) projectId.value = qProject
+  if (typeof qSnapshot === 'string' && qSnapshot) pendingSnapshotId.value = qSnapshot
+})
+
 watch(() => datasets.data.value, rows => {
   if (pendingSnapshotId.value && !selected.value && rows && rows.length) {
     openDataset(rows[0]!, 'candidates')
@@ -620,6 +657,7 @@ watch(() => datasets.data.value, rows => {
               <el-option value="DRAFT" :label="t('DRAFT')" />
               <el-option value="APPROVED" :label="t('APPROVED')" />
               <el-option value="REJECTED" :label="t('REJECTED')" />
+              <el-option value="SUPERSEDED" :label="t('SUPERSEDED')" />
             </el-select>
             <div v-if="!selectedProjectArchived" class="toolbar">
               <el-button
@@ -649,15 +687,23 @@ watch(() => datasets.data.value, rows => {
                 <div class="badge-row">
                   <el-checkbox
                     :model-value="selectedCandidateIds.has(cand.id)"
-                    :disabled="cand.approval_status !== 'APPROVED'"
+                    :disabled="cand.approval_status !== 'APPROVED' || isCandidateImmutable(cand)"
                     :aria-label="t('Select Case') + ' ' + cand.case_key"
                     @change="toggleCandidate(cand, $event === true)"
                   />
                   <strong>{{ cand.case_key }}</strong>
                   <el-tag
                     size="small"
-                    :type="cand.approval_status === 'APPROVED' ? 'success' : cand.approval_status === 'REJECTED' ? 'danger' : 'warning'"
+                    :type="cand.approval_status === 'APPROVED' ? 'success' : cand.approval_status === 'REJECTED' ? 'danger' : cand.approval_status === 'SUPERSEDED' ? 'info' : 'warning'"
                   >{{ t(cand.approval_status) }}</el-tag>
+                  <el-tag
+                    v-if="cand.published_dataset_version_id"
+                    size="small"
+                    type="success"
+                    effect="dark"
+                    :title="cand.published_dataset_version_id"
+                    :data-testid="'published-candidate-' + cand.case_key"
+                  >{{ t('Published') }}</el-tag>
                   <el-tag v-if="effectiveEvalMode(cand)" size="small" :type="effectiveEvalMode(cand) === 'DETERMINISTIC_COMPONENT' ? 'info' : 'primary'" effect="plain" :data-testid="'eval-mode-' + cand.case_key">
                     {{ t(effectiveEvalMode(cand)!) }}
                   </el-tag>
@@ -691,14 +737,16 @@ watch(() => datasets.data.value, rows => {
                     size="small"
                     type="success"
                     plain
-                    :loading="reviewAction.busy.value"
-                    :disabled="approveDisabled(cand)"
+                    :loading="reviewingCandidateKey === `${cand.id}:APPROVED` && reviewAction.busy.value"
+                    :disabled="reviewAction.busy.value || approveDisabled(cand)"
                     :data-testid="'approve-candidate-' + cand.case_key"
                     @click="reviewCandidate(cand, 'APPROVED')"
-                  ><CheckCircle2 :size="13" />{{ t('Approve') }}</el-button>
+                  ><CheckCircle2 v-if="!(reviewingCandidateKey === `${cand.id}:APPROVED` && reviewAction.busy.value)" :size="13" />{{ t('Approve') }}</el-button>
                   <el-button
                     size="small"
                     plain
+                    :disabled="isCandidateImmutable(cand)"
+                    :title="isCandidateImmutable(cand) ? t('Published or superseded candidates are immutable.') : undefined"
                     :data-testid="'edit-candidate-' + cand.case_key"
                     @click="openEditCandidate(cand)"
                   ><Edit3 :size="13" />{{ t('Edit') }}</el-button>
@@ -707,9 +755,12 @@ watch(() => datasets.data.value, rows => {
                     size="small"
                     type="danger"
                     plain
-                    :loading="reviewAction.busy.value"
+                    :loading="reviewingCandidateKey === `${cand.id}:REJECTED` && reviewAction.busy.value"
+                    :disabled="reviewAction.busy.value || isCandidateImmutable(cand)"
+                    :title="isCandidateImmutable(cand) ? t('Published or superseded candidates are immutable.') : undefined"
+                    :data-testid="'reject-candidate-' + cand.case_key"
                     @click="reviewCandidate(cand, 'REJECTED')"
-                  ><XCircle :size="13" />{{ t('Reject') }}</el-button>
+                  ><XCircle v-if="!(reviewingCandidateKey === `${cand.id}:REJECTED` && reviewAction.busy.value)" :size="13" />{{ t('Reject') }}</el-button>
                 </div>
               </div>
 
@@ -774,6 +825,16 @@ watch(() => datasets.data.value, rows => {
                     {{ t('Scope to DETERMINISTIC_COMPONENT (component/protocol/routing only)') }}
                   </el-radio>
                 </el-radio-group>
+                <div v-if="selectedEvalModes[oracleConfirmKey(cand)] === 'HYBRID'" class="verifier-picker" :data-testid="'semantic-verifier-' + cand.case_key">
+                  <span class="meta"><strong>{{ t('Semantic Verifier') }}</strong></span>
+                  <el-radio-group
+                    :model-value="effectiveHybridVerifier(cand)"
+                    @update:model-value="setSelectedSemanticVerifier(cand, $event as 'JUDGE' | 'HUMAN_REVIEW')"
+                  >
+                    <el-radio value="JUDGE" :data-testid="'verifier-judge-' + cand.case_key">{{ t('LLM Judge (requires configured Judge model)') }}</el-radio>
+                    <el-radio value="HUMAN_REVIEW" :data-testid="'verifier-human-' + cand.case_key">{{ t('Human Review (no external LLM required)') }}</el-radio>
+                  </el-radio-group>
+                </div>
               </div>
 
               <div class="two-col">
@@ -930,7 +991,7 @@ watch(() => datasets.data.value, rows => {
             </el-select>
           </label>
           <div class="two-col">
-            <label>{{ t('Runtime Snapshot (T4, Optional)') }}
+            <label>{{ t('Runtime Snapshot (T3/T4, Optional)') }}
               <el-select v-model="genForm.runtime_knowledge_snapshot_id" clearable filterable>
                 <el-option
                   v-for="s in runtimeSnapshots"
@@ -1097,16 +1158,22 @@ watch(() => datasets.data.value, rows => {
 .file-control .meta { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; }
 .cand-toolbar { justify-content: space-between; margin-bottom: 12px; }
 .cand-list { display: grid; gap: 12px; }
-.cand-card { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+.cand-card { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); transition: border-color .16s var(--ease); }
+.cand-card:hover { border-color: var(--el-color-primary-light-5); }
 .cand-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
 .oracle-box { display: grid; gap: 6px; padding: 8px 10px; border-radius: 8px; background: var(--subtle); border: 1px solid var(--border); }
+.scope-box :deep(.el-radio-group) { display: grid; gap: 8px; align-items: start; }
+.scope-box :deep(.el-radio) { height: auto; margin-right: 0; white-space: normal; align-items: flex-start; }
+.scope-box :deep(.el-radio__input) { margin-top: 2px; }
+.scope-box :deep(.el-radio__label) { white-space: normal; line-height: 1.45; }
+.verifier-picker { display: grid; gap: 6px; padding-top: 8px; margin-top: 4px; border-top: 1px dashed var(--border); }
 .span-row { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: 12.5px; }
 .quote { color: var(--text); }
 .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 @media (width <= 640px) {
   .two-col { grid-template-columns: minmax(0, 1fr); }
 }
-.mini-code { margin: 4px 0 0; padding: 8px; border-radius: 6px; background: var(--subtle); border: 1px solid var(--border); font-size: 11.5px; max-height: 150px; overflow: auto; }
+.mini-code { margin: 4px 0 0; padding: 8px; border-radius: 6px; background: var(--subtle); border: 1px solid var(--border); font-size: 11.5px; max-height: 150px; overflow: auto; scrollbar-width: thin; }
 .advanced-gen-wrap { display: grid; gap: 6px; }
 .advanced-gen-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .empty-msg { padding: 18px 0; text-align: center; }

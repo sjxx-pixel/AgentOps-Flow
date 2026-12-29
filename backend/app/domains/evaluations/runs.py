@@ -9,9 +9,13 @@ Delegates business responsibilities to cohesive internal modules:
 
 from __future__ import annotations
 
+import json
+from typing import Any
+
 from sqlalchemy import func, or_
 
 from app.core.db import scoped
+from app.core.redaction import Redactor
 from app.domains.audit import append
 from app.domains.projects import require_operator
 from app.models import EvalCase, EvalCaseResult, EvalRun
@@ -133,6 +137,81 @@ def run_has_authoritative_verification_cases(db, ctx, eval_run_id: str) -> bool:
     return found is not None
 
 
+_CASE_FIELD_MAX_STR = 4096
+_CASE_FIELD_MAX_ITEMS = 64
+_CASE_FIELD_MAX_DEPTH = 6
+_CASE_FIELD_MAX_JSON_CHARS = 8192
+_TRUNCATED_SUFFIX = "... [truncated]"
+_DEFAULT_CASE_REDACTOR = Redactor()
+
+
+def _redact_and_bound_node(value: Any, redactor: Redactor, depth: int) -> tuple[Any, bool]:
+    if value is None or isinstance(value, (bool, int, float)):
+        return value, False
+    if isinstance(value, str):
+        redacted = redactor.redact(value)
+        if len(redacted) > _CASE_FIELD_MAX_STR:
+            return redacted[:_CASE_FIELD_MAX_STR] + _TRUNCATED_SUFFIX, True
+        return redacted, False
+    if depth >= _CASE_FIELD_MAX_DEPTH:
+        summary = redactor.redact(json.dumps(value, ensure_ascii=False, default=str))
+        if len(summary) > _CASE_FIELD_MAX_STR:
+            return summary[:_CASE_FIELD_MAX_STR] + _TRUNCATED_SUFFIX, True
+        return summary, True
+    if isinstance(value, list):
+        truncated = len(value) > _CASE_FIELD_MAX_ITEMS
+        out_list: list[Any] = []
+        for item in value[:_CASE_FIELD_MAX_ITEMS]:
+            bounded, child_trunc = _redact_and_bound_node(item, redactor, depth + 1)
+            out_list.append(bounded)
+            truncated = truncated or child_trunc
+        return out_list, truncated
+    if isinstance(value, dict):
+        items = list(value.items())
+        truncated = len(items) > _CASE_FIELD_MAX_ITEMS
+        out_dict: dict[str, Any] = {}
+        for k, v in items[:_CASE_FIELD_MAX_ITEMS]:
+            rk = redactor.redact(str(k))
+            bounded, child_trunc = _redact_and_bound_node(v, redactor, depth + 1)
+            out_dict[rk] = bounded
+            truncated = truncated or child_trunc
+        return out_dict, truncated
+    text = redactor.redact(str(value))
+    if len(text) > _CASE_FIELD_MAX_STR:
+        return text[:_CASE_FIELD_MAX_STR] + _TRUNCATED_SUFFIX, True
+    return text, False
+
+
+def _bound_case_payload(value: Any, redactor: Redactor = _DEFAULT_CASE_REDACTOR) -> tuple[Any, bool]:
+    if value is None:
+        return None, False
+    bounded, truncated = _redact_and_bound_node(value, redactor, 0)
+    serialized = json.dumps(bounded, ensure_ascii=False, default=str)
+    if len(serialized) > _CASE_FIELD_MAX_JSON_CHARS:
+        return serialized[:_CASE_FIELD_MAX_JSON_CHARS] + _TRUNCATED_SUFFIX, True
+    return bounded, truncated
+
+
+def _extract_actual_output(result: EvalCaseResult) -> Any:
+    ev = result.evidence_json
+    if not isinstance(ev, dict):
+        return None
+    if "aof_actual_output" in ev:
+        return ev["aof_actual_output"]
+    if "actual_output" in ev:
+        return ev["actual_output"]
+    trials = ev.get("aof_trials")
+    if isinstance(trials, list):
+        for item in trials:
+            if not isinstance(item, dict):
+                continue
+            if "aof_actual_output" in item:
+                return item["aof_actual_output"]
+            if "actual_output" in item:
+                return item["actual_output"]
+    return None
+
+
 def cases(db, ctx, identifier, status, review_status, page, size):
     load_eval(db, ctx, identifier)
     query = results_query(ctx, identifier)
@@ -145,6 +224,11 @@ def cases(db, ctx, identifier, status, review_status, page, size):
 
     def view(pair):
         result, case = pair
+        inp, t_in = _bound_case_payload(case.input_json)
+        exp_out, t_exp = _bound_case_payload(case.expected_output_json)
+        exp_tools, t_tools = _bound_case_payload(case.expected_tools_json)
+        exp_ctx, t_ctx = _bound_case_payload(case.expected_contexts_json)
+        act_out, t_act = _bound_case_payload(_extract_actual_output(result))
         return dict(
             case_key=case.case_key,
             category=case.category,
@@ -152,6 +236,12 @@ def cases(db, ctx, identifier, status, review_status, page, size):
             requires_authoritative_verification=case.requires_authoritative_verification,
             evaluation_mode=case.evaluation_mode,
             case_verification_spec_json=case.case_verification_spec_json,
+            input=inp,
+            expected_output=exp_out,
+            expected_tools=exp_tools,
+            expected_contexts=exp_ctx,
+            actual_output=act_out,
+            output_truncated=bool(t_in or t_exp or t_tools or t_ctx or t_act),
             result=EvalCaseResultView.model_validate(result),
         )
 

@@ -7,11 +7,19 @@ from collections import OrderedDict
 from dataclasses import asdict
 from datetime import UTC, datetime
 from http.client import HTTPException
+from pathlib import Path
 
 from .client import Client, RequestError
+from .compose_deps import (
+    inspect_project_dependencies,
+    start_project_dependencies,
+    stop_project_dependencies,
+)
 from .config import Config
+from .data_package import package_local_data
 from .discovery import directory_identity, discover
 from .health import probe
+from .network_addrs import normalize_bind_address
 from .knowledge_files import read_knowledge_files
 from .process import ManagedProcessIdentity, ProcessManager
 from .process_linux import LinuxProcessManager
@@ -109,6 +117,39 @@ class HostAgent:
             except OSError:
                 pass
 
+    def _exit_failure_reason(self, row: dict) -> str | None:
+        if row.get("failure_reason"):
+            return row["failure_reason"]
+        code_fn = getattr(self.process, "last_exit_code", None)
+        if callable(code_fn) and row.get("pid"):
+            code = code_fn(_identity(row))
+            if isinstance(code, int) and code != 0:
+                return "PROCESS_EXITED_NONZERO"
+        return None
+
+    def _flush_logs_safe(self, identifier: str, row: dict, *, max_batches: int = 3) -> None:
+        try:
+            self._flush_logs(identifier, row, max_batches=max_batches)
+        except RequestError as exc:
+            if exc.status in {401, 403}:
+                raise
+
+    def _finish_runtime_command(self, identifier: str, row: dict, status: str) -> dict:
+        if status == "UNKNOWN":
+            return {
+                "status": "FAILED",
+                "error_code": "OWNERSHIP_UNVERIFIED",
+                "observation": _report(identifier, row, status),
+            }
+        if status == "EXITED":
+            self._flush_logs_safe(identifier, row)
+            return {
+                "observation": _report(
+                    identifier, row, status, self._exit_failure_reason(row)
+                )
+            }
+        return {"observation": _report(identifier, row, status)}
+
     def _inspect_safe(self, row: dict) -> str:
         try:
             return self.process.inspect(_identity(row))
@@ -173,7 +214,13 @@ class HostAgent:
             ):
                 continue
             status = self._inspect_safe(row)
-            observations.append(_report(identifier, row, status))
+            if status == "EXITED":
+                self._flush_logs_safe(identifier, row)
+                observations.append(
+                    _report(identifier, row, status, self._exit_failure_reason(row))
+                )
+            else:
+                observations.append(_report(identifier, row, status))
         return observations
 
     def _flush_logs(
@@ -251,11 +298,11 @@ class HostAgent:
         return pids
 
     def _check_ports_command(self, payload: dict) -> dict:
-        bind_address = payload.get("bind_address", "127.0.0.1")
+        bind_address = normalize_bind_address(payload.get("bind_address", "127.0.0.1"))
         raw_ports = payload.get("ports") or []
         raw_exclude = payload.get("exclude_ports") or []
         if (
-            bind_address not in ("127.0.0.1", "::1")
+            bind_address is None
             or not isinstance(raw_ports, list)
             or not isinstance(raw_exclude, list)
         ):
@@ -345,6 +392,20 @@ class HostAgent:
         identity_fn = self._make_identity_fn(root_path)
         if mode == "check_ports":
             return self._check_ports_command(payload)
+        if mode == "compose_deps_inspect":
+            return {
+                "result_json": inspect_project_dependencies(
+                    root_path,
+                    rel,
+                    compose_file=payload.get("compose_file"),
+                    selected_services=payload.get("selected_services"),
+                    local_service_ports=payload.get("local_service_ports"),
+                    external_hints=payload.get("external_hints"),
+                    managed_pids=self._managed_pids(),
+                    check_port_available=self.process.check_port_available,
+                    inspect_port_owner=getattr(self.process, "inspect_port_owner", None),
+                )
+            }
         if mode == "knowledge_read":
             return {
                 "result_json": read_knowledge_files(
@@ -430,6 +491,71 @@ class HostAgent:
                 kwargs[key] = payload[key]
         return {"result_json": capture_and_upload_snapshot(root_path, rel, **kwargs)}
 
+    def _execute_data_package(self, command: dict) -> dict:
+        payload = command["payload_json"]
+        self._refresh_roots()
+        root_path = self.config.root(payload["opaque_root_key"])
+        self._verify_start_directory(root_path, payload)
+        project_rel = payload.get("relative_path", ".")
+        source_rel = str(payload.get("source_relative_path") or "").strip()
+        payload_kind = str(payload.get("payload_kind") or "SQLITE_DB")
+        if payload_kind not in {"SQLITE_DB", "DIRECTORY_ARCHIVE", "SQL_DUMP"}:
+            raise ValueError("UNSUPPORTED_PAYLOAD_KIND")
+        project_dir = (
+            root_path if project_rel in {"", "."} else (root_path / project_rel)
+        ).resolve()
+        if not project_dir.is_relative_to(root_path.resolve()):
+            raise ValueError("UNSAFE_PATH")
+        staging_dir = Path(self.config.path).parent / "bootstrap-staging"
+        ext = (
+            ".sqlite3"
+            if payload_kind == "SQLITE_DB"
+            else (".tar.gz" if payload_kind == "DIRECTORY_ARCHIVE" else ".sql")
+        )
+        out_path = staging_dir / f"{command['id']}{ext}"
+        max_bytes = int(payload.get("max_bytes") or 256 * 1024 * 1024)
+        res = package_local_data(
+            project_dir,
+            source_rel,
+            payload_kind,  # type: ignore[arg-type]
+            out_path,
+            max_bytes=max_bytes,
+        )
+        return {"result_json": res.to_dict()}
+
+    def _execute_compose_deps(self, command: dict) -> dict:
+        payload = command["payload_json"]
+        self._refresh_roots()
+        root_path = self.config.root(payload["opaque_root_key"])
+        self._verify_start_directory(root_path, payload)
+        rel = payload.get("relative_path", ".")
+        action = str(payload.get("action") or "").upper()
+        common_kwargs = dict(
+            compose_file=payload.get("compose_file"),
+            services=payload.get("services"),
+            local_service_ports=payload.get("local_service_ports"),
+            external_hints=payload.get("external_hints"),
+            managed_pids=self._managed_pids(),
+            check_port_available=self.process.check_port_available,
+            inspect_port_owner=getattr(self.process, "inspect_port_owner", None),
+        )
+        if action == "START":
+            return {"result_json": start_project_dependencies(root_path, rel, **common_kwargs)}
+        if action == "STOP":
+            return {"result_json": stop_project_dependencies(root_path, rel, **common_kwargs)}
+        raise ValueError("UNSUPPORTED_COMMAND")
+
+    def _dispatch_aux_command(self, kind: str, command: dict, payload: dict) -> dict | None:
+        if kind == "DISCOVER":
+            return self._execute_discover(payload)
+        if kind == "SNAPSHOT":
+            return self._execute_snapshot(command)
+        if kind == "DATA_PACKAGE":
+            return self._execute_data_package(command)
+        if kind == "COMPOSE_DEPS":
+            return self._execute_compose_deps(command)
+        return None
+
     def _execute(self, command):
         identifier = command["target_id"]
         kind = command["command_type"]
@@ -439,10 +565,9 @@ class HostAgent:
             command["expires_at"]
         ) <= datetime.now(UTC):
             raise ValueError("COMMAND_EXPIRED")
-        if kind == "DISCOVER":
-            return self._execute_discover(payload)
-        if kind == "SNAPSHOT":
-            return self._execute_snapshot(command)
+        aux = self._dispatch_aux_command(kind, command, payload)
+        if aux is not None:
+            return aux
         if kind not in {"START", "STOP", "OBSERVE"}:
             raise ValueError("UNSUPPORTED_COMMAND")
         row = self.active.get(identifier)
@@ -514,13 +639,7 @@ class HostAgent:
             )
         except OSError:
             status = "UNKNOWN"
-        if status == "UNKNOWN":
-            return {
-                "status": "FAILED",
-                "error_code": "OWNERSHIP_UNVERIFIED",
-                "observation": _report(identifier, row, status),
-            }
-        return {"observation": _report(identifier, row, status)}
+        return self._finish_runtime_command(identifier, row, status)
 
     def _queue_result(
         self, command_id: str, result: dict, identifier: str, terminal: bool, attempts: int
@@ -596,6 +715,21 @@ class HostAgent:
                 "SNAPSHOT_CASE_COLLISION",
                 "SNAPSHOT_UPLOAD_FAILED",
                 "SECRET_FILE_DETECTED",
+                "DATA_SOURCE_NOT_FOUND",
+                "DATA_SOURCE_EMPTY",
+                "INVALID_SQLITE_FILE",
+                "INVALID_SQL_DUMP",
+                "DATA_PACKAGE_TOO_LARGE",
+                "UNSUPPORTED_PAYLOAD_KIND",
+                "DOCKER_NOT_INSTALLED",
+                "DOCKER_DAEMON_UNAVAILABLE",
+                "DOCKER_COMMAND_TIMEOUT",
+                "DEPENDENCY_PORT_CONFLICT",
+                "COMPOSE_UP_FAILED",
+                "COMPOSE_STOP_FAILED",
+                "COMPOSE_FILE_NOT_FOUND",
+                "INVALID_COMPOSE_FILE",
+                "UNKNOWN_COMPOSE_SERVICE",
             }:
                 code = "COMMAND_FAILED"
             result = {"status": "FAILED", "error_code": code}
@@ -723,8 +857,10 @@ class HostAgent:
             return
         state = self._inspect_safe(row)
         if state == "EXITED":
+            self._flush_logs_safe(identifier, row)
             self.client.request(
-                f"/runtimes/{identifier}/observe", _report(identifier, row, "EXITED")
+                f"/runtimes/{identifier}/observe",
+                _report(identifier, row, "EXITED", self._exit_failure_reason(row)),
             )
             self._forget(identifier)
             return

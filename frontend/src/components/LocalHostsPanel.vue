@@ -33,6 +33,7 @@ const copied = ref('')
 
 const rootDialogHost = ref<DevelopmentHost>()
 const revokingHost = ref<DevelopmentHost>()
+const busyTargetId = ref('')
 const rootForm = reactive({ display_label: '', opaque_root_key: '' })
 const selectedFolderPath = ref('')
 const lastAutoDerived = reactive({ label: '', key: '' })
@@ -142,17 +143,22 @@ function requestRevokeHost(host: DevelopmentHost) {
   revokingHost.value = host
 }
 
-function confirmRevokeHost() {
+async function confirmRevokeHost() {
   const host = revokingHost.value
   if (!host) return
-  return mutating.run(async () => {
-    await api.json<DevelopmentHost>(`/local-workspace/hosts/${encodeURIComponent(host.id)}/revoke`, {
-      method: 'POST',
-      body: { version_no: host.version_no },
+  busyTargetId.value = host.id
+  try {
+    await mutating.run(async () => {
+      await api.json<DevelopmentHost>(`/local-workspace/hosts/${encodeURIComponent(host.id)}/revoke`, {
+        method: 'POST',
+        body: { version_no: host.version_no },
+      })
+      revokingHost.value = undefined
+      await load()
     })
-    revokingHost.value = undefined
-    await load()
-  })
+  } finally {
+    busyTargetId.value = ''
+  }
 }
 
 function openAddRoot(host: DevelopmentHost) {
@@ -200,22 +206,27 @@ function addRoot() {
   })
 }
 
-function revokeRoot(root: AuthorizedRoot) {
-  return mutating.run(async () => {
-    await api.json<AuthorizedRoot>(`/local-workspace/roots/${encodeURIComponent(root.id)}/revoke`, {
-      method: 'POST',
-      body: { version_no: root.version_no },
-    })
-    const owner = hosts.value.find(h => h.id === root.host_id)
-    if (isBuiltInDesktopHost(owner)) {
-      try {
-        await desktopUnregisterHostRoot(root.opaque_root_key)
-      } catch {
-        // Best-effort cleanup of local hostd entry after Control Plane revocation.
+async function revokeRoot(root: AuthorizedRoot) {
+  busyTargetId.value = root.id
+  try {
+    await mutating.run(async () => {
+      await api.json<AuthorizedRoot>(`/local-workspace/roots/${encodeURIComponent(root.id)}/revoke`, {
+        method: 'POST',
+        body: { version_no: root.version_no },
+      })
+      const owner = hosts.value.find(h => h.id === root.host_id)
+      if (isBuiltInDesktopHost(owner)) {
+        try {
+          await desktopUnregisterHostRoot(root.opaque_root_key)
+        } catch {
+          // Best-effort cleanup of local hostd entry after Control Plane revocation.
+        }
       }
-    }
-    await load()
-  })
+      await load()
+    })
+  } finally {
+    busyTargetId.value = ''
+  }
 }
 
 function openDiscovery() {
@@ -307,10 +318,11 @@ python -m aof_hostd run</code></pre>
               type="danger"
               plain
               :data-testid="'revoke-host-btn-' + host.name"
-              :loading="mutating.busy.value"
+              :loading="busyTargetId === host.id && mutating.busy.value"
+              :disabled="mutating.busy.value"
               @click="requestRevokeHost(host)"
             >
-              <ShieldOff :size="14" />{{ t('Revoke Host') }}
+              <ShieldOff v-if="!(busyTargetId === host.id && mutating.busy.value)" :size="14" />{{ t('Revoke Host') }}
             </el-button>
           </div>
         </div>
@@ -330,7 +342,8 @@ python -m aof_hostd run</code></pre>
               size="small"
               text
               type="danger"
-              :loading="mutating.busy.value"
+              :loading="busyTargetId === root.id && mutating.busy.value"
+              :disabled="mutating.busy.value"
               @click="revokeRoot(root)"
             >
               {{ t('Revoke Directory') }}
@@ -378,7 +391,7 @@ python -m aof_hostd run</code></pre>
             :loading="pickingFolder"
             @click="browseLocalFolder"
           >
-            <FolderOpen :size="14" />{{ t('Browse Folder...') }}
+            <FolderOpen v-if="!pickingFolder" :size="14" />{{ t('Browse Folder...') }}
           </el-button>
           <code v-if="selectedFolderPath" class="picked-path" data-testid="desktop-picked-folder-path">{{ selectedFolderPath }}</code>
         </div>
@@ -446,7 +459,8 @@ python -m aof_hostd run</code></pre>
 .callout { padding: 14px; border-radius: 10px; background: var(--subtle); border: 1px solid var(--border); }
 .cli-box { margin: 8px 0 0; padding: 10px 12px; border-radius: 8px; background: var(--surface); border: 1px solid var(--border); overflow-x: auto; font-size: 12px; }
 .host-grid { display: grid; gap: 14px; }
-.host-card { padding: 16px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface); display: grid; gap: 10px; min-width: 0; }
+.host-card { padding: 16px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface); display: grid; gap: 10px; min-width: 0; transition: border-color .16s var(--ease); }
+.host-card:hover { border-color: var(--el-color-primary-light-5); }
 .host-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; flex: 1 1 240px; }
 .roots-block { border-top: 1px solid var(--border); padding-top: 10px; display: grid; gap: 8px; }
 .roots-head { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }

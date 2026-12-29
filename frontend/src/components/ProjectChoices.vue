@@ -51,10 +51,11 @@ button {
   padding: 12px;
   text-align: start;
   font-size: 14px;
-  transition: border-color .16s, background .16s;
+  transition: border-color .16s, background-color .16s, transform .16s var(--ease);
 }
 
 button:hover { border-color: var(--focus); background: var(--canvas); }
+button:active { transform: scale(.99); }
 button > span { min-width: 0; }
 button > svg { color: var(--muted); margin-left: auto; }
 strong, small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

@@ -1,6 +1,7 @@
 """Validate confirmed services and reserve their ports without executing host code."""
 
 import hashlib
+import ipaddress
 import re
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
@@ -46,15 +47,151 @@ from .state_machine import set_health as set_health
 from .state_machine import transition as transition
 
 
-def _invalid_profile() -> ServiceError:
+def _invalid_profile(detail: str | None = None) -> ServiceError:
     return ServiceError(
-        422, "INVALID_LAUNCH_PROFILE", "Expected a direct, shell-free launch profile"
+        422,
+        "INVALID_LAUNCH_PROFILE",
+        detail or "Expected a direct, shell-free launch profile",
     )
 
 
 CONDA_ENV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SCRIPT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:._/@-]{0,79}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+SHELL_META_RE = re.compile(r"[&|;<>`]")
+ENV_VAR_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+BLOCKED_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "PATHEXT",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONSTARTUP",
+        "PYTHONUSERBASE",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "COMSPEC",
+        "SYSTEMROOT",
+    }
+)
+
+
+def _validate_bind_address(raw: Any) -> str:
+    if not isinstance(raw, str):
+        raise ServiceError(422, "INVALID_ADDRESS", "Expected a valid IPv4 or IPv6 bind address")
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > 64 or "%" in cleaned or "/" in cleaned:
+        raise ServiceError(422, "INVALID_ADDRESS", "Expected a valid IPv4 or IPv6 bind address")
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError as exc:
+        raise ServiceError(422, "INVALID_ADDRESS", "Expected a valid IPv4 or IPv6 bind address") from exc
+    if addr.is_multicast:
+        raise ServiceError(422, "INVALID_ADDRESS", "Multicast bind addresses are not allowed")
+    return str(addr)
+
+
+def _bind_addrs_conflict(a: str, b: str) -> bool:
+    try:
+        ip_a = ipaddress.ip_address(a)
+        ip_b = ipaddress.ip_address(b)
+    except ValueError:
+        return a == b
+    if isinstance(ip_a, ipaddress.IPv6Address) and ip_a.ipv4_mapped is not None:
+        ip_a = ip_a.ipv4_mapped
+    if isinstance(ip_b, ipaddress.IPv6Address) and ip_b.ipv4_mapped is not None:
+        ip_b = ip_b.ipv4_mapped
+    if ip_a.version == ip_b.version:
+        wild = "0.0.0.0" if ip_a.version == 4 else "::"
+        return str(ip_a) == wild or str(ip_b) == wild or ip_a == ip_b
+    return str(ip_a) == "::" or str(ip_b) == "::"
+
+
+def _validate_extra_args(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or len(raw) > 16:
+        raise _invalid_profile("Extra CLI arguments must be a list of at most 16 safe arguments")
+    out: list[str] = []
+    for item in raw:
+        if (
+            not isinstance(item, str)
+            or not item
+            or len(item) > 256
+            or any(ord(ch) < 32 for ch in item)
+            or SHELL_META_RE.search(item)
+        ):
+            raise _invalid_profile(
+                "Extra CLI arguments cannot contain control characters or shell metacharacters (& | ; < > `)"
+            )
+        out.append(item)
+    return tuple(out)
+
+
+def _validate_env_vars(raw: Any) -> tuple[tuple[str, str], ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict) or len(raw) > 32:
+        raise _invalid_profile("Environment variables must be a mapping of at most 32 entries")
+    items: list[tuple[str, str]] = []
+    for k, v in sorted(raw.items()):
+        if (
+            not isinstance(k, str)
+            or not isinstance(v, str)
+            or not ENV_VAR_KEY_RE.fullmatch(k)
+            or k.upper().startswith("AOF_")
+            or k.upper() in BLOCKED_ENV_KEYS
+        ):
+            raise _invalid_profile(
+                "Environment variable name is invalid or reserved (PATH/PYTHONPATH/AOF_* cannot be overridden)"
+            )
+        if len(v) > 1024 or any(ch in v for ch in ("\x00", "\r", "\n")):
+            raise _invalid_profile("Environment variable values must be single-line strings (<= 1024 chars)")
+        items.append((k, v))
+    return tuple(items)
+
+
+_WIN_ABS_VENV_RE = re.compile(r"^[A-Za-z]:[\\/].+")
+
+
+def _validate_external_venv_path(raw_path: Any) -> str:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise _invalid_profile("External virtualenv path is required")
+    if len(raw_path) > 512 or any(ord(ch) < 32 for ch in raw_path):
+        raise _invalid_profile(
+            "External virtualenv path must be an absolute local directory path without '..'"
+        )
+    cleaned = raw_path.strip()
+    if cleaned.startswith("\\\\") or cleaned.startswith("//"):
+        raise _invalid_profile(
+            "External virtualenv path must be an absolute local directory path without '..'"
+        )
+    parts = [p for p in re.split(r"[\\/]+", cleaned) if p]
+    if ".." in parts:
+        raise _invalid_profile(
+            "External virtualenv path must be an absolute local directory path without '..'"
+        )
+    if _WIN_ABS_VENV_RE.fullmatch(cleaned):
+        normalized = cleaned.rstrip("\\/")
+        if len(normalized) <= 2:
+            raise _invalid_profile(
+                "External virtualenv path must be an absolute local directory path without '..'"
+            )
+        return normalized
+    if cleaned.startswith("/"):
+        normalized = "/" + "/".join(parts)
+        if normalized == "/":
+            raise _invalid_profile(
+                "External virtualenv path must be an absolute local directory path without '..'"
+            )
+        return normalized
+    raise _invalid_profile(
+        "External virtualenv path must be an absolute local directory path without '..'"
+    )
 
 
 def _validate_python_env(raw: Any) -> tuple[str | None, str | None]:
@@ -70,12 +207,20 @@ def _validate_python_env(raw: Any) -> tuple[str | None, str | None]:
     if env_kind == "project_venv" and set(raw) == {"kind", "relative_dir"}:
         rel_dir = normalize_relative_path(raw["relative_dir"])
         if rel_dir == ".":
-            raise _invalid_profile()
+            raise _invalid_profile(
+                "Project virtualenv directory must be a safe relative subdirectory (e.g. .venv)"
+            )
         return "project_venv", rel_dir
+    if env_kind == "external_venv" and set(raw) == {"kind", "venv_path"}:
+        return "external_venv", _validate_external_venv_path(raw["venv_path"])
     if env_kind == "conda" and set(raw) == {"kind", "env_name"}:
         env_name = raw["env_name"]
-        if not isinstance(env_name, str) or not CONDA_ENV_RE.fullmatch(env_name):
-            raise _invalid_profile()
+        if not isinstance(env_name, str) or not env_name.strip():
+            raise _invalid_profile("Conda environment name is required")
+        if not CONDA_ENV_RE.fullmatch(env_name):
+            raise _invalid_profile(
+                "Conda environment name must start with a letter or digit and contain only letters, digits, dots, underscores, or hyphens"
+            )
         return "conda", env_name
     raise _invalid_profile()
 
@@ -187,8 +332,8 @@ def classify_port_override(
 
 def _validate_package_script_profile(
     profile: dict[str, Any],
-) -> tuple[str, tuple[str, ...], int, dict[str, str | None]]:
-    allowed_keys = {
+) -> tuple[str, tuple[str, ...], int, dict[str, Any]]:
+    required_keys = {
         "kind",
         "executable",
         "script_name",
@@ -197,7 +342,9 @@ def _validate_package_script_profile(
         "port",
         "shell",
     }
-    if set(profile) != allowed_keys:
+    optional_keys = {"bind_address", "extra_args", "env_vars"}
+    keys = set(profile)
+    if not required_keys <= keys or not keys <= (required_keys | optional_keys):
         raise _invalid_profile()
     executable = profile["executable"]
     script_name = profile["script_name"]
@@ -225,24 +372,37 @@ def _validate_package_script_profile(
         raise _invalid_profile()
     _, explicit_port = _explicit_script_port(script_command)
     if explicit_port is not None and explicit_port != port:
-        raise _invalid_profile()
+        raise _invalid_profile(
+            "Package script port must match the fixed port declared in the script command"
+        )
+    bind_addr = (
+        _validate_bind_address(profile["bind_address"])
+        if profile.get("bind_address") is not None
+        else "127.0.0.1"
+    )
+    extra_args = _validate_extra_args(profile.get("extra_args"))
+    env_vars = _validate_env_vars(profile.get("env_vars"))
     return (
         executable.casefold(),
         ("run", script_name),
         port,
         {
             "kind": "package_script",
+            "bind_address": bind_addr,
             "python_env_kind": None,
             "python_env_target": None,
             "script_name": script_name,
             "script_sha256": script_sha256,
+            "reload": False,
+            "extra_args": extra_args,
+            "env_vars": env_vars,
         },
     )
 
 
 def validate_launch_profile_full(
     profile: dict[str, Any],
-) -> tuple[str, tuple[str, ...], int, dict[str, str | None]]:
+) -> tuple[str, tuple[str, ...], int, dict[str, Any]]:
     """Validate direct Python/ASGI/Node or user-confirmed package_script profiles."""
     if not isinstance(profile, dict):
         raise _invalid_profile()
@@ -250,7 +410,7 @@ def validate_launch_profile_full(
         return _validate_package_script_profile(profile)
     keys = set(profile)
     required = {"executable", "args", "port", "shell"}
-    optional = {"kind", "python_env"}
+    optional = {"kind", "python_env", "bind_address", "reload", "extra_args", "env_vars"}
     if not required <= keys or not keys <= (required | optional):
         raise _invalid_profile()
     if "kind" in profile and profile["kind"] != "direct":
@@ -269,14 +429,36 @@ def validate_launch_profile_full(
     env_kind, env_target = _validate_python_env(profile.get("python_env"))
     if program == "node" and env_kind is not None:
         raise _invalid_profile()
+    bind_addr = (
+        _validate_bind_address(profile["bind_address"])
+        if profile.get("bind_address") is not None
+        else "127.0.0.1"
+    )
+    reload_raw = profile.get("reload", False)
+    if type(reload_raw) is not bool:
+        raise _invalid_profile("reload must be a boolean")
+    extra_args = _validate_extra_args(profile.get("extra_args"))
+    env_vars = _validate_env_vars(profile.get("env_vars"))
     if program in {"python", "python3"} and args[:2] == ["-m", "uvicorn"]:
-        if len(args) != 3 or not isinstance(args[2], str):
-            raise _invalid_profile()
+        valid_len = len(args) == 3 or (len(args) == 4 and args[3] == "--factory")
+        if not valid_len or not isinstance(args[2], str):
+            raise _invalid_profile(
+                "Uvicorn entrypoint must be in 'module:app' format (e.g. app.main:app)"
+            )
         module, _, attribute = args[2].partition(":")
         if not all(
             part.isidentifier() for part in (*module.split("."), *attribute.split("."))
         ):
-            raise _invalid_profile()
+            raise _invalid_profile(
+                "Uvicorn entrypoint must be in 'module:app' format (e.g. app.main:app)"
+            )
+    elif program in {"python", "python3"} and len(args) == 2 and args[0] == "-m":
+        if not isinstance(args[1], str) or not args[1] or not all(
+            part.isidentifier() for part in args[1].split(".")
+        ):
+            raise _invalid_profile(
+                "Python module entrypoint must be a valid dotted module name (e.g. app.server)"
+            )
     else:
         suffixes = {
             "node": (".js", ".mjs", ".cjs"),
@@ -284,10 +466,14 @@ def validate_launch_profile_full(
             "python3": (".py",),
         }
         if len(args) != 1 or not isinstance(args[0], str):
-            raise _invalid_profile()
+            raise _invalid_profile(
+                "Script entrypoint must be a relative file path matching the selected runtime"
+            )
         script = normalize_relative_path(args[0])
         if script.startswith("-") or not script.endswith(suffixes.get(program, ())):
-            raise _invalid_profile()
+            raise _invalid_profile(
+                "Script entrypoint must be a relative file path matching the selected runtime"
+            )
         args = [script]
     return (
         executable,
@@ -295,10 +481,14 @@ def validate_launch_profile_full(
         port,
         {
             "kind": "direct",
+            "bind_address": bind_addr,
             "python_env_kind": env_kind,
             "python_env_target": env_target,
             "script_name": None,
             "script_sha256": None,
+            "reload": reload_raw,
+            "extra_args": extra_args,
+            "env_vars": env_vars,
         },
     )
 
@@ -336,7 +526,12 @@ def _overall_workspace_status(
 
 
 def _endpoint_url(lease: schemas.LeaseView) -> str:
-    host = f"[{lease.bind_address}]" if ":" in lease.bind_address else lease.bind_address
+    raw = lease.bind_address
+    if raw == "0.0.0.0":
+        raw = "127.0.0.1"
+    elif raw == "::":
+        raw = "::1"
+    host = f"[{raw}]" if ":" in raw else raw
     return f"http://{host}:{lease.port}"
 
 
@@ -456,11 +651,15 @@ class LocalWorkspace:
             executable=executable,
             args=args,
             port=port,
+            bind_address=meta["bind_address"],
             kind=meta["kind"] or "direct",
             python_env_kind=meta["python_env_kind"],
             python_env_target=meta["python_env_target"],
             script_name=meta["script_name"],
             script_sha256=meta["script_sha256"],
+            reload=bool(meta["reload"]),
+            extra_args=meta["extra_args"],
+            env_vars=meta["env_vars"],
         )
 
     def reserve_port(
@@ -469,7 +668,7 @@ class LocalWorkspace:
         runtime_id: str,
         leased_until: datetime,
         *,
-        bind_address: str = "127.0.0.1",
+        bind_address: str | None = None,
         override_port: int | None = None,
     ) -> RuntimeLaunchSpec:
         """Reserve in the caller's intent transaction. Never reclaim on timeout alone."""
@@ -492,8 +691,9 @@ class LocalWorkspace:
             raise ServiceError(
                 422, "INVALID_LEASE", "Expected a future port lease expiry"
             )
-        if bind_address not in {"127.0.0.1", "::1"}:
-            raise ServiceError(422, "INVALID_ADDRESS", "Expected a loopback address")
+        effective_bind = _validate_bind_address(
+            bind_address if bind_address is not None else spec.bind_address
+        )
         if override_port is not None:
             if type(override_port) is not int or not 1 <= override_port <= 65535:
                 raise ServiceError(422, "INVALID_PORT", "Expected a valid TCP port")
@@ -509,9 +709,25 @@ class LocalWorkspace:
                         "Launch profile fixes its port and does not support temporary port override",
                     )
                 spec = replace(spec, port=override_port)
-        spec = replace(spec, bind_address=bind_address)
+        spec = replace(spec, bind_address=effective_bind)
         if override_port is not None and runtime.target_port != spec.port:
             runtime.target_port = spec.port
+        # Check overlapping leases (e.g. 0.0.0.0 vs 127.0.0.1 or Tailscale IP on the same port).
+        existing_leases = list(
+            self.db.scalars(
+                scoped(ctx, PortLease).where(
+                    PortLease.port == spec.port,
+                    PortLease.protocol == "tcp",
+                    (PortLease.host_id == host.id)
+                    | (PortLease.host_fingerprint == host.host_fingerprint),
+                )
+            )
+        )
+        for existing in existing_leases:
+            if _bind_addrs_conflict(spec.bind_address, existing.bind_address):
+                raise ServiceError(
+                    409, "PORT_LEASE_CONFLICT", "Host port is already reserved"
+                )
         self.db.add(
             PortLease(
                 workspace_id=ctx.workspace_id,
@@ -829,6 +1045,221 @@ class LocalWorkspace:
             bindings=bindings,
         )
 
+    def update_binding_evidence(
+        self,
+        ctx: AccessContext,
+        binding_id: str,
+        data: schemas.LocalBindingEvidenceUpdate,
+    ) -> schemas.LocalProjectBindingView:
+        row = self._versioned(ctx, LocalProjectBinding, binding_id, data.version_no)
+        if data.discovery_digest is not None:
+            row.discovery_digest = data.discovery_digest
+        row.local_stack_evidence_json = data.local_stack_evidence_json
+        return self._save(
+            ctx, row, "binding.update_evidence", schemas.LocalProjectBindingView
+        )
+
+    def update_compose_deps_config(
+        self,
+        ctx: AccessContext,
+        binding_id: str,
+        data: schemas.LocalBindingComposeDepsConfigUpdate,
+    ) -> schemas.LocalProjectBindingView:
+        row = self._versioned(ctx, LocalProjectBinding, binding_id, data.version_no)
+        project = load_project(self.db, ctx, row.project_id)
+        if project.status == "ARCHIVED":
+            raise ServiceError(409, "PROJECT_ARCHIVED", "Archived project is read-only")
+        row.compose_deps_config_json = {
+            "auto_start": data.auto_start,
+            "compose_file": data.compose_file,
+            "selected_services": data.selected_services,
+        }
+        return self._save(
+            ctx, row, "binding.update_compose_deps_config", schemas.LocalProjectBindingView
+        )
+
+    def _binding_compose_context(
+        self, ctx: AccessContext, binding_id: str
+    ) -> tuple[LocalProjectBinding, AuthorizedRoot, list[int], list[dict[str, Any]], dict[str, Any]]:
+        binding = self.get(ctx, LocalProjectBinding, binding_id)
+        project = load_project(self.db, ctx, binding.project_id)
+        if project.status == "ARCHIVED":
+            raise ServiceError(409, "PROJECT_ARCHIVED", "Archived project is read-only")
+        root = self._root(ctx, binding.authorized_root_id)
+        host = self.get(ctx, DevelopmentHost, binding.host_id)
+        if host.status != "ONLINE":
+            raise ServiceError(409, "HOST_OFFLINE", "Development host is currently offline")
+        svc_rows = list(
+            self.db.scalars(
+                scoped(ctx, DevelopmentService).where(
+                    DevelopmentService.binding_id == binding.id
+                )
+            )
+        )
+        port_set: set[int] = set()
+        for svc in svc_rows:
+            if isinstance(svc.launch_profile_json, dict):
+                raw_port = svc.launch_profile_json.get("port")
+                if type(raw_port) is int and 1 <= raw_port <= 65535:
+                    port_set.add(raw_port)
+        local_ports = sorted(port_set)
+        evidence = (
+            binding.local_stack_evidence_json
+            if isinstance(binding.local_stack_evidence_json, dict)
+            else {}
+        )
+        raw_ext = evidence.get("external_dependencies")
+        ext_hints = [x for x in raw_ext if isinstance(x, dict)] if isinstance(raw_ext, list) else []
+        saved_cfg = (
+            binding.compose_deps_config_json
+            if isinstance(binding.compose_deps_config_json, dict)
+            else {}
+        )
+        return binding, root, local_ports, ext_hints, saved_cfg
+
+    def inspect_compose_deps(
+        self,
+        ctx: AccessContext,
+        binding_id: str,
+        data: schemas.ComposeDepsInspectInput | None = None,
+    ) -> schemas.HostCommandView:
+        require_operator(ctx)
+        req = data or schemas.ComposeDepsInspectInput()
+        binding, root, local_ports, ext_hints, saved_cfg = self._binding_compose_context(
+            ctx, binding_id
+        )
+        compose_file = req.compose_file if req.compose_file is not None else saved_cfg.get("compose_file")
+        selected = (
+            req.selected_services
+            if req.selected_services is not None
+            else saved_cfg.get("selected_services")
+        )
+        cmd = self._command(
+            ctx,
+            "DISCOVER",
+            root,
+            {
+                "opaque_root_key": root.opaque_root_key,
+                "mode": "compose_deps_inspect",
+                "relative_path": normalize_relative_path(binding.relative_path),
+                "project_id": binding.project_id,
+                "binding_id": binding.id,
+                "compose_file": compose_file,
+                "selected_services": selected,
+                "local_service_ports": local_ports,
+                "external_hints": ext_hints[:48],
+            },
+        )
+        self.db.flush()
+        append(self.db, ctx, "binding.compose_deps_inspect", cmd.__tablename__, cmd.id)
+        view = schemas.HostCommandView.model_validate(cmd)
+        self.db.commit()
+        return view
+
+    def _enqueue_compose_deps_action(
+        self,
+        ctx: AccessContext,
+        binding_id: str,
+        action: str,
+        req: schemas.ComposeDepsActionInput,
+    ) -> schemas.HostCommandView:
+        binding, root, local_ports, ext_hints, saved_cfg = self._binding_compose_context(
+            ctx, binding_id
+        )
+        compose_file = req.compose_file if req.compose_file is not None else saved_cfg.get("compose_file")
+        services = req.services if req.services is not None else saved_cfg.get("selected_services")
+        payload: dict[str, Any] = {
+            "opaque_root_key": root.opaque_root_key,
+            "relative_path": normalize_relative_path(binding.relative_path),
+            "project_id": binding.project_id,
+            "binding_id": binding.id,
+            "action": action,
+            "compose_file": compose_file,
+            "services": services,
+            "local_service_ports": local_ports,
+            "external_hints": ext_hints[:48],
+        }
+        if (
+            isinstance(binding.directory_identity_json, dict)
+            and isinstance(binding.directory_identity_json.get("self"), str)
+        ):
+            payload["expected_directory_self"] = binding.directory_identity_json["self"]
+        timeout_sec = 120 if action == "START" else 60
+        cmd = DevelopmentHostCommand(
+            workspace_id=ctx.workspace_id,
+            host_id=root.host_id,
+            command_type="COMPOSE_DEPS",
+            target_type="AUTHORIZED_ROOT",
+            target_id=root.id,
+            client_run_token=new_id(),
+            payload_json=payload,
+            status="PENDING",
+            expires_at=utcnow() + timedelta(seconds=timeout_sec),
+        )
+        self.db.add(cmd)
+        self.db.flush()
+        append(
+            self.db,
+            ctx,
+            f"binding.compose_deps_{action.lower()}",
+            cmd.__tablename__,
+            cmd.id,
+            {"project_id": binding.project_id, "binding_id": binding.id},
+        )
+        return schemas.HostCommandView.model_validate(cmd)
+
+    def _run_compose_deps_mutation(
+        self,
+        ctx: AccessContext,
+        binding_id: str,
+        action: str,
+        idempotency_key: str,
+        data: schemas.ComposeDepsActionInput | None = None,
+    ) -> schemas.HostCommandView:
+        require_operator(ctx)
+        req = data or schemas.ComposeDepsActionInput()
+        if not idempotency_key:
+            with immediate_write_transaction(self.db):
+                view = self._enqueue_compose_deps_action(ctx, binding_id, action, req)
+                self.db.commit()
+            return view
+        op = f"POST /bindings/{{id}}/compose-deps/{action.lower()}"
+
+        def accept() -> Acceptance:
+            res = self._enqueue_compose_deps_action(ctx, binding_id, action, req)
+            return Acceptance(res.id, 202, res.model_dump(mode="json"))
+
+        with immediate_write_transaction(self.db):
+            result = IdempotencyService(self.db).execute(
+                ctx,
+                op,
+                idempotency_key,
+                op.replace("{id}", binding_id),
+                {"compose_file": req.compose_file, "services": req.services},
+                {},
+                accept,
+            )
+            self.db.commit()
+        return schemas.HostCommandView.model_validate(result.body)
+
+    def start_compose_deps(
+        self,
+        ctx: AccessContext,
+        binding_id: str,
+        idempotency_key: str,
+        data: schemas.ComposeDepsActionInput | None = None,
+    ) -> schemas.HostCommandView:
+        return self._run_compose_deps_mutation(ctx, binding_id, "START", idempotency_key, data)
+
+    def stop_compose_deps(
+        self,
+        ctx: AccessContext,
+        binding_id: str,
+        idempotency_key: str,
+        data: schemas.ComposeDepsActionInput | None = None,
+    ) -> schemas.HostCommandView:
+        return self._run_compose_deps_mutation(ctx, binding_id, "STOP", idempotency_key, data)
+
     def check_project_ports(
         self,
         ctx: AccessContext,
@@ -839,8 +1270,7 @@ class LocalWorkspace:
     ) -> list[schemas.HostCommandView]:
         """Dispatch read-only host port availability checks for all services in a project."""
         require_operator(ctx)
-        if bind_address not in {"127.0.0.1", "::1"}:
-            raise ServiceError(422, "INVALID_ADDRESS", "Expected a loopback address")
+        normalized_bind = _validate_bind_address(bind_address)
         extras = {
             p
             for p in (extra_ports or [])[:16]
@@ -864,12 +1294,10 @@ class LocalWorkspace:
         if host_by_root:
             host_ids = list(set(host_by_root.values()))
             for lease in self.db.scalars(
-                scoped(ctx, PortLease).where(
-                    PortLease.host_id.in_(host_ids),
-                    PortLease.bind_address == bind_address,
-                )
+                scoped(ctx, PortLease).where(PortLease.host_id.in_(host_ids))
             ):
-                leased_by_host.setdefault(lease.host_id, []).append(lease.port)
+                if _bind_addrs_conflict(normalized_bind, lease.bind_address):
+                    leased_by_host.setdefault(lease.host_id, []).append(lease.port)
         commands: list[DevelopmentHostCommand] = []
         for root_id, ports in ports_by_root.items():
             root = self._root(ctx, root_id)
@@ -883,7 +1311,7 @@ class LocalWorkspace:
                     {
                         "opaque_root_key": root.opaque_root_key,
                         "mode": "check_ports",
-                        "bind_address": bind_address,
+                        "bind_address": normalized_bind,
                         "ports": ordered_ports[start : start + 32],
                         "exclude_ports": exclude_ports,
                     },
@@ -1084,34 +1512,36 @@ class LocalWorkspace:
     ) -> schemas.HostCommandView:
         """Enqueue a bounded read-only knowledge file read on a paired ONLINE host's AuthorizedRoot."""
         require_operator(ctx)
-        host = self.get(ctx, DevelopmentHost, host_id)
-        if host.status != "ONLINE":
-            raise ServiceError(409, "HOST_OFFLINE", "Development host is not ONLINE")
-        root = self._root(ctx, root_id)
-        if root.host_id != host_id:
-            raise ServiceError(
-                422,
-                "AUTHORIZED_ROOT_HOST_MISMATCH",
-                "Authorized root does not belong to the specified host",
-            )
-        payload: dict[str, Any] = {
-            "opaque_root_key": root.opaque_root_key,
-            "mode": "knowledge_read",
-            "relative_path": normalize_relative_path(relative_path),
-            "allowed_extensions": list(allowed_extensions),
-            "max_depth": max(0, min(int(max_depth), 4)),
-            "query": query,
-            "item_ids": item_ids,
-            "offset": int(offset),
-            "max_items": int(max_items),
-            "max_bytes": int(max_bytes),
-            "max_item_bytes": int(max_item_bytes),
-            "test_only": bool(test_only),
-        }
-        if project_id:
-            payload["project_id"] = str(project_id)
-        command = self._command(ctx, "DISCOVER", root, payload)
-        return self._save(ctx, command, "root.knowledge_read", schemas.HostCommandView)
+        norm_rel = normalize_relative_path(relative_path)
+        with immediate_write_transaction(self.db):
+            host = self.get(ctx, DevelopmentHost, host_id)
+            if host.status != "ONLINE":
+                raise ServiceError(409, "HOST_OFFLINE", "Development host is not ONLINE")
+            root = self._root(ctx, root_id)
+            if root.host_id != host_id:
+                raise ServiceError(
+                    422,
+                    "AUTHORIZED_ROOT_HOST_MISMATCH",
+                    "Authorized root does not belong to the specified host",
+                )
+            payload: dict[str, Any] = {
+                "opaque_root_key": root.opaque_root_key,
+                "mode": "knowledge_read",
+                "relative_path": norm_rel,
+                "allowed_extensions": list(allowed_extensions),
+                "max_depth": max(0, min(int(max_depth), 4)),
+                "query": query,
+                "item_ids": item_ids,
+                "offset": int(offset),
+                "max_items": int(max_items),
+                "max_bytes": int(max_bytes),
+                "max_item_bytes": int(max_item_bytes),
+                "test_only": bool(test_only),
+            }
+            if project_id:
+                payload["project_id"] = str(project_id)
+            command = self._command(ctx, "DISCOVER", root, payload)
+            return self._save(ctx, command, "root.knowledge_read", schemas.HostCommandView)
 
     def scrub_knowledge_read_command(
         self,
@@ -1121,19 +1551,21 @@ class LocalWorkspace:
         reason: str,
     ) -> None:
         """Scrub unconsumed, timed-out, or failed knowledge_read command payloads (F-13)."""
-        cmd = self.db.scalar(
-            scoped(ctx, DevelopmentHostCommand)
-            .where(DevelopmentHostCommand.id == command_id)
-            .with_for_update()
-        )
-        if cmd is None or (cmd.payload_json or {}).get("mode") != "knowledge_read":
-            return
-        if cmd.status in {"PENDING", "CLAIMED"}:
-            cmd.status = "EXPIRED"
-            cmd.finished_at = utcnow()
-        scrub_knowledge_command_payload(cmd)
-        cmd.result_json = {"mode": "knowledge_read", "scrubbed": True, "reason": reason}
-        self.db.commit()
+        with immediate_write_transaction(self.db):
+            cmd = self.db.scalar(
+                scoped(ctx, DevelopmentHostCommand)
+                .where(DevelopmentHostCommand.id == command_id)
+                .with_for_update()
+            )
+            if cmd is None or (cmd.payload_json or {}).get("mode") != "knowledge_read":
+                self.db.rollback()
+                return
+            if cmd.status in {"PENDING", "CLAIMED"}:
+                cmd.status = "EXPIRED"
+                cmd.finished_at = utcnow()
+            scrub_knowledge_command_payload(cmd)
+            cmd.result_json = {"mode": "knowledge_read", "scrubbed": True, "reason": reason}
+            self.db.commit()
 
     def consume_knowledge_read_result(
         self,
@@ -1145,55 +1577,56 @@ class LocalWorkspace:
     ) -> dict[str, Any]:
         """Re-verify host/root authorization, validate mode=knowledge_read, and scrub retained result_json (F-13)."""
         require_operator(ctx)
-        cmd = one(
-            self.db,
-            scoped(ctx, DevelopmentHostCommand)
-            .where(
-                DevelopmentHostCommand.id == command_id,
-                DevelopmentHostCommand.host_id == host_id,
-                DevelopmentHostCommand.target_type == "AUTHORIZED_ROOT",
-                DevelopmentHostCommand.target_id == root_id,
+        with immediate_write_transaction(self.db):
+            cmd = one(
+                self.db,
+                scoped(ctx, DevelopmentHostCommand)
+                .where(
+                    DevelopmentHostCommand.id == command_id,
+                    DevelopmentHostCommand.host_id == host_id,
+                    DevelopmentHostCommand.target_type == "AUTHORIZED_ROOT",
+                    DevelopmentHostCommand.target_id == root_id,
+                )
+                .with_for_update(),
             )
-            .with_for_update(),
-        )
-        try:
-            host = self.get(ctx, DevelopmentHost, host_id)
-            if host.status != "ONLINE":
-                raise ServiceError(409, "HOST_OFFLINE", "Development host is not ONLINE")
-            root = self._root(ctx, root_id)
-            if root.host_id != host_id:
-                raise ServiceError(
-                    422,
-                    "AUTHORIZED_ROOT_HOST_MISMATCH",
-                    "Authorized root does not belong to the specified host",
-                )
-            if cmd.status != "SUCCEEDED" or not isinstance(cmd.result_json, dict):
-                raise ServiceError(
-                    502,
-                    cmd.error_code or "HOST_COMPANION_READ_FAILED",
-                    f"Host Companion knowledge read did not succeed (status={cmd.status})",
-                )
-            payload = dict(cmd.result_json)
-            if payload.get("mode") != "knowledge_read" or payload.get("ok") is not True:
-                raise ServiceError(
-                    502,
-                    "INVALID_KNOWLEDGE_PAYLOAD",
-                    "Host Companion returned an unexpected command result mode",
-                )
-        except ServiceError as exc:
+            try:
+                host = self.get(ctx, DevelopmentHost, host_id)
+                if host.status != "ONLINE":
+                    raise ServiceError(409, "HOST_OFFLINE", "Development host is not ONLINE")
+                root = self._root(ctx, root_id)
+                if root.host_id != host_id:
+                    raise ServiceError(
+                        422,
+                        "AUTHORIZED_ROOT_HOST_MISMATCH",
+                        "Authorized root does not belong to the specified host",
+                    )
+                if cmd.status != "SUCCEEDED" or not isinstance(cmd.result_json, dict):
+                    raise ServiceError(
+                        502,
+                        cmd.error_code or "HOST_COMPANION_READ_FAILED",
+                        f"Host Companion knowledge read did not succeed (status={cmd.status})",
+                    )
+                payload = dict(cmd.result_json)
+                if payload.get("mode") != "knowledge_read" or payload.get("ok") is not True:
+                    raise ServiceError(
+                        502,
+                        "INVALID_KNOWLEDGE_PAYLOAD",
+                        "Host Companion returned an unexpected command result mode",
+                    )
+            except ServiceError as exc:
+                scrub_knowledge_command_payload(cmd)
+                cmd.result_json = {
+                    "mode": "knowledge_read",
+                    "scrubbed": True,
+                    "reason": exc.code,
+                }
+                self.db.commit()
+                raise
+            # Scrub sensitive request parameters and file content immediately on consumption (F-13).
             scrub_knowledge_command_payload(cmd)
-            cmd.result_json = {
-                "mode": "knowledge_read",
-                "scrubbed": True,
-                "reason": exc.code,
-            }
+            cmd.result_json = {"mode": "knowledge_read", "consumed": True}
             self.db.commit()
-            raise
-        # Scrub sensitive request parameters and file content immediately on consumption (F-13).
-        scrub_knowledge_command_payload(cmd)
-        cmd.result_json = {"mode": "knowledge_read", "consumed": True}
-        self.db.commit()
-        return payload
+            return payload
 
     def _create_binding_and_services(
         self,
@@ -1713,7 +2146,7 @@ class LocalWorkspace:
         rows = list(
             self.db.scalars(
                 scoped(ctx, DevelopmentHostCommand).where(
-                    DevelopmentHostCommand.command_type.in_(("DISCOVER", "SNAPSHOT")),
+                    DevelopmentHostCommand.command_type.in_(("DISCOVER", "SNAPSHOT", "COMPOSE_DEPS")),
                     DevelopmentHostCommand.target_type == "AUTHORIZED_ROOT",
                 )
             )
@@ -1724,7 +2157,10 @@ class LocalWorkspace:
             payload = cmd.payload_json if isinstance(cmd.payload_json, dict) else {}
             if payload.get("project_id") != project_id:
                 continue
-            if cmd.command_type == "DISCOVER" and payload.get("mode") != "knowledge_read":
+            if cmd.command_type == "DISCOVER" and payload.get("mode") not in {
+                "knowledge_read",
+                "compose_deps_inspect",
+            }:
                 continue
             if cmd.status in {"PENDING", "CLAIMED"}:
                 active.append(cmd.id)
@@ -2016,7 +2452,7 @@ class LocalWorkspace:
         self,
         ctx: AccessContext,
         service_id: str,
-        bind_address: str,
+        bind_address: str | None,
         idempotency_key: str,
         *,
         spec: RuntimeLaunchSpec | None = None,
@@ -2038,7 +2474,7 @@ class LocalWorkspace:
         self,
         ctx: AccessContext,
         service_id: str,
-        bind_address: str,
+        bind_address: str | None,
         idempotency_key: str,
         *,
         override_port: int | None = None,
@@ -2057,6 +2493,80 @@ class LocalWorkspace:
     ) -> schemas.DevelopmentRuntimeView:
         return self._action(ctx, "stop", runtime_id, None, idempotency_key)
 
+    def force_release_runtime(
+        self,
+        ctx: AccessContext,
+        runtime_id: str,
+        data: schemas.ForceReleaseRuntimeInput,
+    ) -> schemas.DevelopmentRuntimeView:
+        """Audited operator/admin escape hatch: mark an UNKNOWN runtime EXITED and release its leases."""
+        require_operator(ctx)
+        with immediate_write_transaction(self.db):
+            runtime = self.get(ctx, DevelopmentRuntime, runtime_id, lock=True)
+            if runtime.version_no != data.version_no:
+                raise ServiceError(
+                    409, "STALE_VERSION", "Development runtime version has changed"
+                )
+            if runtime.status != "UNKNOWN":
+                raise ServiceError(
+                    409,
+                    "RUNTIME_NOT_UNKNOWN",
+                    "Only UNKNOWN runtimes can be force-released",
+                )
+            host = self.db.scalar(
+                scoped(ctx, DevelopmentHost).where(
+                    DevelopmentHost.id == runtime.host_id
+                )
+            )
+            previous_status = runtime.status
+            transition(runtime, "EXITED")
+            set_health(runtime, "UNKNOWN")
+            runtime.failure_reason = "FORCE_RELEASED_BY_OPERATOR"
+            released_leases = exec_rowcount(
+                self.db,
+                delete(PortLease).where(
+                    PortLease.workspace_id == ctx.workspace_id,
+                    PortLease.runtime_id == runtime.id,
+                ),
+            )
+            now = utcnow()
+            pending_cmds = list(
+                self.db.scalars(
+                    scoped(ctx, DevelopmentHostCommand)
+                    .where(
+                        DevelopmentHostCommand.target_type == "DEVELOPMENT_RUNTIME",
+                        DevelopmentHostCommand.target_id == runtime.id,
+                        DevelopmentHostCommand.status.in_(("PENDING", "CLAIMED")),
+                    )
+                    .with_for_update()
+                )
+            )
+            for cmd in pending_cmds:
+                cmd.status = "EXPIRED"
+                cmd.finished_at = now
+                cmd.error_code = "FORCE_RELEASED_BY_OPERATOR"
+            append(
+                self.db,
+                ctx,
+                "runtime.force_release",
+                "development_runtime",
+                runtime.id,
+                details={
+                    "service_id": runtime.service_id,
+                    "host_id": runtime.host_id,
+                    "host_status": host.status if host is not None else None,
+                    "from_status": previous_status,
+                    "to_status": runtime.status,
+                    "released_leases": released_leases,
+                    "expired_commands": len(pending_cmds),
+                    "reason": data.reason,
+                },
+            )
+            self.db.flush()
+            view = self.runtime_view(ctx, runtime.id)
+            self.db.commit()
+            return view
+
     def _action(
         self,
         ctx: AccessContext,
@@ -2073,7 +2583,7 @@ class LocalWorkspace:
         operation = f"POST /local-workspace/{resource}/{{id}}/{action}"
 
         def accept() -> Acceptance:
-            if address is None:
+            if action == "stop":
                 runtime = self._stop(ctx, identifier)
             else:
                 runtime = self._start(
@@ -2108,7 +2618,7 @@ class LocalWorkspace:
         self,
         ctx: AccessContext,
         identifier: str,
-        address: str,
+        address: str | None,
         expected: RuntimeLaunchSpec | None,
         token: str | None,
         override_port: int | None = None,
@@ -2156,8 +2666,11 @@ class LocalWorkspace:
             ) from exc
         if expected and expected != spec:
             raise ServiceError(409, "SERVICE_CHANGED", "Confirmed profile changed")
+        spec_dict = asdict(spec)
+        spec_dict["extra_args"] = list(spec.extra_args)
+        spec_dict["env_vars"] = dict(spec.env_vars)
         start_payload: dict[str, Any] = {
-            **asdict(spec),
+            **spec_dict,
             "configured_port": configured_port or spec.port,
             "health_probe_json": service.health_probe_json,
         }

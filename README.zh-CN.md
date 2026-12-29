@@ -5,14 +5,14 @@
 [English](README.md) · **简体中文**
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v1.9.1-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.9.5-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20Desktop%20%7C%20Docker-informational.svg)](#快速开始)
 
 **开源、本地优先的 LLM 与 Agent 应用一站式开发、评估、质量门禁与受控交付平台。**
 提供零端口 **Windows 桌面端安装包** 与 **Docker Compose** 两种运行方式。
 
-> **[前往 GitHub Releases 下载 Windows 桌面端（`v1.9.1`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
-> 提供 NSIS（`AgentOpsFlow_1.9.1_x64-setup.exe`）与 MSI 安装包。安装后**无需 Docker 即可立即管理本地项目、虚拟环境、端口与运行日志**；需要执行隔离 CI/评估时，界面内一键开关按需拉起 Docker CI 引擎。
+> **[前往 GitHub Releases 下载 Windows 桌面端（`v1.9.5`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
+> 提供 NSIS（`AgentOpsFlow_1.9.5_x64-setup.exe`）与 MSI 安装包。安装后**无需 Docker 即可立即管理本地项目、虚拟环境、端口与运行日志**；需要执行隔离 CI/评估时，界面内一键开关按需拉起 Docker CI 引擎。
 
 </div>
 
@@ -46,12 +46,12 @@
 
 | 模块 | 为开发者带来的实际价值 |
 | --- | --- |
-| **1. 本地开发工作区** | 自动发现授权目录内的本地 Python / Node.js 项目，自由切换虚拟环境（`venv` / Conda / `uv`），干净启停多服务应用（完整清理子进程树），自动检测并解决端口冲突（推荐空闲端口或临时端口），随时查看自动脱敏的实时运行日志。 |
+| **1. 本地开发工作区** | 自动发现授权目录内的本地 Python / Node.js 项目（结合 `Dockerfile` / `docker-compose` 收敛权威启动入口与端口），精准匹配虚拟环境（`venv` / Conda / `uv` / 外部 `.venv`），**自动识别并在点 `Start` 时联动预拉起 50+ 类 Docker 中间件依赖容器**（精准排除 `build:` 应用与网关防抢端口、外部已有同类实例占端口自动标绿跳过、无 `ports:` 容器自动桥接 `127.0.0.1` 回环端口，支持按项目勾选记忆），支持 Tailscale / 局域网绑定、完整清理进程树，以及统一根因排障弹窗与可选本地/脱敏云端 AI 报错诊断。 |
 | **2. 私有 Git 与本地源码快照** | 无需将私有代码上传到公有 GitHub / Gitee：原生支持自建 **GitLab**、**Gitea / Forgejo**、**通用 HTTPS / SSH Git**（云效 Codeup、Coding、Bitbucket、局域网裸仓等），支持管理员配置内网白名单、自定义 CA 证书、独立 SSH 密钥与 Webhook；更支持**一键捕获本地目录快照**（通过内置伴随进程或上传 `.tar.gz`/`.zip`，自动剔除 `.env` 与密钥），**零 Git 服务器**即可跑通完整 CI/CD 与部署。 |
 | **3. 统一开源 AI 评估引擎** | 内置零 LLM 离线**确定性评估**（零 API 费用），可自由组合 **DeepEval**（RAG / Agent 语义指标，如忠实度、相关性、上下文召回）与 **Promptfoo**（黑盒 HTTP 端到端测试与提示词注入、PII 泄露、越狱等 AI 红队安全评测）；默认锁定稳定版本，同时支持按需指定 `X.Y.Z` 版本覆盖，并自动校验跨版本可比性。 |
-| **4. 五态确定性质量门禁与版本对比** | 提供 `PASS` / `FAIL` / `WARNING` / `SKIPPED` / `ERROR` 五态门禁，统一编排单元测试、AI 评估指标与基线退化规则；报告缺失或引擎漂移时自动 Fail-Closed 阻断，支持任意两次运行并排对比、可审计人工豁免，以及离线 / 可选在线 LLM 故障根因诊断。 |
-| **5. 受控部署与保卷自动回滚** | 支持本机与远端 Linux SSH 多容器 Docker Compose 交付（严格主机指纹校验），安全注入加密 `.env` 配置包，内置 HTTP/TCP 健康探针与环境级并发部署锁，发版健康检查失败时自动回滚并完整保留数据库与业务持久卷。 |
-| **6. 可选生态集成** | 支持对接只读外部知识源（**本地文件**、**HTTP API**、**MySQL**、**Milvus**）并结合评估 **Playbook** 辅助生成经人工审核的回归测试用例；支持按需连接外部 **Langfuse**（展示追踪链接并导入线上失败轨迹，默认零额外容器）；内置 **MCP 服务器**（16 项受限工具、可吊销令牌），一键接入 **Cursor**、**Claude Code**、**Codex** 与 **Antigravity**。 |
+| **4. 五态确定性质量门禁与版本对比** | 提供 `PASS` / `FAIL` / `WARNING` / `SKIPPED` / `ERROR` 五态门禁，统一编排单元测试、AI 评估指标与基线退化规则；报告缺失或引擎漂移时自动 Fail-Closed 阻断，支持任意两次运行并排对比、可审计人工豁免，以及内置根因排障指南与本地优先 / 云端脱敏预览确认的 AI 故障诊断。 |
+| **5. 受控部署、数据持久化迁移与回滚** | 内置**首次部署依赖与版本定制器**（自由选择自建容器或外部云服务 URL 生成合规 `docker-compose.yml` 与 `.env.example`），支持按环境配置 `compose_options`（勾选启用服务、Compose Profile 与镜像版本 / `PROTECTED` `@sha256` 覆盖），支持本机与远端 Linux SSH 交付、按 key 增量合并加密 `.env` 包、首次部署迁移前自动预拉起基础设施探活、流量切换前**失败闭环 Schema 迁移**（支持 SQLite WAL 备份、卷归档与容器内 `pg_dump` / `mysqldump` 真实备份）、一次性数据初始化与保卷回滚。 |
+| **6. 可选生态集成** | 支持对接只读外部知识源（**本地文件**支持中文 UTF-8/BOM/GBK 安全解码、**HTTP API**、**MySQL**、**Milvus**）并结合评估 **Playbook** 辅助生成经人工审核的回归测试用例；支持在设置页直接测试本地/云端模型连接；支持按需连接外部 **Langfuse**（默认零额外容器）；内置 **MCP 服务器**（18 项受限工具、可吊销令牌），一键接入 **Cursor**、**Claude Code**、**Codex** 与 **Antigravity**。 |
 
 ---
 
@@ -87,9 +87,9 @@
 
 适合个人 Windows 开发者，开箱即用，无需先折腾容器即可管理本地项目。
 
-1. **下载安装包：** 前往 **[GitHub Releases（`v1.9.1`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)** 下载 `AgentOpsFlow_1.9.1_x64-setup.exe`（NSIS，推荐，内置中文向导）或 `AgentOpsFlow_1.9.1_x64_en-US.msi`。
+1. **下载安装包：** 前往 **[GitHub Releases（`v1.9.5`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)** 下载 `AgentOpsFlow_1.9.5_x64-setup.exe`（NSIS，推荐，内置中文向导）或 `AgentOpsFlow_1.9.5_x64_en-US.msi`。
 2. **安装并启动：** 完成安装后打开 **AgentOpsFlow**。桌面端通过本机私有管道通信（**零本地 TCP 端口暴露**），支持最小化到系统托盘后台常驻。
-3. **授权本地工作目录：** 进入 **设置 → 本地宿主**（或在仪表盘点击 **发现本地项目**），通过系统目录选择器授权项目文件夹，即可一键启停本地 Python / Node.js 服务并自动处理端口冲突。
+3. **授权本地工作目录：** 进入 **设置 → 本地宿主**（或在仪表盘点击 **发现本地项目**），通过系统目录选择器授权项目文件夹，即可一键启停本地 Python / Node.js 服务、自动排查端口冲突并按需联动拉起 Docker 依赖容器。
 4. **按需开启 CI 引擎：** 需要运行隔离 CI、AI 评估或一键本地快照流水线时，点击顶部栏 **启动 CI 引擎** 开关即可按需拉起 Docker CI 栈（需已安装 Docker Desktop，无需克隆平台源码仓库）。
 
 ### 方式二：Docker Compose（自托管 / Linux / Windows）
@@ -167,6 +167,23 @@ flowchart LR
 
 ## 更新日志
 
+### `v1.9.5`
+- **4 层本地 Docker 依赖识别、三态端口对账与随应用自动拉起（`aof-hostd`）：** 自动精准识别 50+ 类数据库/连接池、缓存、NoSQL/图数据库、AI 向量库与本地模型推理服务、搜索/时序库、消息队列/Temporal、对象存储/云模拟器、认证/密钥、OTLP/Jaeger 与无头浏览器/文档引擎容器，自动排除 `build:` 应用容器、反向代理网关与一次性迁移任务；拉起前实盘探测外部容器与宿主机原生服务避免撞端口，对未写 `ports:` 的纯容器 Compose 中间件自动桥接 `127.0.0.1` 回环端口，支持随应用 `Start` 自动预拉起与按项目勾选持久记忆（`Alembic 0023`）。
+- **首次部署依赖定制器、多环境 Compose 覆盖与真实数据库备份：** 在接入体检面板新增交互式首次部署依赖与版本定制器（支持自建容器或外部云服务 URL 生成合规 `docker-compose.yml` 与 `.env.example`），支持按部署环境勾选服务、开启 Profile 与覆盖镜像版本（`PROTECTED` 强制 `@sha256` 锁定，`Alembic 0022`），补齐首次部署迁移前基础设施预拉起探活与容器内 `pg_dump` / `mysqldump` 真实逻辑备份。
+- **全局根因排障弹窗、脱敏 AI 报错诊断与权威入口收敛：** 新增统一故障排障指南弹窗与本地优先 / 云端脱敏预览确认的 AI 根因诊断，收敛 `Dockerfile` / `docker-compose` 权威 Python 启动入口识别并自动清除陈旧报错提示。
+
+### `v1.9.4`
+- **智能本地工作区与网络绑定（`aof-hostd`）：** 端到端支持 `--host` 网络监听（`127.0.0.1`、Tailscale、局域网 `0.0.0.0`、自定义 IP）、`--reload`、自定义参数/环境变量、Uvicorn `--factory` 与 `python -m <pkg>` 启动、Windows Conda 前缀 `.venv`、高精度依赖匹配器（支持静态解析启动脚本外部 `.venv`）、实测端口一键纠偏、崩溃快修建议以及 `UNKNOWN` 运行态审计强制释锁。
+- **CI/评估、快照、知识库与桌面端全链路加固：** 泛用修复生成 Jenkinsfile 的前端目录探测、Python extras/`requirements*.txt` 安装、集成测试 pytest 退出码 5 保护与无 Dockerfile 禁用 `build_image`；修复组合式 DeepEval/Promptfoo 凭据同步并透出脱敏失败原因；新增 `.aofignore`、`.env.*.example` 与纯公开前端构建 env 白名单、中文 UTF-8 截断/BOM/GBK 解码、SQLite 并发写锁修复、桌面端重启自动对账 `worker_fetch`（`127.0.0.1:18099`）与可选受控部署开关（`--profile cd`）、本地模型 Egress 放行 + 测试连接 + Docker 回环地址重写、MCP 扩展至 18 项工具（含 `get_host_command` 与 `list_source_snapshots`）、Pydantic 字段级校验错误、版本对比拆轴双图、质量门人工复核队列与知识源编辑/启停体验。
+- **三层泛用 CD 数据持久化与迁移（ADR-0018）：** 新增 Layer 1 状态画像与持久化卷覆盖体检（嵌入式 SQLite/Chroma/FAISS、外部库、迁移工具、大型模型资产与跨引擎升级提示）；Layer 2 环境持久化策略与流量切换前失败闭环迁移（强制 `shell=False` argv 列表锁入授权快照、内置 `scripts/migrate.py` 多步脚本弹出指引、可选 WAL 安全原子备份与回滚 Schema 兼容性二次确认）；Layer 3 独立一次性数据初始化（默认 `IF_EMPTY`、人工管理员 `BACKUP_AND_REPLACE`、宿主机 WAL 安全打包与环境互斥锁）；同步修复 `env_bundle` 增量合并防清空与 `PENDING_APPROVAL` 审计取消。
+
+### `v1.9.3`
+- **前后端多源静态端口发现优化（`aof-hostd`）：** 支持基于前端代理目标（`vite.config.*`、`vue.config.*`、`nuxt.config.*`、`next.config.*`、`package.json` `"proxy"`）自动反推未显式声明端口的后端服务，支持 Python `os.getenv`/Flask/Uvicorn 默认端口、Node `listen`/环境变量默认端口以及 `.env.example` 安全模板、`Dockerfile` `EXPOSE` 与 `docker-compose*.yml` 非基础设施应用服务端口回退（零代码执行且严格不读取 `.env`）。
+- **全局双语报错体验与外部虚拟环境校验完善：** 统一重构中英文错误文案与展示层次（清晰双语主标题 + 具体原因详情 + 底部弱化错误码与关联 ID），清理外部虚拟环境路径硬编码占位提示，补充前端提交前校验与精细化后端校验说明。
+
+### `v1.9.2`
+- **跨环境本地开发运行时修复（`aof-hostd`）：** 修复 `pnpm` / `yarn` / `npm` 定位顺序（跨自定义全局前缀与 `PNPM_HOME` 优先调用本机已装包管理器而非 `corepack`，消除 `PORT_NOT_LISTENING` 卡死），新增 **外部共享虚拟环境（`external_venv`）** 与桌面端一键选目录，跳过 Windows 商店 `WindowsApps\python.exe` 空壳，支持通过 `~/.conda/environments.txt` 发现未加 `PATH` 的 Conda 环境，并在服务异常退出前强制刷出崩溃日志、卡片直接展示 `PROCESS_EXITED_NONZERO` 与快捷查看日志按钮。
+
 ### `v1.9.1`
 - **拒答题评估指标自动分流（`registry-v4`）：** 在控制面指标注册表与 DeepEval 执行器中自动识别显式拒答用例，将其自动排除出 `AnswerRelevancy`（并对无上下文拒答题跳过 `Faithfulness`），彻底消除合规拒答在受保护门禁下被 `ZERO_ASSERTION_SCORE` 误伤的问题并节省裁判模型 Token。
 - **基线引导与一键重建基线体验：** 在质量门禁 `INCOMPATIBLE_BASELINE` 阻断提示中清晰区分**尚未设置基线（`NO_BASELINE`）**、**数据集版本变更（`INCOMPATIBLE`）**与**配置/引擎不一致（`LIMITED`）**，为管理员提供一键「将本次评估设为基线」快捷入口，并在无基线启用 `BASELINE_DELTA` 策略时给出首跑引导提示。
@@ -222,7 +239,7 @@ flowchart LR
 支持。管理员可在 **设置 → Git 与网络** 中配置允许访问的内网域名或 CIDR 网段、上传私有 CA 证书、保存专用 SSH 私钥（`git_ssh`）与受信任主机指纹，随后即可直接接入内网 GitLab、Gitea / Forgejo 或通用 HTTPS / SSH Git 仓库（含云效 Codeup、Coding、Bitbucket 与局域网裸仓）。
 
 **6. 团队版（`v2.0`）和企业版（`v3.0`）目前可用吗？**
-当前 `v1.9.1` 交付的是开源 **开发者版（Developer Edition）**（单机桌面端或 Docker Compose）。**团队版（`v2.0`）**（PostgreSQL、Redis、S3/MinIO、多用户 RBAC）与 **企业版（`v3.0`）**（OIDC/SAML、Vault/KMS、Kubernetes 临时执行器、高可用）目前处于**路线图规划阶段**，尚未发布。详细边界请参阅 [版本形态说明](docs/product/deployment-editions.md)。
+当前 `v1.9.5` 交付的是开源 **开发者版（Developer Edition）**（单机桌面端或 Docker Compose）。**团队版（`v2.0`）**（PostgreSQL、Redis、S3/MinIO、多用户 RBAC）与 **企业版（`v3.0`）**（OIDC/SAML、Vault/KMS、Kubernetes 临时执行器、高可用）目前处于**路线图规划阶段**，尚未发布。详细边界请参阅 [版本形态说明](docs/product/deployment-editions.md)。
 
 ---
 

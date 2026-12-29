@@ -27,6 +27,79 @@ def _read_bounded_file(file_path: Path, max_bytes: int) -> tuple[bytes, bool]:
     return chunk, file_size > len(chunk)
 
 
+def _trim_trailing_utf8(data: bytes) -> bytes:
+    """Drop an incomplete trailing UTF-8 multibyte sequence caused by byte truncation."""
+    n = len(data)
+    if n == 0:
+        return data
+    i = n - 1
+    while i >= max(0, n - 4) and (data[i] & 0xC0) == 0x80:
+        i -= 1
+    if i < 0:
+        return data
+    lead = data[i]
+    if lead < 0x80:
+        expected = 1
+    elif 0xC2 <= lead <= 0xDF:
+        expected = 2
+    elif 0xE0 <= lead <= 0xEF:
+        expected = 3
+    elif 0xF0 <= lead <= 0xF4:
+        expected = 4
+    else:
+        return data
+    return data[:i] if (n - i) < expected else data
+
+
+def _truncate_utf8_text(text: str, max_utf8_bytes: int) -> tuple[str, bool]:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_utf8_bytes:
+        return text, False
+    if max_utf8_bytes <= 0:
+        return "", True
+    trimmed = _trim_trailing_utf8(encoded[:max_utf8_bytes])
+    return trimmed.decode("utf-8", errors="strict"), True
+
+
+def _decode_gb18030(raw: bytes, *, was_truncated: bool) -> tuple[str, bool] | None:
+    try:
+        return raw.decode("gb18030", errors="strict"), False
+    except UnicodeDecodeError:
+        if not was_truncated:
+            return None
+    for trim in (1, 2, 3):
+        if len(raw) <= trim:
+            break
+        try:
+            return raw[:-trim].decode("gb18030", errors="strict"), True
+        except UnicodeDecodeError:
+            continue
+    return None
+
+
+def _decode_bounded_text(
+    raw: bytes, *, was_truncated: bool, max_utf8_bytes: int
+) -> tuple[str, str, bool]:
+    """Decode UTF-8 (with BOM stripping) or Windows GBK/CP936/GB18030 on valid char boundaries."""
+    has_bom = raw.startswith(b"\xef\xbb\xbf")
+    utf8_candidate = _trim_trailing_utf8(raw) if was_truncated else raw
+    encoding = "utf-8-sig" if has_bom else "utf-8"
+    text_truncated = was_truncated
+    try:
+        text = utf8_candidate.decode(encoding, errors="strict")
+    except UnicodeDecodeError:
+        gb_res = None if has_bom else _decode_gb18030(raw, was_truncated=was_truncated)
+        if gb_res is not None:
+            text, gb_trimmed = gb_res
+            encoding = "gb18030"
+            text_truncated = text_truncated or gb_trimmed
+        else:
+            text = utf8_candidate.decode("utf-8-sig", errors="replace")
+            encoding = "utf-8-replace"
+    text, cap_trimmed = _truncate_utf8_text(text, max_utf8_bytes)
+    return text, encoding, (text_truncated or cap_trimmed)
+
+
 def _scan_dir_bounded(
     cur_dir: Path, remaining: int
 ) -> tuple[list[os.DirEntry[str]], bool]:
@@ -87,7 +160,7 @@ def _collect_candidates(
             ):
                 continue
             if stat.S_ISDIR(info.st_mode):
-                if entry.name in SKIP or entry.name.startswith("."):
+                if entry.name.casefold() in SKIP or entry.name.startswith("."):
                     continue
                 if depth < depth_cap:
                     subdirs.append((path, depth + 1))
@@ -166,7 +239,13 @@ def read_knowledge_files(
         read_bytes_spent += len(raw)
         if b"\x00" in raw[:1024]:
             continue
-        text = raw.decode("utf-8", errors="replace")
+        utf8_budget = min(per_item_cap, bytes_cap - total_bytes)
+        text, detected_encoding, item_trunc = _decode_bounded_text(
+            raw, was_truncated=item_trunc, max_utf8_bytes=utf8_budget
+        )
+        if not text and raw:
+            truncated = True
+            break
         if query_norm and query_norm not in rel_posix.lower() and query_norm not in text.lower():
             continue
         if matched < offset:
@@ -191,6 +270,7 @@ def read_knowledge_files(
                     "extension": file_path.suffix.lower(),
                     "original_size_bytes": st.st_size,
                     "truncated": item_trunc,
+                    "encoding": detected_encoding,
                 },
             }
         )

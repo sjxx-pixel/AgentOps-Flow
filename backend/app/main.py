@@ -88,6 +88,51 @@ def _alembic_config(database_url: str) -> Config:
     return cfg
 
 
+_VALIDATION_LOC_PREFIXES = frozenset({"body", "query", "path", "header", "cookie"})
+_MAX_VALIDATION_ERRORS = 10
+
+
+def _format_validation_error(
+    exc: RequestValidationError,
+) -> tuple[str, dict[str, object]]:
+    """Build safe, redacted field-level validation errors without echoing raw inputs."""
+    redactor = Redactor()
+    items: list[dict[str, object]] = []
+    for raw in exc.errors()[:_MAX_VALIDATION_ERRORS]:
+        raw_loc = raw.get("loc") or ()
+        loc = [str(part) for part in raw_loc]
+        if len(loc) > 1 and loc[0] in _VALIDATION_LOC_PREFIXES:
+            field = ".".join(loc[1:])
+        elif loc:
+            field = ".".join(loc)
+        else:
+            field = "request"
+        msg = str(raw.get("msg") or "Invalid value").strip()
+        if msg.startswith("Value error, "):
+            msg = msg.removeprefix("Value error, ").strip()
+        msg = redactor.redact(msg)[:200] or "Invalid value"
+        err_type = str(raw.get("type") or "value_error")[:80]
+        items.append(
+            {
+                "field": field,
+                "loc": loc,
+                "message": msg,
+                "type": err_type,
+            }
+        )
+    if not items:
+        return "Invalid request", {"errors": []}
+    parts = [
+        f"{item['field']} — {item['message']}"
+        if item["field"] not in {"body", "request"}
+        else str(item["message"])
+        for item in items[:3]
+    ]
+    suffix = f" (+{len(items) - 3} more)" if len(items) > 3 else ""
+    summary = f"Invalid request: {'; '.join(parts)}{suffix}"
+    return summary, {"errors": items}
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
 
@@ -313,7 +358,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(RequestValidationError)
     async def invalid(request, exc):
-        return error(request, 422, "VALIDATION_ERROR", "Invalid request")
+        message, details = _format_validation_error(exc)
+        return error(request, 422, "VALIDATION_ERROR", message, details)
 
     @app.exception_handler(StaleDataError)
     async def stale(request, exc):

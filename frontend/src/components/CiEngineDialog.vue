@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from 'vue'
-import { CheckCircle2, Container, Download, ExternalLink, Play, RefreshCw, Square, Terminal, XCircle } from 'lucide-vue-next'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { CheckCircle2, Container, Download, ExternalLink, Play, RefreshCw, RotateCw, Square, Terminal, XCircle } from 'lucide-vue-next'
 import {
   desktopCiPreflight,
   desktopControlCiStack,
   desktopInstallDockerWinget,
   desktopLaunchDockerDesktop,
   desktopOpenDockerDownload,
+  type DesktopCdAgentStatus,
   type DesktopCiPreflightStatus,
 } from '../desktop'
 import { t } from '../i18n'
@@ -24,8 +25,28 @@ const checking = ref(false)
 const actionBusy = ref(false)
 const waitingDocker = ref(false)
 const elapsedSec = ref(0)
+const enableCd = ref(false)
 const feedback = ref('')
 const errorMsg = ref('')
+
+const cdAgentName = computed(() => preflight.value?.cd_agent_name || 'trusted-cd-1')
+const cdAgentRunning = computed(() => Boolean(preflight.value?.cd_agent_running || preflight.value?.cd_profile_active))
+const cdAgentStatus = computed<DesktopCdAgentStatus>(() => {
+  if (preflight.value?.cd_agent_status) return preflight.value.cd_agent_status
+  if (!preflight.value?.docker_running) return 'UNAVAILABLE'
+  return cdAgentRunning.value ? 'RUNNING' : 'STOPPED'
+})
+const canConfigureCdToggle = computed(() =>
+  preflight.value?.state === 'READY_TO_START'
+  || preflight.value?.state === 'RUNNING_HEALTHY'
+  || preflight.value?.state === 'RUNNING_UNHEALTHY',
+)
+const cdStatusTagType = computed<'success' | 'warning' | 'info' | 'danger'>(() => {
+  if (cdAgentStatus.value === 'RUNNING') return 'success'
+  if (cdAgentStatus.value === 'STARTING') return 'warning'
+  if (cdAgentStatus.value === 'UNAVAILABLE') return 'danger'
+  return 'info'
+})
 
 let elapsedTimer: number | undefined
 let pollTimer: number | undefined
@@ -48,7 +69,12 @@ async function refreshPreflight() {
   try {
     const res = await desktopCiPreflight()
     preflight.value = res
-    if (res) emit('status-change', res.ci_stack_running)
+    if (res) {
+      if (res.ci_stack_running) {
+        enableCd.value = Boolean(res.cd_profile_active || res.cd_agent_running)
+      }
+      emit('status-change', res.ci_stack_running)
+    }
   } catch (err) {
     errorMsg.value = String(err)
   } finally {
@@ -123,17 +149,19 @@ async function openDownload() {
   }
 }
 
-async function startCi() {
+async function startCi(overrideEnableCd?: boolean) {
   if (actionBusy.value) return
   actionBusy.value = true
   errorMsg.value = ''
   feedback.value = ''
   elapsedSec.value = 0
   elapsedTimer = window.setInterval(() => { elapsedSec.value += 1 }, 1000)
+  const useCd = overrideEnableCd ?? enableCd.value
   try {
     const res = await desktopControlCiStack('start', {
       accessToken: session.token || undefined,
       workspaceId: session.workspace || undefined,
+      enableCd: useCd,
     })
     await refreshPreflight()
     if (res) {
@@ -141,6 +169,33 @@ async function startCi() {
       feedback.value = res.auto_configured
         ? t('CI Engine is running and Jenkins has been auto-configured for this workspace.')
         : res.message
+      window.dispatchEvent(new CustomEvent('aof:ci-status-changed'))
+    }
+  } catch (err) {
+    errorMsg.value = String(err)
+  } finally {
+    stopTimers()
+    actionBusy.value = false
+  }
+}
+
+async function restartCiWithoutCd() {
+  if (actionBusy.value) return
+  actionBusy.value = true
+  errorMsg.value = ''
+  feedback.value = ''
+  elapsedSec.value = 0
+  elapsedTimer = window.setInterval(() => { elapsedSec.value += 1 }, 1000)
+  try {
+    const res = await desktopControlCiStack('restart', {
+      accessToken: session.token || undefined,
+      workspaceId: session.workspace || undefined,
+      enableCd: false,
+    })
+    await refreshPreflight()
+    if (res) {
+      emit('status-change', res.running)
+      feedback.value = res.message || t('CI Engine restarted without Trusted CD Agent.')
       window.dispatchEvent(new CustomEvent('aof:ci-status-changed'))
     }
   } catch (err) {
@@ -216,6 +271,40 @@ async function stopCi() {
             </span>
           </div>
         </div>
+
+        <div class="check-row" data-testid="ci-check-cd-agent">
+          <CheckCircle2 v-if="cdAgentStatus === 'RUNNING'" :size="17" class="ok" />
+          <Container v-else :size="17" :class="cdAgentStatus === 'STARTING' ? 'warn' : 'muted'" />
+          <div class="check-text">
+            <div class="cd-row-head">
+              <strong>{{ t('4. Trusted CD Agent') }} (<code>{{ cdAgentName }}</code>)</strong>
+              <el-tag size="small" :type="cdStatusTagType" data-testid="ci-cd-agent-status-badge">
+                {{ t(cdAgentStatus) }}
+              </el-tag>
+            </div>
+            <span>
+              <template v-if="cdAgentStatus === 'RUNNING'">{{ t('Running & Ready for Controlled Deployments (--profile cd active)') }}</template>
+              <template v-else-if="cdAgentStatus === 'STARTING'">{{ t('Starting Trusted CD Agent container...') }}</template>
+              <template v-else-if="cdAgentStatus === 'UNAVAILABLE'">{{ t('Unavailable while Docker engine is offline') }}</template>
+              <template v-else>{{ t('Stopped (opt-in via --profile cd; required for local Compose CD deployments)') }}</template>
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="canConfigureCdToggle" class="cd-toggle-box" data-testid="ci-enable-cd-toggle">
+        <div class="cd-toggle-head">
+          <el-switch
+            v-model="enableCd"
+            :disabled="actionBusy"
+            :aria-label="t('Enable Trusted CD Agent (--profile cd)')"
+            data-testid="ci-enable-cd-switch"
+          />
+          <strong>{{ t('Enable Trusted CD Agent (--profile cd)') }}</strong>
+        </div>
+        <p class="meta">
+          {{ t('Starts the isolated trusted-cd-1 agent with local Docker Compose deployment access. Required for controlled CD deployments; kept off by default for CI-only workloads.') }}
+        </p>
       </div>
 
       <div v-if="actionBusy" class="notice info" data-testid="ci-progress-banner">
@@ -260,13 +349,32 @@ async function stopCi() {
             type="primary"
             data-testid="ci-start-btn"
             :loading="actionBusy"
-            @click="startCi"
+            @click="startCi()"
           >
             <Play v-if="!actionBusy" :size="15" />{{ t('Start & Auto-Configure CI Engine') }}
           </el-button>
         </template>
 
         <template v-else-if="preflight?.state === 'RUNNING_HEALTHY' || preflight?.state === 'RUNNING_UNHEALTHY'">
+          <el-button
+            v-if="enableCd && !cdAgentRunning"
+            type="primary"
+            data-testid="ci-apply-cd-btn"
+            :loading="actionBusy"
+            @click="startCi(true)"
+          >
+            <Play v-if="!actionBusy" :size="14" />{{ t('Start Trusted CD Agent') }}
+          </el-button>
+          <el-button
+            v-else-if="!enableCd && cdAgentRunning"
+            type="warning"
+            plain
+            data-testid="ci-restart-without-cd-btn"
+            :loading="actionBusy"
+            @click="restartCiWithoutCd"
+          >
+            <RotateCw v-if="!actionBusy" :size="14" />{{ t('Restart Without Trusted CD Agent') }}
+          </el-button>
           <el-button
             type="danger"
             plain
@@ -290,14 +398,18 @@ async function stopCi() {
 .ci-dialog { display: grid; gap: 14px; }
 .check-list { display: grid; gap: 8px; }
 .check-row { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: 9px; border: 1px solid var(--border); background: var(--subtle); }
-.check-text { display: grid; gap: 2px; font-size: 13px; }
+.check-text { display: grid; gap: 2px; font-size: 13px; flex: 1; min-width: 0; }
 .check-text span { color: var(--muted); font-size: 12.5px; }
-.ok { color: var(--el-color-success, #2f855a); flex: none; margin-top: 2px; }
-.warn { color: var(--el-color-warning, #b7791f); flex: none; margin-top: 2px; }
+.cd-row-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.cd-toggle-box { display: grid; gap: 6px; padding: 10px 12px; border-radius: 9px; border: 1px solid var(--border); background: var(--surface); }
+.cd-toggle-head { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+.cd-toggle-box .meta { margin: 0; font-size: 12px; line-height: 1.5; }
+.ok { color: var(--success); flex: none; margin-top: 2px; }
+.warn { color: var(--warning); flex: none; margin-top: 2px; }
 .muted { color: var(--muted); flex: none; margin-top: 2px; }
-.notice { padding: 10px 12px; border-radius: 8px; font-size: 13px; line-height: 1.5; }
+.notice { padding: 10px 12px; border-radius: 8px; font-size: 13px; line-height: 1.5; font-variant-numeric: tabular-nums; }
 .notice.info { background: var(--subtle); border: 1px solid var(--border); color: var(--text); }
-.notice.success { background: var(--el-color-success-light-9, rgba(47, 133, 90, 0.12)); border: 1px solid var(--el-color-success-light-5, rgba(47, 133, 90, 0.25)); color: var(--el-color-success-dark-2, #2f855a); }
-.notice.danger { background: var(--el-color-danger-light-9, rgba(229, 62, 62, 0.12)); border: 1px solid var(--el-color-danger-light-5, rgba(229, 62, 62, 0.28)); color: var(--el-color-danger-dark-2, #c53030); word-break: break-word; }
-.ci-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; padding-top: 4px; }
+.notice.success { background: var(--success-bg); border: 1px solid color-mix(in srgb, var(--success) 32%, transparent); color: var(--success); }
+.notice.danger { background: var(--danger-bg); border: 1px solid color-mix(in srgb, var(--danger) 32%, transparent); color: var(--danger); word-break: break-word; }
+.ci-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; padding-top: 12px; border-top: 1px solid var(--border); }
 </style>

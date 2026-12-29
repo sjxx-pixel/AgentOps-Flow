@@ -1,6 +1,7 @@
 import json
 from collections.abc import Callable
 from hashlib import sha256
+from typing import Any
 
 from sqlalchemy import event, func, select, update
 from sqlalchemy.engine import Connection
@@ -11,11 +12,20 @@ from app.adapters.llm import ModelConfig
 from app.adapters.protocols import SecretProvider
 from app.core.context import AccessContext
 from app.core.errors import ServiceError, forbidden, missing
+from app.core.eval_policy import (
+    EgressDenied,
+    UnknownModelProfile,
+    is_local_endpoint,
+    normalize_stage_engines,
+    resolve_profiles,
+)
 from app.core.idempotency import Acceptance, IdempotencyService
 from app.core.redaction import Redactor
 from app.domains.audit import append
 from app.domains.diagnostics import (
     assert_run_egress_allowed,
+    is_local_model_profile,
+    load_model_settings,
     resolve_profile_model_config,
     resolve_tier_profile_id,
 )
@@ -186,6 +196,36 @@ def checked_diff(row: RemediationProposal, redactor: Redactor) -> str:
     return diff
 
 
+def _eval_stage_requires_external_egress(
+    db: Session, ctx: AccessContext, evaluation: dict[str, Any]
+) -> bool:
+    """Check both legacy model_config_json and composable stage['engines'] for external LLM egress."""
+    models = evaluation.get("model_config_json")
+    legacy_live = isinstance(models, dict) and models.get("mode") == "live"
+    raw_engines = evaluation.get("engines")
+    has_engines = isinstance(raw_engines, list)
+    if not legacy_live and not has_engines:
+        return False
+    try:
+        profiles = load_model_settings(db, ctx).by_id
+    except ServiceError:
+        return True
+    source: dict[str, Any] = dict(models) if isinstance(models, dict) else {}
+    if has_engines:
+        try:
+            source["engines"] = normalize_stage_engines(evaluation)
+        except ValueError:
+            return True
+    try:
+        selected = resolve_profiles(source, profiles, allowed=False)
+    except (EgressDenied, UnknownModelProfile, ValueError):
+        return True
+    return any(
+        not (profile.is_local and is_local_endpoint(profile.endpoint))
+        for profile in selected.values()
+    )
+
+
 def verification_inputs(
     db: Session, ctx: AccessContext, row: RemediationProposal
 ) -> tuple[PipelineBlueprint, QualityGatePolicy]:
@@ -232,7 +272,7 @@ def verification_inputs(
         raise ServiceError(
             409, "VERIFICATION_REQUIRED", "Tests and a bound evaluation are required"
         )
-    if (evaluation.get("model_config_json") or {}).get("mode") == "live":
+    if _eval_stage_requires_external_egress(db, ctx, evaluation):
         report = report_for(db, ctx, row.diagnostic_report_id)
         assert_run_egress_allowed(db, ctx, run.id, report.eval_run_id)
     bound_version(db, ctx, row.project_id, version)
@@ -354,7 +394,12 @@ class RemediationService:
                 raise ServiceError(
                     422, "VALIDATION_ERROR", "Select one to eight distinct source paths"
                 )
-            assert_run_egress_allowed(self.db, ctx, run.id, report.eval_run_id)
+            tier = report.facts_json.get("routing_tier")
+            if tier not in ("FAST", "DEEP"):
+                tier = "DEEP" if run.status == "GATE_BLOCKED" else "FAST"
+            selected = resolve_tier_profile_id(self.db, ctx, tier)
+            if not is_local_model_profile(self.db, ctx, selected):
+                assert_run_egress_allowed(self.db, ctx, run.id, report.eval_run_id)
             existing_attempt = self.db.scalar(
                 scoped(ctx, RemediationAttempt).where(
                     RemediationAttempt.source_pipeline_run_id == run.id
@@ -362,13 +407,11 @@ class RemediationService:
             )
             if existing_attempt is not None:
                 raise _attempt_exhausted(run.id, existing_attempt.proposal_id)
-            tier = report.facts_json.get("routing_tier")
-            if tier not in ("FAST", "DEEP"):
-                tier = "DEEP" if run.status == "GATE_BLOCKED" else "FAST"
-            selected = resolve_tier_profile_id(self.db, ctx, tier)
             profile, config = resolve_profile_model_config(
                 self.db, ctx, selected, secrets=self.secrets
             )
+            if not (config.is_local and is_local_endpoint(config.endpoint)):
+                assert_run_egress_allowed(self.db, ctx, run.id, report.eval_run_id)
             identifier = new_id()
             row = RemediationProposal(
                 id=identifier,

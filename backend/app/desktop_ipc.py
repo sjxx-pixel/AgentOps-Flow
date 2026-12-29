@@ -1251,6 +1251,8 @@ def _build_desktop_settings(data_dir: Path) -> Any:
         database_url=db_url,
         artifacts_dir=artifacts_dir,
         remediation_repos_dir=workspaces_dir / "remediation-repos",
+        git_mirrors_dir=workspaces_dir / "git-mirrors",
+        git_ca_bundles_dir=workspaces_dir / "ca-bundles",
         secret_key_file=keys_dir / "master.key",
         agentopsflow_master_key=None,
         jwt_secret_key=None,

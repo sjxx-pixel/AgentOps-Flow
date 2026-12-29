@@ -24,7 +24,7 @@ from app.domains.projects import (
     revoke_grants_for_target,
 )
 from app.domains.quality_gates import reviews as gate_reviews, service as gate_service
-from app.models import Artifact, GateWaiver, IdempotencyRecord, PipelineBlueprint, PipelineRun, QualityGateDecision, QualityGatePolicy, StageExecution
+from app.models import Artifact, AuditEntry, GateWaiver, IdempotencyRecord, PipelineBlueprint, PipelineRun, QualityGateDecision, QualityGatePolicy, StageExecution
 from app.models.base import new_id, utcnow
 from app.schemas.governance import Page
 from app.schemas.projects import BranchName
@@ -52,22 +52,63 @@ def load_run(db, ctx, identifier) -> PipelineRun:
     return row
 
 
-def advance(db, ctx, run: PipelineRun, status: str, cause: str) -> None:
+_FAILURE_STATUSES = frozenset({"FAILED", "ABORTED", "SYNC_ERROR"})
+
+
+def _failure_reasons_for_runs(
+    db: Session, ctx: AccessContext, runs: list[PipelineRun]
+) -> dict[str, str]:
+    failed_ids = [r.id for r in runs if r.status in _FAILURE_STATUSES]
+    if not failed_ids:
+        return {}
+    rows = db.execute(
+        select(AuditEntry.resource_id, AuditEntry.details_json)
+        .where(
+            AuditEntry.workspace_id == ctx.workspace_id,
+            AuditEntry.resource_type == "pipeline_run",
+            AuditEntry.operation == "pipeline_run.transition",
+            AuditEntry.resource_id.in_(failed_ids),
+        )
+        .order_by(AuditEntry.created_at.desc(), AuditEntry.id.desc())
+    ).all()
+    reasons: dict[str, str] = {}
+    for resource_id, details in rows:
+        if resource_id is None or resource_id in reasons:
+            continue
+        if isinstance(details, dict):
+            reason = details.get("failure_reason")
+            if isinstance(reason, str) and reason.strip():
+                reasons[resource_id] = reason.strip()
+    return reasons
+
+
+def advance(
+    db,
+    ctx,
+    run: PipelineRun,
+    status: str,
+    cause: str,
+    *,
+    failure_reason: str | None = None,
+) -> None:
     """Authoritative PipelineRun state transition with audit trail and terminal cleanup."""
     previous = run.status
     transition(run, status)
+    details: dict[str, Any] = {
+        "from": previous,
+        "to": status,
+        "cause": cause,
+        "version_no": run.version_no,
+    }
+    if failure_reason:
+        details["failure_reason"] = failure_reason
     append(
         db,
         ctx,
         "pipeline_run.transition",
         "pipeline_run",
         run.id,
-        details={
-            "from": previous,
-            "to": status,
-            "cause": cause,
-            "version_no": run.version_no,
-        },
+        details=details,
     )
     if status in FINISHED and run.finished_at is None:
         run.finished_at = utcnow()
@@ -254,12 +295,23 @@ class Runs:
         if branch:
             query = query.where(PipelineRun.branch == branch)
         total = self.db.scalar(select(func.count()).select_from(query.subquery()))
-        rows = self.db.scalars(query.order_by(PipelineRun.created_at.desc(), PipelineRun.id.desc()).offset((page-1)*page_size).limit(page_size))
-        return Page(items=[RunView.model_validate(r) for r in rows], total=total, page=page, page_size=page_size)
+        rows = list(self.db.scalars(query.order_by(PipelineRun.created_at.desc(), PipelineRun.id.desc()).offset((page-1)*page_size).limit(page_size)))
+        reasons = _failure_reasons_for_runs(self.db, ctx, rows)
+        items = [
+            RunView.model_validate(r).model_copy(
+                update={"failure_reason": reasons.get(r.id)}
+            )
+            for r in rows
+        ]
+        return Page(items=items, total=total, page=page, page_size=page_size)
 
     def detail(self, ctx, identifier):
         run = load_run(self.db, ctx, identifier)
-        return RunDetail(run=RunView.model_validate(run), stages=[StageView.model_validate(s) for s in stages(self.db,ctx,identifier)])
+        reasons = _failure_reasons_for_runs(self.db, ctx, [run])
+        run_view = RunView.model_validate(run).model_copy(
+            update={"failure_reason": reasons.get(run.id)}
+        )
+        return RunDetail(run=run_view, stages=[StageView.model_validate(s) for s in stages(self.db,ctx,identifier)])
 
     def tests(self, ctx, identifier):
         run = load_run(self.db,ctx,identifier)

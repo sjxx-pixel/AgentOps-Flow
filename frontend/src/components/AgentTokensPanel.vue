@@ -15,6 +15,7 @@ const TokenColumn = ElTableColumn<AgentApiToken>
 const api = useApi()
 const loading = useAction(), issuing = useAction(), revoking = useAction(), installing = useAction()
 const tokens = ref<AgentApiToken[]>([])
+const loaded = ref(false)
 const dialog = ref(false)
 const form = reactive<{ name: string; role: 'viewer' | 'operator'; expires_in_days: number }>({
   name: '',
@@ -112,6 +113,7 @@ async function copyText(key: string, text: string) {
 function load() {
   return loading.run(async () => {
     tokens.value = await api.json<AgentApiToken[]>('/agent-tokens')
+    loaded.value = true
   })
 }
 
@@ -167,7 +169,7 @@ function tokenStatus(item: AgentApiToken): string {
 </script>
 
 <template>
-  <section class="panel" v-loading="loading.busy.value">
+  <section class="panel" v-loading="loading.busy.value && !loaded">
     <div class="section-head">
       <div>
         <h2>{{ t('Agent MCP Server & Tokens') }}</h2>
