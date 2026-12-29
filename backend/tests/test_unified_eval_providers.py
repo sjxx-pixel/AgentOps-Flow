@@ -818,12 +818,13 @@ def test_untrusted_agent_dockerfile_pins_oss_engines_and_v2_constraints():
     assert f'AOF_PINNED_DEEPEVAL_VERSION="{PINNED_DEEPEVAL_VERSION}"' in non_comment_text
     assert f'AOF_PINNED_PROMPTFOO_VERSION="{PINNED_PROMPTFOO_VERSION}"' in non_comment_text
 
-    pip_segment = non_comment_text.split("/opt/aof-pybase/bin/pip install", 1)[1].split("&&", 1)[0]
+    pip_segment = non_comment_text.split("/opt/aof-pybase/bin/uv pip install", 1)[1].split("&&", 1)[0]
     assert '"deepeval==${AOF_PINNED_DEEPEVAL_VERSION}"' in pip_segment
     assert '"langchain<1.0"' in pip_segment
     assert '"sentry-sdk<3.0"' in pip_segment
 
-    npm_segment = non_comment_text.split("npm --prefix /opt/aof-nodebase install", 1)[1].split("&&", 1)[0]
+    assert "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1" in non_comment_text
+    npm_segment = non_comment_text.split("npm --prefix /opt/aof-nodebase", 1)[1].split("&&", 1)[0]
     assert '"promptfoo@${AOF_PINNED_PROMPTFOO_VERSION}"' in npm_segment
 
 
@@ -894,24 +895,23 @@ def test_worker_runner_promptfoo_no_write_and_isolated_config_dir(tmp_path, monk
     def _fake_subprocess_run(cmd, *, shell, capture_output, text, check, env, timeout):
         assert shell is False
         assert "--no-write" in cmd
+        cfg_file = Path(cmd[cmd.index("--config") + 1])
         out_file = Path(cmd[cmd.index("--output") + 1])
         config_dir = Path(env["PROMPTFOO_CONFIG_DIR"])
         assert config_dir.is_dir()
         assert config_dir != inherited_dir
         assert config_dir.parent == out_file.parent
         captured.append({"cmd": list(cmd), "config_dir": config_dir, "tmp_root": out_file.parent})
+        cfg_doc = json.loads(cfg_file.read_text(encoding="utf-8"))
+        out_rows = [
+            {"metadata": dict(test_row.get("metadata") or {}), "success": True}
+            for test_row in cfg_doc.get("tests") or ()
+        ]
         out_file.write_text(
             json.dumps(
                 {
                     "evalVersion": "0.109.0",
-                    "results": {
-                        "results": [
-                            {
-                                "metadata": {"case_key": "c1", "pluginId": "prompt-injection"},
-                                "success": True,
-                            }
-                        ]
-                    },
+                    "results": {"results": out_rows},
                 }
             ),
             encoding="utf-8",

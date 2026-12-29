@@ -67,6 +67,11 @@ def promptfoo_requires_llm(cfg: Mapping[str, Any] | None) -> bool:
     judge_id = cfg.get("judge_profile_id")
     if isinstance(judge_id, str) and judge_id.strip():
         return True
+    if cfg.get("redteam_mode") == "redteam":
+        return True
+    config_path = cfg.get("config_path")
+    if isinstance(config_path, str) and config_path.strip():
+        return True
     suites = cfg.get("suites")
     if isinstance(suites, Sequence) and not isinstance(suites, (str, bytes)):
         if any(isinstance(s, str) and s.startswith("redteam_") for s in suites):

@@ -53,8 +53,10 @@ const testMetrics = [...testGateMetrics]
 const testMetricSet = new Set<string>(testGateMetrics)
 const evalMetrics = [
   'CriticalCasePassRate', 'SafetyPass', 'StructuredAssertionPass', 'AuthoritativeCorrectness', 'AuthoritativeSemanticCorrectness',
-  'SourceAttributionAccuracy', 'ToolSelectionAccuracy', 'ToolArgumentAccuracy', 'ToolSequenceMatch', 'Recall@3', 'ExactMatch',
-  'Faithfulness', 'AnswerRelevancy', 'ContextPrecision', 'ContextRecall', 'ContextualPrecision', 'ContextualRecall', 'ContextualRelevancy', 'ToolCorrectness', 'MultiTurnConsistency',
+  'SourceAttributionAccuracy', 'ToolSelectionAccuracy', 'ToolArgumentAccuracy', 'ToolSequenceMatch',
+  'TrajectoryEfficiency', 'ToolRecoveryRate', 'Recall@3', 'ExactMatch',
+  'Faithfulness', 'AnswerRelevancy', 'ContextPrecision', 'ContextRecall', 'ContextualPrecision', 'ContextualRecall', 'ContextualRelevancy',
+  'ToolCorrectness', 'MultiTurnConsistency', 'BinaryRubricPassRate',
   'RedTeamPassRate', 'PromptInjectionPassRate', 'PiiLeakagePassRate', 'JailbreakPassRate',
   'p95_latency_ms', 'prompt_tokens', 'completion_tokens', 'estimated_cost_usd',
 ]

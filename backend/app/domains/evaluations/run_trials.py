@@ -193,6 +193,7 @@ def _register_derived_metric_keys(metrics: dict[str, Any], result: dict[str, Any
         "StructuredAssertionPass",
         "AuthoritativeCorrectness",
         "AuthoritativeSemanticCorrectness",
+        "BinaryRubricPassRate",
     ):
         in_case = derived_m in (result.get("metric_scores_json") or {})
         in_trials = isinstance(trials_list, list) and any(

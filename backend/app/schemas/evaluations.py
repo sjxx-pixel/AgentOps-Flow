@@ -1,5 +1,6 @@
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+import re
 from typing import Annotated, Literal
 from uuid import UUID
 from pydantic import BaseModel, Field, JsonValue, StrictBool, StrictInt, computed_field, model_validator
@@ -9,6 +10,12 @@ Tag = Annotated[str, Field(min_length=1, max_length=80)]
 CaseKey = Annotated[str, Field(min_length=1, max_length=160)]
 EvaluationMode = Literal["DETERMINISTIC_COMPONENT", "HYBRID", "SEMANTIC_OR_HUMAN"]
 SemanticVerifier = Literal["NONE", "JUDGE", "HUMAN_REVIEW"]
+_RUBRIC_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_MAX_BINARY_RUBRICS = 32
+_ALLOWED_RUBRIC_KEYS = frozenset({"id", "statement", "evidence_anchor", "weight", "required"})
+_ALLOWED_TRAJECTORY_KEYS = frozenset(
+    {"max_steps", "forbid_identical_retries", "require_error_recovery"}
+)
 
 
 class NewDataset(Input):
@@ -27,6 +34,80 @@ class NewDataset(Input):
 class ExpectedTool(Input):
     name: str
     arguments: dict[str, JsonValue]
+
+
+def _validate_rubric_weight(weight: JsonValue, idx: int) -> None:
+    if weight is None:
+        return
+    msg = f"binary_rubrics[{idx}].weight must be a finite number in (0, 100]"
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+        raise ValueError(msg)
+    w_str = str(weight)
+    if len(w_str) > 32:
+        raise ValueError(msg)
+    try:
+        w_dec = Decimal(w_str)
+    except (InvalidOperation, ValueError):
+        raise ValueError(msg) from None
+    if not w_dec.is_finite() or not (Decimal("0") < w_dec <= Decimal("100")):
+        raise ValueError(msg)
+
+
+def _validate_binary_rubric_item(item: JsonValue, idx: int, seen_ids: set[str]) -> None:
+    if not isinstance(item, dict):
+        raise ValueError(f"binary_rubrics[{idx}] must be an object")
+    extra_keys = set(item.keys()) - _ALLOWED_RUBRIC_KEYS
+    if extra_keys:
+        raise ValueError(f"binary_rubrics[{idx}] has unsupported keys: {sorted(extra_keys)}")
+    rid = item.get("id")
+    if not isinstance(rid, str) or not _RUBRIC_ID_RE.fullmatch(rid):
+        raise ValueError(f"binary_rubrics[{idx}].id must match ^[A-Za-z0-9_.-]{{1,64}}$")
+    if rid in seen_ids:
+        raise ValueError(f"Duplicate binary_rubrics id '{rid}'")
+    seen_ids.add(rid)
+    stmt = item.get("statement")
+    if not isinstance(stmt, str) or not stmt.strip() or len(stmt) > 500:
+        raise ValueError(f"binary_rubrics[{idx}].statement must be a 1..500 char string")
+    anchor = item.get("evidence_anchor")
+    if anchor is not None and (
+        not isinstance(anchor, str) or not anchor.strip() or len(anchor) > 500
+    ):
+        raise ValueError(f"binary_rubrics[{idx}].evidence_anchor must be a 1..500 char string")
+    _validate_rubric_weight(item.get("weight"), idx)
+    req = item.get("required")
+    if req is not None and type(req) is not bool:
+        raise ValueError(f"binary_rubrics[{idx}].required must be a boolean")
+
+
+def _validate_binary_rubrics(rubrics: JsonValue, evaluation_mode: EvaluationMode) -> None:
+    if evaluation_mode == "DETERMINISTIC_COMPONENT":
+        raise ValueError(
+            "binary_rubrics requires evaluation_mode 'HYBRID' or 'SEMANTIC_OR_HUMAN'"
+        )
+    if not isinstance(rubrics, list) or not 1 <= len(rubrics) <= _MAX_BINARY_RUBRICS:
+        raise ValueError(
+            f"case_verification_spec_json.binary_rubrics must be a list of 1..{_MAX_BINARY_RUBRICS} items"
+        )
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(rubrics):
+        _validate_binary_rubric_item(item, idx, seen_ids)
+
+
+def _validate_trajectory_policy(tpol: JsonValue) -> None:
+    if not isinstance(tpol, dict) or not tpol:
+        raise ValueError("case_verification_spec_json.trajectory_policy must be a non-empty object")
+    extra_tkeys = set(tpol.keys()) - _ALLOWED_TRAJECTORY_KEYS
+    if extra_tkeys:
+        raise ValueError(
+            f"case_verification_spec_json.trajectory_policy has unsupported keys: {sorted(extra_tkeys)}"
+        )
+    if "max_steps" in tpol:
+        ms = tpol["max_steps"]
+        if type(ms) is not int or not 1 <= ms <= 100:
+            raise ValueError("trajectory_policy.max_steps must be an integer in 1..100")
+    for bkey in ("forbid_identical_retries", "require_error_recovery"):
+        if bkey in tpol and type(tpol[bkey]) is not bool:
+            raise ValueError(f"trajectory_policy.{bkey} must be a boolean")
 
 
 def _validate_case_verification_spec(
@@ -67,6 +148,10 @@ def _validate_case_verification_spec(
         val = spec.get(text_field)
         if val is not None and not isinstance(val, str):
             raise ValueError(f"case_verification_spec_json.{text_field} must be a string")
+    if spec.get("binary_rubrics") is not None:
+        _validate_binary_rubrics(spec["binary_rubrics"], evaluation_mode)
+    if spec.get("trajectory_policy") is not None:
+        _validate_trajectory_policy(spec["trajectory_policy"])
 
 
 class CaseInput(Input):
@@ -90,10 +175,16 @@ class CaseInput(Input):
             if self.case_verification_spec_json is not None:
                 raise ValueError("case_verification_spec_json requires explicit evaluation_mode")
             return self
+        has_traj = (
+            isinstance(self.case_verification_spec_json, dict)
+            and isinstance(self.case_verification_spec_json.get("trajectory_policy"), dict)
+            and len(self.case_verification_spec_json["trajectory_policy"]) > 0
+        )
         has_det = (
             self.expected_output_json not in (None, {})
             or self.expected_tools_json is not None
             or self.expected_contexts_json is not None
+            or has_traj
         )
         if self.evaluation_mode in ("DETERMINISTIC_COMPONENT", "HYBRID") and not has_det:
             raise ValueError(

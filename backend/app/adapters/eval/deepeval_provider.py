@@ -7,8 +7,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
+import ipaddress
 import json
 from typing import Any
+from urllib.parse import urlsplit
 
 from app.adapters.protocols import (
     EngineExecutionPlan,
@@ -25,16 +27,28 @@ from app.core.eval_policy import (
     canonical_single_engine_config_hash,
     validate_semver,
 )
+from app.core.security_guards import resolve_endpoint
 from app.domains.evaluations.metric_registry import (
     SUPPORTED_METRICS_BY_ENGINE,
     validate_metric_ownership,
 )
 
+from .sut_protocol import SUT_PROTOCOL_CONFIG_KEYS, validate_sut_protocol_config
+
 PINNED_DEEPEVAL_VERSION = "2.6.5"
 _UNIT = Decimal("0.000001")
-_ALLOWED_CONFIG_KEYS = frozenset({"judge_profile_id", "target_profile_id", "threshold"})
+_ALLOWED_CONFIG_KEYS = (
+    frozenset({"judge_profile_id", "target_profile_id", "threshold", "sut_url", "timeout_seconds"})
+    | SUT_PROTOCOL_CONFIG_KEYS
+)
 _ALLOWED_SKIP_REASONS = frozenset(
-    {"REFUSAL_CASE_NOT_APPLICABLE", "CONTEXTLESS_REFUSAL_NOT_APPLICABLE"}
+    {
+        "REFUSAL_CASE_NOT_APPLICABLE",
+        "CONTEXTLESS_REFUSAL_NOT_APPLICABLE",
+        "NO_BINARY_RUBRICS_NOT_APPLICABLE",
+        "SINGLE_TURN_CASE_NOT_APPLICABLE",
+        "NON_AUTHORITATIVE_CASE_NOT_APPLICABLE",
+    }
 )
 
 DEEPEVAL_METRIC_ALIASES: dict[str, str] = {
@@ -48,6 +62,7 @@ DEEPEVAL_METRIC_ALIASES: dict[str, str] = {
     "ToolCorrectness": "ToolCorrectness",
     "MultiTurnConsistency": "MultiTurnConsistency",
     "AuthoritativeSemanticCorrectness": "AuthoritativeSemanticCorrectness",
+    "BinaryRubricPassRate": "BinaryRubricPassRate",
 }
 
 
@@ -136,6 +151,25 @@ def _parse_deepeval_case(
     )
 
 
+def _validate_deepeval_sut_url(url: str, *, allow_remote: bool) -> None:
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise EvalIngestionError("ENGINE_SCHEMA_MISMATCH", "Invalid deepeval sut_url")
+    try:
+        resolved = ipaddress.ip_address(
+            resolve_endpoint(url, allow_operator_local=True, allow_benchmark_fakeip=False)
+        )
+    except ValueError as exc:
+        raise EvalIngestionError("ENGINE_SCHEMA_MISMATCH", f"Disallowed deepeval sut_url: {exc}") from None
+    if not allow_remote and not (resolved.is_loopback or resolved.is_private):
+        raise EgressDenied("Remote deepeval sut_url requires allow_external_llm=True")
+
+
 class DeepEvalProvider:
     """Control Plane planner and normalizer for the DeepEval OSS semantic engine."""
 
@@ -166,6 +200,13 @@ class DeepEvalProvider:
             )
         if "threshold" in cfg and cfg["threshold"] is not None:
             _quantize_score(cfg["threshold"], "threshold")
+        if "timeout_seconds" in cfg and cfg["timeout_seconds"] is not None:
+            ts = cfg["timeout_seconds"]
+            if type(ts) is not int or not 1 <= ts <= 300:
+                raise EvalIngestionError("ENGINE_SCHEMA_MISMATCH", "Invalid deepeval timeout_seconds")
+        if "sut_url" in cfg and cfg["sut_url"] is not None:
+            _validate_deepeval_sut_url(str(cfg["sut_url"]), allow_remote=allow_external_llm)
+        validate_sut_protocol_config(cfg, provider=self.provider_id)
 
         metrics = tuple(dict.fromkeys(spec.metrics)) or ("Faithfulness", "AnswerRelevancy")
         validate_metric_ownership({self.provider_id: metrics})

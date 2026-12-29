@@ -1113,6 +1113,14 @@ def _validate_case_and_assertions(
     while case_key in seen_keys:
         case_key = f"{base_key[:144]}-{suffix}"
         suffix += 1
+    raw_spec = raw_draft.get("case_verification_spec_json")
+    author_spec: dict[str, Any] = {}
+    if isinstance(raw_spec, Mapping):
+        if raw_spec.get("binary_rubrics") is not None:
+            author_spec["binary_rubrics"] = raw_spec["binary_rubrics"]
+        if raw_spec.get("trajectory_policy") is not None:
+            author_spec["trajectory_policy"] = raw_spec["trajectory_policy"]
+    draft_mode = raw_draft.get("evaluation_mode") or (recommended_mode if author_spec else None)
     try:
         validated_case = CaseInput.model_validate(
             {
@@ -1127,17 +1135,24 @@ def _validate_case_and_assertions(
                 "expected_output_json": raw_draft.get("expected_output_json"),
                 "expected_tools_json": raw_draft.get("expected_tools_json"),
                 "expected_contexts_json": raw_draft.get("expected_contexts_json"),
+                **(
+                    {"evaluation_mode": draft_mode, "case_verification_spec_json": author_spec}
+                    if author_spec
+                    else {}
+                ),
             }
         )
     except ValueError:
         return None, "INVALID_CASE_SCHEMA"
 
     case_dict = validated_case.model_dump()
+    has_traj_policy = bool(author_spec.get("trajectory_policy"))
     if (
         recommended_mode != "SEMANTIC_OR_HUMAN"
         and case_dict["expected_output_json"] is None
         and case_dict["expected_tools_json"] is None
         and case_dict["expected_contexts_json"] is None
+        and not has_traj_policy
     ):
         return None, "EMPTY_EXPECTATION"
     if is_assertion_envelope(case_dict["expected_output_json"]):
@@ -1521,6 +1536,18 @@ def _validate_and_build_candidate(
                 case_dict["expected_output_json"]
             ),
             "semantic_signature": sig,
+            **(
+                {"binary_rubrics": case_dict["case_verification_spec_json"]["binary_rubrics"]}
+                if isinstance(case_dict.get("case_verification_spec_json"), Mapping)
+                and case_dict["case_verification_spec_json"].get("binary_rubrics") is not None
+                else {}
+            ),
+            **(
+                {"trajectory_policy": case_dict["case_verification_spec_json"]["trajectory_policy"]}
+                if isinstance(case_dict.get("case_verification_spec_json"), Mapping)
+                and case_dict["case_verification_spec_json"].get("trajectory_policy") is not None
+                else {}
+            ),
         },
         "governance": {
             "sensitivity_level": target_dataset.sensitivity_level,
@@ -2785,6 +2812,25 @@ def import_langfuse_traces(
     )
 
 
+def _sync_edit_author_verification_spec(
+    case_dict: dict[str, Any], design: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Sync author-controlled binary_rubrics/trajectory_policy on edit without retaining approval metadata."""
+    raw_edit_spec = case_dict.get("case_verification_spec_json")
+    clear_unspecified = raw_edit_spec is not None or case_dict.get("evaluation_mode") is not None
+    for field in ("binary_rubrics", "trajectory_policy"):
+        if isinstance(raw_edit_spec, Mapping) and raw_edit_spec.get(field) is not None:
+            design[field] = raw_edit_spec[field]
+        elif clear_unspecified:
+            design.pop(field, None)
+    author_spec = {
+        field: design[field]
+        for field in ("binary_rubrics", "trajectory_policy")
+        if field in design
+    }
+    return author_spec or None
+
+
 def edit_candidate(
     db: Session,
     ctx: AccessContext,
@@ -2846,6 +2892,7 @@ def edit_candidate(
         case_dict["expected_output_json"]
     )
     design["semantic_signature"] = _semantic_case_signature(case_dict)
+    author_spec = _sync_edit_author_verification_spec(case_dict, design)
     prov["test_design"] = design
 
     oracle = dict(prov.get("oracle") or {})
@@ -2856,9 +2903,10 @@ def edit_candidate(
     oracle["oracle_support_status"] = "UNCONFIRMED"
     prov["oracle"] = oracle
 
-    # Invalidate approval immediately on edit.
+    # Invalidate approval immediately on edit, clearing approval/platform-owned fields while
+    # preserving validated author-controlled binary_rubrics and trajectory_policy (P1-09).
     case_dict["evaluation_mode"] = None
-    case_dict["case_verification_spec_json"] = None
+    case_dict["case_verification_spec_json"] = author_spec
     prov["approval"] = {
         "status": "DRAFT",
         "approved_content_sha256": None,
@@ -2906,6 +2954,7 @@ def _resolve_approved_verification_mode(
         case_json.get("expected_output_json") not in (None, {})
         or case_json.get("expected_tools_json") is not None
         or case_json.get("expected_contexts_json") is not None
+        or (isinstance(design.get("trajectory_policy"), Mapping) and bool(design["trajectory_policy"]))
     )
     if final_mode in ("DETERMINISTIC_COMPONENT", "HYBRID") and not has_deterministic:
         raise ServiceError(
@@ -2914,6 +2963,12 @@ def _resolve_approved_verification_mode(
             f"evaluation_mode '{final_mode}' requires at least one deterministic expectation",
         )
     if final_mode == "DETERMINISTIC_COMPONENT":
+        if isinstance(design.get("binary_rubrics"), list) and design["binary_rubrics"]:
+            raise ServiceError(
+                422,
+                "INVALID_VERIFICATION_CONTRACT",
+                "binary_rubrics requires evaluation_mode 'HYBRID' or 'SEMANTIC_OR_HUMAN'",
+            )
         if data.semantic_verifier in ("JUDGE", "HUMAN_REVIEW"):
             raise ServiceError(
                 422,

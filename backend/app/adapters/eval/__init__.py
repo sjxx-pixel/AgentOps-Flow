@@ -22,6 +22,7 @@ from .deterministic_provider import (
     SUTTarget,
     compute_full_dataset_sha256,
     compute_projected_inputs_sha256,
+    evaluate_tool_trajectory,
     project_sut_request,
     score_deterministic_case,
 )
@@ -34,6 +35,12 @@ from .ingestor import (
     validate_samples,
 )
 from .promptfoo_provider import PINNED_PROMPTFOO_VERSION, PromptfooProvider
+from .sut_protocol import (
+    ALLOWED_SUT_PROTOCOLS,
+    ALLOWED_SUT_SSE_KEYS,
+    SUT_PROTOCOL_CONFIG_KEYS,
+    validate_sut_protocol_config,
+)
 
 PINNED_ENGINE_VERSIONS: dict[str, str] = {
     "deterministic": PINNED_DETERMINISTIC_VERSION,
@@ -105,6 +112,8 @@ class EvalProviderRegistry:
 DEFAULT_EVAL_PROVIDER_REGISTRY = EvalProviderRegistry()
 
 __all__ = [
+    "ALLOWED_SUT_PROTOCOLS",
+    "ALLOWED_SUT_SSE_KEYS",
     "DEFAULT_EVAL_PROVIDER_REGISTRY",
     "DeepEvalProvider",
     "DeterministicEvalProvider",
@@ -121,12 +130,15 @@ __all__ = [
     "PromptfooProvider",
     "SUTRawResponse",
     "SUTTarget",
+    "SUT_PROTOCOL_CONFIG_KEYS",
     "compute_full_dataset_sha256",
     "compute_projected_inputs_sha256",
     "decode",
+    "evaluate_tool_trajectory",
     "project_sut_request",
     "quantities",
     "score_deterministic_case",
     "validate_binary",
     "validate_samples",
+    "validate_sut_protocol_config",
 ]

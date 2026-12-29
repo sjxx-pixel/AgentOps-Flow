@@ -308,7 +308,7 @@ describe('Pipeline Blueprint evaluation settings', () => {
         },
         {
           provider: 'promptfoo', enabled: true, version: null,
-          metrics: ['RedTeamPassRate', 'PromptInjectionPassRate', 'PiiLeakagePassRate'],
+          metrics: ['RedTeamPassRate'],
           config: { target_url: 'http://127.0.0.1:8000/chat', suites: ['blackbox_e2e'] },
         },
       ],

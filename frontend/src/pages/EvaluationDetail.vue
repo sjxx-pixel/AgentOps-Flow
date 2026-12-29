@@ -164,6 +164,70 @@ function derivedReasons(result?: CaseResult): string[] {
   return Array.isArray(raw) ? raw.filter((item): item is string => typeof item === 'string') : []
 }
 
+interface BinaryRubricVerdict {
+  id: string
+  statement: string
+  evidence_anchor?: string | null
+  passed: boolean
+  score?: number
+  weight?: number
+  required?: boolean
+  reason?: string | null
+}
+
+function rubricResultsMeta(result?: CaseResult): BinaryRubricVerdict[] {
+  const raw = result?.evidence_json?.rubric_results
+  if (!Array.isArray(raw)) return []
+  return raw.filter((item): item is BinaryRubricVerdict => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false
+    const row = item as Record<string, unknown>
+    return typeof row.id === 'string' && typeof row.statement === 'string' && typeof row.passed === 'boolean'
+  })
+}
+
+interface MultiTurnEntry {
+  turn_index: number
+  user_input?: string | null
+  assistant_output?: string | null
+  latency_ms?: string | number | null
+  prompt_tokens?: number | null
+  completion_tokens?: number | null
+  cost_usd?: string | number | null
+  tool_count?: number
+  error?: string | null
+}
+
+function multiturnMeta(result?: CaseResult) {
+  const raw = result?.evidence_json?.multiturn
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const obj = raw as { session_id?: string | null; turn_count?: number; turns?: unknown[] }
+  if (!Array.isArray(obj.turns)) return undefined
+  const validTurns = obj.turns.filter((turn): turn is MultiTurnEntry => {
+    if (!turn || typeof turn !== 'object' || Array.isArray(turn)) return false
+    return typeof (turn as Record<string, unknown>).turn_index === 'number'
+  })
+  if (!validTurns.length) return undefined
+  return {
+    session_id: typeof obj.session_id === 'string' ? obj.session_id : null,
+    turn_count: typeof obj.turn_count === 'number' ? obj.turn_count : validTurns.length,
+    turns: validTurns,
+  }
+}
+
+function trajectoryMeta(result?: CaseResult) {
+  const raw = result?.evidence_json?.trajectory
+  return raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? raw as {
+        total_steps?: number
+        max_steps?: number
+        identical_retries?: number
+        error_calls?: number
+        recovered_errors?: number
+        unrecovered_errors?: number
+      }
+    : undefined
+}
+
 function stageAsCandidates() {
   return staging.run(async () => {
     if (!dataset.value || !selected.value.size) return
@@ -256,10 +320,10 @@ function stageAsCandidates() {
         <EvalMetricsChart :metrics="run.data.value.metrics_json" />
         <div class="metrics-summary">
           <p class="meta">{{ metricSummary(run.data.value.metrics_json) }}</p>
-          <p class="meta">{{ t('Cost (USD)') }} · {{
+          <p class="meta" data-testid="run-resource-summary">{{ t('Cost (USD)') }} · {{
             run.data.value.cache_status === 'HIT' ? t('Cached · No new inference')
               : run.data.value.estimated_cost_usd != null ? '$' + number(run.data.value.estimated_cost_usd) : '—'
-          }}</p>
+          }}<template v-if="run.data.value.p95_latency_ms != null"> · P95 {{ number(run.data.value.p95_latency_ms) }} ms</template><template v-if="run.data.value.prompt_tokens != null || run.data.value.completion_tokens != null"> · {{ t('Tokens') }} {{ run.data.value.prompt_tokens ?? '—' }} / {{ run.data.value.completion_tokens ?? '—' }}</template></p>
           <p v-if="run.data.value.sut_artifact_sha256" class="meta" data-testid="sut-artifact-digest">
             {{ t('Executable Artifact Digest') }} · <code>{{ run.data.value.sut_artifact_sha256.slice(0, 16) }}</code>
           </p>
@@ -452,6 +516,57 @@ function stageAsCandidates() {
             </el-tag>
           </div>
         </section>
+        <section v-if="rubricResultsMeta(detail?.result).length" data-testid="binary-rubric-breakdown">
+          <h3>{{ t('Binary Rubric Checklist') }}</h3>
+          <dl class="metric-list">
+            <div v-for="item in rubricResultsMeta(detail?.result)" :key="item.id" class="engine-breakdown-row">
+              <dt>
+                <strong>{{ item.id }}</strong>
+                <el-tag size="small" :type="item.passed === true ? 'success' : 'danger'" effect="plain">
+                  {{ item.passed === true ? t('PASS') : t('FAIL') }}
+                </el-tag>
+                <el-tag v-if="item.required === true" size="small" type="warning" effect="plain">
+                  {{ t('Required') }}
+                </el-tag>
+              </dt>
+              <dd class="rubric-detail-cell">
+                <span>{{ item.statement }}</span>
+                <p v-if="item.evidence_anchor" class="meta">{{ t('Evidence Anchor') }}: {{ item.evidence_anchor }}</p>
+                <p v-if="item.reason" class="meta">{{ item.reason }}</p>
+              </dd>
+            </div>
+          </dl>
+        </section>
+        <section v-if="trajectoryMeta(detail?.result)" data-testid="trajectory-summary-section">
+          <h3>{{ t('Agent Trajectory') }}</h3>
+          <dl class="metric-list">
+            <div>
+              <dt>{{ t('Steps / Budget') }}</dt>
+              <dd>{{ trajectoryMeta(detail?.result)?.total_steps ?? 0 }} / {{ trajectoryMeta(detail?.result)?.max_steps ?? '—' }}</dd>
+            </div>
+            <div>
+              <dt>{{ t('Identical Retries') }}</dt>
+              <dd>{{ trajectoryMeta(detail?.result)?.identical_retries ?? 0 }}</dd>
+            </div>
+            <div>
+              <dt>{{ t('Recovered Tool Errors') }}</dt>
+              <dd>{{ trajectoryMeta(detail?.result)?.recovered_errors ?? 0 }} / {{ trajectoryMeta(detail?.result)?.error_calls ?? 0 }}</dd>
+            </div>
+          </dl>
+        </section>
+        <section v-if="multiturnMeta(detail?.result)" data-testid="multiturn-transcript-section">
+          <h3>{{ t('Multi-Turn Transcript') }} ({{ multiturnMeta(detail?.result)?.turn_count ?? 0 }})</h3>
+          <dl class="metric-list">
+            <div v-for="turn in multiturnMeta(detail?.result)?.turns ?? []" :key="turn.turn_index" class="engine-breakdown-row">
+              <dt><strong>{{ t('Turn') }} {{ turn.turn_index }}</strong></dt>
+              <dd class="rubric-detail-cell">
+                <p class="meta"><strong>{{ t('User') }}:</strong> {{ turn.user_input ?? '—' }}</p>
+                <p class="meta"><strong>{{ t('Assistant') }}:</strong> {{ turn.assistant_output ?? '—' }}</p>
+                <p v-if="turn.error" class="meta"><strong>{{ t('Error') }}:</strong> {{ turn.error }}</p>
+              </dd>
+            </div>
+          </dl>
+        </section>
         <section v-if="structuredAssertionMeta(detail?.result)">
           <h3>{{ t('Structured Assertions') }}</h3>
           <pre class="code-block">{{ JSON.stringify(structuredAssertionMeta(detail?.result), null, 2) }}</pre>
@@ -485,5 +600,6 @@ function stageAsCandidates() {
 .metric-list dt { overflow-wrap: break-word; }
 .metric-list dd { margin: 0; font-variant-numeric: tabular-nums; text-align: right; }
 .engine-breakdown-row { align-items: start; }
+.rubric-detail-cell { text-align: left !important; max-width: 68%; }
 .findings-list { margin: 6px 0 0; padding-inline-start: 16px; text-align: left; }
 </style>

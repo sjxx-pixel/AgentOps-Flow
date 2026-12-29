@@ -159,6 +159,21 @@ export type EvalProviderId = typeof evalProviderIds[number]
 export type EngineVersionSource = 'pinned_default' | 'user_override'
 export const promptfooSuites = ['blackbox_e2e', 'redteam_prompt_injection', 'redteam_pii', 'redteam_jailbreak'] as const
 export type PromptfooSuite = typeof promptfooSuites[number]
+export const sutProtocols = ['auto', 'json', 'sse'] as const
+export type SutProtocol = typeof sutProtocols[number]
+export interface SutSseConfig {
+  delta_events?: string[]
+  done_events?: string[]
+  error_events?: string[]
+  text_path?: string
+  final_output_path?: string
+  contexts_path?: string
+  context_text_field?: string
+  tools_path?: string
+  usage_path?: string
+  done_sentinel?: string
+  session_id_field?: string
+}
 export const SEMVER_PATTERN = /^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$/
 export interface EvalEngineConfig {
   provider: EvalProviderId

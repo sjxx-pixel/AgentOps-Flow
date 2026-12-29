@@ -40,6 +40,7 @@ from app.core.attestation import (
 )
 from app.core.context import AccessContext
 from app.core.eval_policy import (
+    EgressDenied,
     EvalIngestionError,
     canonical_single_engine_config_hash,
     validate_semver,
@@ -57,10 +58,12 @@ from app.domains.evaluations.metric_registry import (
 )
 from app.schemas.projects import SutContract, path_segments
 
+from .sut_protocol import SUT_PROTOCOL_CONFIG_KEYS, validate_sut_protocol_config
+
 PINNED_DETERMINISTIC_VERSION = "1.0.0"
 MAX_SUT_RESPONSE_BYTES = 4 * 1024 * 1024
 _UNIT = Decimal("0.000001")
-_ALLOWED_CONFIG_KEYS = frozenset({"sut_url", "timeout_seconds"})
+_ALLOWED_CONFIG_KEYS = frozenset({"sut_url", "timeout_seconds"}) | SUT_PROTOCOL_CONFIG_KEYS
 
 # Preserve backward compatibility alias for callers referencing strict JSON equality.
 json_strict_equal = strict_json_equal
@@ -296,11 +299,158 @@ class HttpSUTTarget:
         return SUTRawResponse(status_code, raw, parsed, error=f"SUT_HTTP_{status_code}", request_body=body)
 
 
+def _tool_call_has_error(call: Mapping[str, Any]) -> bool:
+    if call.get("error"):
+        return True
+    res = call.get("result")
+    if isinstance(res, Mapping):
+        if res.get("error") or res.get("ok") is False or res.get("success") is False:
+            return True
+        if str(res.get("status") or "").lower() in ("error", "failed", "timeout"):
+            return True
+    return False
+
+
+def evaluate_tool_trajectory(
+    actual_tools: list[Any],
+    expected_tools: list[Any] | None,
+    trajectory_policy: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """Compute deterministic flexible tool & trajectory metrics (zero LLM)."""
+    policy = trajectory_policy if isinstance(trajectory_policy, Mapping) else {}
+    act_list = [t for t in actual_tools if isinstance(t, Mapping)]
+    exp_list = [t for t in (expected_tools or ()) if isinstance(t, Mapping)]
+
+    metrics: dict[str, str] = {}
+    if expected_tools is not None:
+        seq_ok = len(actual_tools) == len(expected_tools) and all(
+            isinstance(a, Mapping)
+            and isinstance(e, Mapping)
+            and a.get("name") == e.get("name")
+            and strict_json_equal(a.get("arguments") or {}, e.get("arguments") or {})
+            for a, e in zip(actual_tools, expected_tools, strict=True)
+        )
+        metrics["ToolSequenceMatch"] = "1.000000" if seq_ok else "0.000000"
+
+        exp_names = {str(e.get("name") or "") for e in exp_list if e.get("name")}
+        act_names = {str(a.get("name") or "") for a in act_list if a.get("name")}
+        if not exp_names and not act_names:
+            sel_score = Decimal("1")
+        elif not exp_names or not act_names:
+            sel_score = Decimal("0")
+        else:
+            inter = Decimal(len(exp_names & act_names))
+            sel_score = (Decimal("2") * inter) / Decimal(len(exp_names) + len(act_names))
+        metrics["ToolSelectionAccuracy"] = _six(sel_score)
+
+        if exp_list:
+            matched_args = 0
+            used_actual: set[int] = set()
+            for exp_call in exp_list:
+                e_name = exp_call.get("name")
+                e_args = exp_call.get("arguments") or {}
+                for idx, act_call in enumerate(act_list):
+                    if idx in used_actual:
+                        continue
+                    if act_call.get("name") == e_name and strict_json_equal(
+                        act_call.get("arguments") or {}, e_args
+                    ):
+                        used_actual.add(idx)
+                        matched_args += 1
+                        break
+            metrics["ToolArgumentAccuracy"] = _six(Decimal(matched_args) / Decimal(len(exp_list)))
+
+    # Trajectory efficiency & correlated tool error recovery
+    total_steps = len(act_list)
+    default_max = max(len(exp_list) * 2, 10) if expected_tools is not None else 10
+    raw_max = policy.get("max_steps")
+    max_steps = int(raw_max) if type(raw_max) is int and raw_max >= 1 else default_max
+    forbid_identical = policy.get("forbid_identical_retries") is not False
+
+    identical_retries = 0
+    for prev, curr in zip(act_list, act_list[1:], strict=False):
+        if prev.get("name") == curr.get("name") and strict_json_equal(
+            prev.get("arguments") or {}, curr.get("arguments") or {}
+        ):
+            identical_retries += 1
+
+    step_factor = (
+        Decimal("1")
+        if total_steps <= max_steps
+        else (Decimal(max_steps) / Decimal(total_steps))
+    )
+    if forbid_identical and total_steps > 0:
+        dup_factor = Decimal(total_steps - identical_retries) / Decimal(total_steps)
+    else:
+        dup_factor = Decimal("1")
+    efficiency = min(step_factor, dup_factor)
+    metrics["TrajectoryEfficiency"] = _six(efficiency)
+
+    error_indices = [idx for idx, call in enumerate(act_list) if _tool_call_has_error(call)]
+    recovered = 0
+    for idx in error_indices:
+        failed_name = act_list[idx].get("name")
+        if any(
+            later.get("name") == failed_name and not _tool_call_has_error(later)
+            for later in act_list[idx + 1 :]
+        ):
+            recovered += 1
+    unrecovered = len(error_indices) - recovered
+    recovery_rate = (
+        Decimal("1")
+        if not error_indices
+        else (Decimal(recovered) / Decimal(len(error_indices)))
+    )
+    metrics["ToolRecoveryRate"] = _six(recovery_rate)
+
+    summary = {
+        "total_steps": total_steps,
+        "max_steps": max_steps,
+        "identical_retries": identical_retries,
+        "error_calls": len(error_indices),
+        "recovered_errors": recovered,
+        "unrecovered_errors": unrecovered,
+    }
+    return metrics, summary
+
+
+def _score_tools_and_trajectory(
+    obs: Mapping[str, Any],
+    expected: Mapping[str, Any],
+    scores: dict[str, str | None],
+    failures: list[str],
+) -> tuple[str, dict[str, str | None], str] | None:
+    spec = expected.get("case_verification_spec_json")
+    traj_policy = spec.get("trajectory_policy") if isinstance(spec, Mapping) else None
+    exp_tools = expected.get("expected_tools_json")
+    if exp_tools is None and not isinstance(traj_policy, Mapping):
+        return None
+    act_tools = obs.get("actual_tools")
+    if act_tools is None:
+        err_metric = "ToolSequenceMatch" if exp_tools is not None else "TrajectoryEfficiency"
+        return "ERROR", {**scores, err_metric: None}, "MISSING_TOOL_OBSERVATION"
+    if not isinstance(act_tools, list) or any(not isinstance(item, Mapping) for item in act_tools):
+        err_metric = "ToolSequenceMatch" if exp_tools is not None else "TrajectoryEfficiency"
+        return "ERROR", {**scores, err_metric: None}, "INVALID_TOOL_OBSERVATION"
+    tool_scores, traj_meta = evaluate_tool_trajectory(list(act_tools), exp_tools, traj_policy)
+    scores.update(tool_scores)
+    if exp_tools is not None and tool_scores.get("ToolSequenceMatch") == "0.000000":
+        failures.append("TOOL_SEQUENCE_OR_ARGUMENT_MISMATCH")
+    if isinstance(traj_policy, Mapping):
+        if traj_meta["total_steps"] > traj_meta["max_steps"]:
+            failures.append("TRAJECTORY_MAX_STEPS_EXCEEDED")
+        if traj_policy.get("forbid_identical_retries") is not False and traj_meta["identical_retries"] > 0:
+            failures.append("TRAJECTORY_IDENTICAL_RETRY_LOOP")
+        if traj_policy.get("require_error_recovery") is not False and traj_meta["unrecovered_errors"] > 0:
+            failures.append("TRAJECTORY_UNRECOVERED_TOOL_ERROR")
+    return None
+
+
 def score_deterministic_case(
     obs: Mapping[str, Any],
     expected: Mapping[str, Any],
 ) -> tuple[str, dict[str, str | None], str | None]:
-    """Pure deterministic case scoring: `$aof_assertions`, `ExactMatch`, `ToolSequenceMatch`, `SourceAttributionAccuracy`."""
+    """Pure deterministic case scoring: `$aof_assertions`, `ExactMatch`, tool/trajectory metrics, `SourceAttributionAccuracy`."""
     if obs.get("error"):
         return "ERROR", {"ExactMatch": None}, str(obs["error"])
 
@@ -322,21 +472,9 @@ def score_deterministic_case(
             if not matched:
                 failures.append("OUTPUT_MISMATCH")
 
-    exp_tools = expected.get("expected_tools_json")
-    if exp_tools is not None:
-        act_tools = obs.get("actual_tools")
-        if act_tools is None:
-            return "ERROR", {**scores, "ToolSequenceMatch": None}, "MISSING_TOOL_OBSERVATION"
-        seq_ok = len(act_tools) == len(exp_tools) and all(
-            isinstance(a, Mapping)
-            and isinstance(e, Mapping)
-            and a.get("name") == e.get("name")
-            and strict_json_equal(a.get("arguments") or {}, e.get("arguments") or {})
-            for a, e in zip(act_tools, exp_tools, strict=True)
-        )
-        scores["ToolSequenceMatch"] = "1.000000" if seq_ok else "0.000000"
-        if not seq_ok:
-            failures.append("TOOL_SEQUENCE_OR_ARGUMENT_MISMATCH")
+    tool_err = _score_tools_and_trajectory(obs, expected, scores, failures)
+    if tool_err is not None:
+        return tool_err
 
     exp_ctx = expected.get("expected_contexts_json")
     if exp_ctx is not None:
@@ -384,7 +522,7 @@ class DeterministicEvalProvider:
         allow_external_llm: bool,
         has_local_llm: bool,
     ) -> EngineExecutionPlan:
-        del allow_external_llm, has_local_llm  # Strictly offline / zero-LLM engine.
+        del has_local_llm  # Strictly offline / zero-LLM engine.
         if spec.provider != self.provider_id:
             raise EvalIngestionError("ENGINE_SCHEMA_MISMATCH", f"Expected provider '{self.provider_id}'")
         override = validate_semver(spec.version)
@@ -404,14 +542,15 @@ class DeterministicEvalProvider:
             if type(ts) is not int or not 1 <= ts <= 300:
                 raise EvalIngestionError("ENGINE_SCHEMA_MISMATCH", "Invalid deterministic timeout_seconds")
         if "sut_url" in (spec.config or {}) and spec.config["sut_url"] is not None:
-            parsed = urlsplit(str(spec.config["sut_url"]))
-            if (
-                parsed.scheme not in ("http", "https")
-                or not parsed.hostname
-                or parsed.username is not None
-                or parsed.password is not None
-            ):
-                raise EvalIngestionError("ENGINE_SCHEMA_MISMATCH", "Invalid deterministic sut_url")
+            try:
+                _validate_and_pin_sut_url(
+                    str(spec.config["sut_url"]), allow_remote=allow_external_llm
+                )
+            except ValueError as exc:
+                if "allow_remote" in str(exc):
+                    raise EgressDenied("Remote deterministic sut_url requires allow_external_llm=True") from None
+                raise EvalIngestionError("ENGINE_SCHEMA_MISMATCH", f"Invalid deterministic sut_url: {exc}") from None
+        validate_sut_protocol_config(spec.config or {}, provider=self.provider_id)
 
         metrics = tuple(dict.fromkeys(spec.metrics))
         if metrics:

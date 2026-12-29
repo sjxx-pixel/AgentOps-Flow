@@ -104,6 +104,28 @@ STANDARD_METRICS: dict[str, MetricDefinition] = {
         "tools_present",
         "mean",
     ),
+    "TrajectoryEfficiency": MetricDefinition(
+        "TrajectoryEfficiency",
+        "deterministic",
+        False,
+        Decimal("0"),
+        Decimal("1"),
+        True,
+        False,
+        "trajectory",
+        "mean",
+    ),
+    "ToolRecoveryRate": MetricDefinition(
+        "ToolRecoveryRate",
+        "deterministic",
+        False,
+        Decimal("0"),
+        Decimal("1"),
+        True,
+        False,
+        "trajectory",
+        "mean",
+    ),
     "SafetyPass": MetricDefinition(
         "SafetyPass", "deterministic", False, Decimal("0"), Decimal("1"), True, True, "all", "mean"
     ),
@@ -278,6 +300,17 @@ STANDARD_METRICS: dict[str, MetricDefinition] = {
         True,
         False,
         "authoritative_semantic",
+        "mean",
+    ),
+    "BinaryRubricPassRate": MetricDefinition(
+        "BinaryRubricPassRate",
+        "deepeval",
+        True,
+        Decimal("0"),
+        Decimal("1"),
+        True,
+        False,
+        "binary_rubrics",
         "mean",
     ),
     # Promptfoo red-team & blackbox security pass-rate metrics
@@ -650,6 +683,22 @@ def _case_matches_attribution(member: Any) -> bool:
     )
 
 
+def _case_has_binary_rubrics(member: Any) -> bool:
+    spec = getattr(member, "case_verification_spec_json", None)
+    return (
+        isinstance(spec, Mapping)
+        and isinstance(spec.get("binary_rubrics"), list)
+        and len(spec["binary_rubrics"]) > 0
+    )
+
+
+def _case_has_trajectory(member: Any) -> bool:
+    if getattr(member, "expected_tools_json", None) is not None:
+        return True
+    spec = getattr(member, "case_verification_spec_json", None)
+    return isinstance(spec, Mapping) and isinstance(spec.get("trajectory_policy"), Mapping)
+
+
 _APPLICABILITY_MATCHERS = {
     "non_refusal": lambda m: not is_expected_refusal_case(m),
     "exact_output": _case_matches_exact_output,
@@ -658,6 +707,8 @@ _APPLICABILITY_MATCHERS = {
         case_requires_authoritative_verification(m) or allows_deterministic_authoritative_correctness(m)
     ),
     "authoritative_semantic": _case_matches_authoritative_semantic,
+    "binary_rubrics": _case_has_binary_rubrics,
+    "trajectory": _case_has_trajectory,
     "contexts": lambda m: bool(m.expected_contexts_json),
     "tools_present": lambda m: m.expected_tools_json is not None,
     "tools": lambda m: bool(m.expected_tools_json),
@@ -780,6 +831,14 @@ def _validate_metric_scores(
         if defn.binary and dec < Decimal("1"):
             has_assertion_fail = True
             reasons.append(f"BINARY_METRIC_FAILED:{name}")
+        elif (
+            name in ("ToolSelectionAccuracy", "ToolArgumentAccuracy", "ToolCorrectness")
+            and member is not None
+            and bool(getattr(member, "expected_tools_json", None))
+            and dec == Decimal("0")
+        ):
+            has_assertion_fail = True
+            reasons.append(f"ZERO_TOOL_METRIC:{name}")
         elif strict_protected and defn.higher_is_better and dec == Decimal("0"):
             if _is_non_applicable_refusal_metric(member, name, defn):
                 continue
@@ -798,6 +857,7 @@ _GENERAL_OUTPUT_METRICS = frozenset(
         "StructuredAssertionPass",
         "AuthoritativeCorrectness",
         "AuthoritativeSemanticCorrectness",
+        "BinaryRubricPassRate",
     }
 )
 _CONTEXT_ASSERTION_METRICS = frozenset(
@@ -816,6 +876,7 @@ _TOOL_ASSERTION_METRICS = frozenset(
     {
         "ToolSequenceMatch",
         "ToolSelectionAccuracy",
+        "ToolArgumentAccuracy",
         "ToolCorrectness",
     }
 )
@@ -872,6 +933,14 @@ def _missing_strict_assertions(
         and not any(_RECALL_RE.fullmatch(k) for k in present)
     ):
         missing.append("MISSING_REQUIRED_CONTEXT_ASSERTION")
+    spec = getattr(member, "case_verification_spec_json", None)
+    rubrics = spec.get("binary_rubrics") if isinstance(spec, Mapping) else None
+    if (
+        isinstance(rubrics, list)
+        and any(isinstance(r, Mapping) and r.get("required") is True for r in rubrics)
+        and "BinaryRubricPassRate" not in present
+    ):
+        missing.append("MISSING_REQUIRED_BINARY_RUBRIC_EVIDENCE")
     return missing
 
 

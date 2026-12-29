@@ -64,6 +64,8 @@ _ALLOWED_RAW_IMPORT_SPEC_KEYS = frozenset(
         "rule_statement",
         "design_rationale",
         "requires_authoritative_verification",
+        "binary_rubrics",
+        "trajectory_policy",
     }
 )
 _SLICE2_DESIGN_KEYS = frozenset(
@@ -735,6 +737,21 @@ def _build_frozen_case_verification_spec(
         "approved_by": cand.approved_by,
         "approved_content_sha256": cand.approved_content_sha256,
     }
+    raw_case_spec = cand.case_json.get("case_verification_spec_json")
+    rubrics_val = (
+        raw_case_spec.get("binary_rubrics")
+        if isinstance(raw_case_spec, dict) and raw_case_spec.get("binary_rubrics") is not None
+        else design.get("binary_rubrics")
+    )
+    traj_val = (
+        raw_case_spec.get("trajectory_policy")
+        if isinstance(raw_case_spec, dict) and raw_case_spec.get("trajectory_policy") is not None
+        else design.get("trajectory_policy")
+    )
+    if isinstance(rubrics_val, list) and rubrics_val and eval_mode != "DETERMINISTIC_COMPONENT":
+        spec["binary_rubrics"] = rubrics_val
+    if isinstance(traj_val, dict) and traj_val:
+        spec["trajectory_policy"] = traj_val
     return eval_mode, spec
 
 

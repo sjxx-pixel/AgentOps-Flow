@@ -778,6 +778,23 @@ def _derive_multi_trial_case_evidence(
     raw_ev = result.get("evidence_json")
     if isinstance(raw_ev, dict):
         evidence = raw_ev
+    rubric_override, rubric_reason = _verify_binary_rubric_evidence(result, evidence, member)
+    raw_ev_rubric = result.get("evidence_json")
+    if isinstance(raw_ev_rubric, dict):
+        evidence = raw_ev_rubric
+    if rubric_reason and rubric_reason not in trial_reasons:
+        trial_reasons.append(rubric_reason)
+    if rubric_override == "FAIL":
+        for sample in samples:
+            if isinstance(sample, dict) and isinstance(sample.get("metric_scores_json"), dict):
+                sample["metric_scores_json"]["BinaryRubricPassRate"] = "0.000000"
+    elif rubric_override == "ERROR":
+        for sample in samples:
+            if isinstance(sample, dict) and isinstance(sample.get("metric_scores_json"), dict):
+                sample["metric_scores_json"]["BinaryRubricPassRate"] = None
+    effective_override = engine_status_override
+    if rubric_override == "ERROR" or (rubric_override == "FAIL" and effective_override != "ERROR"):
+        effective_override = rubric_override
     if reported is None:
         return
     derived = (
@@ -792,7 +809,7 @@ def _derive_multi_trial_case_evidence(
         reasons=trial_reasons,
         assertion_failed=("STRUCTURED_ASSERTION_FAILED" in trial_reasons),
         authoritative_unverified=authoritative_unverified,
-        engine_status_override=engine_status_override,
+        engine_status_override=effective_override,
     )
 
 
@@ -827,6 +844,64 @@ def _attach_observed_output_preview(
     updated["aof_actual_output"] = _bound_observed_output(outputs_map[first_trial])
     result["evidence_json"] = updated
     return updated
+
+
+def _verify_binary_rubric_evidence(
+    result: dict[str, Any],
+    evidence: dict[str, Any],
+    member: Any | None,
+) -> tuple[str | None, str | None]:
+    """Independently verify required binary rubric verdicts against the dataset contract (P1-01/P1-08)."""
+    if member is None:
+        return None, None
+    spec = getattr(member, "case_verification_spec_json", None)
+    rubrics = spec.get("binary_rubrics") if isinstance(spec, Mapping) else None
+    if not isinstance(rubrics, list) or not rubrics:
+        return None, None
+    req_ids = [
+        str(r["id"])
+        for r in rubrics
+        if isinstance(r, Mapping) and r.get("required") is True and isinstance(r.get("id"), str)
+    ]
+    if not req_ids:
+        return None, None
+    scores = result.get("metric_scores_json")
+    if not isinstance(scores, dict):
+        return None, None
+    if "BinaryRubricPassRate" not in scores:
+        # Enforce missing required rubric verdicts whenever BinaryRubricPassRate was attempted,
+        # rubric_results were emitted, or an LLM semantic metric ran on this case (P1-08).
+        if "rubric_results" not in evidence and not _has_llm_metric_score(scores):
+            return None, None
+    raw_verdicts = evidence.get("rubric_results")
+    if not isinstance(raw_verdicts, list):
+        scores["BinaryRubricPassRate"] = None
+        return "ERROR", "MISSING_REQUIRED_RUBRIC_VERDICT"
+    by_id: dict[str, Mapping[str, Any]] = {}
+    for item in raw_verdicts:
+        if isinstance(item, Mapping) and isinstance(item.get("id"), str):
+            by_id[item["id"]] = item
+    failed_req: list[str] = []
+    for rid in req_ids:
+        verdict = by_id.get(rid)
+        if verdict is None or type(verdict.get("passed")) is not bool:
+            scores["BinaryRubricPassRate"] = None
+            return "ERROR", "MISSING_REQUIRED_RUBRIC_VERDICT"
+        if verdict["passed"] is False:
+            failed_req.append(rid)
+    if failed_req:
+        prior_score = scores.get("BinaryRubricPassRate")
+        summary = dict(evidence.get("rubric_summary") or {}) if isinstance(evidence.get("rubric_summary"), Mapping) else {}
+        if prior_score is not None and "weighted_pass_rate" not in summary:
+            summary["weighted_pass_rate"] = str(prior_score)
+        summary["required_passed"] = False
+        summary["failed_required_ids"] = failed_req
+        evidence = dict(evidence)
+        evidence["rubric_summary"] = summary
+        result["evidence_json"] = evidence
+        scores["BinaryRubricPassRate"] = "0.000000"
+        return "FAIL", "REQUIRED_BINARY_RUBRIC_FAILED"
+    return None, None
 
 
 def _derive_case_evidence(
@@ -903,6 +978,10 @@ def _derive_case_evidence(
     raw_ev_after = result.get("evidence_json")
     if isinstance(raw_ev_after, dict):
         evidence = raw_ev_after
+    rubric_override, rubric_reason = _verify_binary_rubric_evidence(result, evidence, member)
+    raw_ev_rubric = result.get("evidence_json")
+    if isinstance(raw_ev_rubric, dict):
+        evidence = raw_ev_rubric
     if reported is None:
         return
     derived, reasons = derive_case_status(
@@ -914,6 +993,11 @@ def _derive_case_evidence(
     )
     if untrusted_sem_single:
         reasons.append("UNTRUSTED_AUTHORITATIVE_SEMANTIC_SCORE_IGNORED")
+    if rubric_reason:
+        reasons.append(rubric_reason)
+    effective_override = engine_status_override
+    if rubric_override == "ERROR" or (rubric_override == "FAIL" and effective_override != "ERROR"):
+        effective_override = rubric_override
     _finalize_derived_case_status(
         result,
         evidence,
@@ -923,7 +1007,7 @@ def _derive_case_evidence(
         reasons=reasons,
         assertion_failed=assertion_failed,
         authoritative_unverified=authoritative_unverified,
-        engine_status_override=engine_status_override,
+        engine_status_override=effective_override,
     )
 
 
