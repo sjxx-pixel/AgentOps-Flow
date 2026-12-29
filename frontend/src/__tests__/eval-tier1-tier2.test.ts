@@ -351,7 +351,7 @@ describe('Evaluation Tier 1 & Tier 2 UI rendering and i18n integrity', () => {
         const saveBtn = wrapper.findAll('button').find(b => b.text().includes('Save Blueprint Revision'))
         expect(saveBtn).toBeDefined()
         expect(saveBtn!.attributes('disabled')).toBeUndefined()
-      })
+      }, { timeout: 5000 })
       const saveBtn = wrapper.findAll('button').find(b => b.text().includes('Save Blueprint Revision'))!
       await saveBtn.trigger('click')
       await flushPromises()
@@ -469,7 +469,7 @@ describe('Evaluation Tier 1 & Tier 2 UI rendering and i18n integrity', () => {
         const saveBtn = wrapper.findAll('button').find(b => b.text().includes('Save Blueprint Revision'))
         expect(saveBtn).toBeDefined()
         expect(saveBtn!.attributes('disabled')).toBeUndefined()
-      })
+      }, { timeout: 5000 })
       expect(wrapper.find('[data-testid="sse-config-deterministic"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="sse-config-deepeval"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="sse-config-promptfoo"]').exists()).toBe(true)

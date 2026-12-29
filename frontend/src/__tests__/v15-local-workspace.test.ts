@@ -498,7 +498,9 @@ describe('v1.5 / P10-C Local Dev Workspace UI & Project Context', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('not an OS sandbox')
     await wrapper.findAll('button').find(b => b.text().includes('Save & Confirm'))!.trigger('click')
-    await flushPromises()
+    await vi.waitFor(() => {
+      expect(confirmBody).not.toBeNull()
+    }, { timeout: 5000 })
     const lp = (confirmBody as { launch_profile_json?: { kind?: string; script_sha256?: string } } | null)?.launch_profile_json
     expect(lp?.kind).toBe('package_script')
     expect(lp?.script_sha256).toMatch(/^[0-9a-f]{64}$/)

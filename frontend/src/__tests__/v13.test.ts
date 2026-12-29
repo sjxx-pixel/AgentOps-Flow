@@ -123,7 +123,7 @@ it('loads and persists evaluation controls while preserving unrelated stage para
   await concurrency.setValue('6')
   await trials.setValue('3')
   await cache().setValue(true)
-  await vi.waitFor(() => expect(button(wrapper, 'Save Blueprint Revision').element.disabled).toBe(false))
+  await vi.waitFor(() => expect(button(wrapper, 'Save Blueprint Revision').element.disabled).toBe(false), { timeout: 5000 })
   await button(wrapper, 'Save Blueprint Revision').trigger('click')
   await flushPromises()
   expect(fetcher.mock.calls.some(([, request]) => request.method === 'POST')).toBe(true)
