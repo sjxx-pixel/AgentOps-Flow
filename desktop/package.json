@@ -1,7 +1,7 @@
 {
   "name": "agentopsflow-desktop",
   "private": true,
-  "version": "1.9.5",
+  "version": "1.9.6",
   "scripts": {
     "build:frontend": "npm --prefix ../frontend run build",
     "build:sidecar": "powershell -ExecutionPolicy Bypass -File ./sidecar/build_sidecar.ps1",

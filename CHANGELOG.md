@@ -2,6 +2,36 @@
 
 All notable user-facing changes to **AgentOpsFlow (Developer Edition)** are documented in this file.
 
+## 1.9.6
+
+### Tier 1 & Tier 2 AI Evaluation Completeness
+
+- **Evidence-Anchored Binary Rubrics (`BinaryRubricPassRate`):**
+  - Added typed `binary_rubrics` schema (`id`, `statement`, `evidence_anchor`, `weight`, `required`) to `CaseVerificationSpec` (`backend/app/schemas/evaluations.py`), preserved through candidate staging, editing, human review, and dataset publication (`candidates.py`, `datasets.py`).
+  - Wired strict `GEval(..., strict_mode=True)` evaluation inside `aof_eval_runner.py` with `<UNTRUSTED_SUT_DATA>` prompt-injection delimiters and Fail-Closed enforcement: any failed `required: true` criterion clamps `BinaryRubricPassRate` to `0.000000` (while recording raw `weighted_pass_rate` in `evidence_json.rubric_summary`) in both the worker runner and backend `aggregate()` (`run_trials.py`, `run_evidence.py`, `metric_registry.py`).
+- **Authoritative Semantic & Multi-Turn DeepEval Wiring:**
+  - Wired `AuthoritativeSemanticCorrectness` (anchored to `rule_statement` and `oracle_refs`) and `MultiTurnConsistency` (preserving supplied `initial_history` and per-turn transcript) into the DeepEval worker runner, with structural `SKIPPED` handling for non-applicable cases.
+  - Added `_OpenAICompatJudge(DeepEvalBaseLLM)` in `aof_eval_runner.py` so DeepEval `2.6.5` runs cleanly against local Ollama and OpenAI-compatible non-OpenAI endpoints (DeepSeek, Qwen, etc.) without hitting OpenAI's hardcoded model allowlist.
+- **Stateful Multi-Turn HTTP SUT Loop & Real Resource Telemetry:**
+  - Added bounded stateful multi-turn SUT execution (`MAX_TURNS = 32`, run/trial-scoped `session_id`, preserved `initial_history`, per-turn transcript & Fail-Closed `TURN_{i}_*` error attribution) with SSRF/egress validation and IP pinning across all three providers (`deterministic`, `deepeval`, `promptfoo`).
+  - Extracted real SUT `prompt_tokens`, `completion_tokens`, `total_tokens`, `cost_usd`, and latency (`p50_latency_ms` / `p95_latency_ms`, requiring complete case coverage — never fabricating missing fields) into Wire v1 single-trial and multi-trial (`compose_multitrial_report`) reports for deterministic `GateEngine` cost/token/latency gating.
+- **Promptfoo v0.109.0 Out-of-the-Box Security Suites:**
+  - Upgraded `blackbox_e2e`, `redteam_prompt_injection`, `redteam_pii`, and `redteam_jailbreak` config generation with JS-valid regexes, `defaultTest.options.provider` judge routing, `redteam run` CLI flags, exit code `100` + `failureReason` classification (`1/ASSERT` vs `2/ERROR`), strict `(case_key, suite, probe_id)` probe manifests, `testCase.metadata` fallback on runtime errors, and fail-closed binary aggregation across multi-probe security metrics.
+- **Flexible Deterministic Agent Trajectory Metrics:**
+  - Added zero-LLM `ToolSelectionAccuracy`, `ToolArgumentAccuracy` (1-to-1 greedy matching), `TrajectoryEfficiency` (`max_steps` + `forbid_identical_retries`), and `ToolRecoveryRate` (correlated failed-then-succeeded tool recovery) across `deterministic_provider.py`, `aof_eval_runner.py`, and `CaseVerificationSpec.trajectory_policy`.
+
+### Native SSE Streaming SUT Protocol Adaptation & Eval Console UX
+
+- **Native W3C SSE (`text/event-stream`) SUT Protocol (`sut_protocol` & `sut_sse`):**
+  - Added Control Plane schema validation (`backend/app/adapters/eval/sut_protocol.py`) and worker runtime execution (`aof_eval_runner.py`) supporting `sut_protocol` (`auto` / `json` / `sse`) and declarative `sut_sse` mapping (`delta_events`, `done_events`, `error_events`, `text_path`, `final_output_path`, `contexts_path`, `context_text_field`, `tools_path`, `usage_path`, `done_sentinel`, `session_id_field`) across `deterministic`, `deepeval`, and `promptfoo` engines.
+  - Built an incremental, byte-bounded (4 MiB), wall-clock-deadline-enforced W3C SSE parser safe against split multi-byte UTF-8 chunks, slow-loris heartbeats, and truncated JSON frames; supports OpenAI streaming (`choices[0].delta.content`, incremental `delta.tool_calls`, `[DONE]`), Anthropic Messages SSE (`message_start` + `content_block_delta` + `message_delta` merged usage & `tool_use`), custom app `delta`/`done`/`sources`/`tool_call`/`tool_result`/`error` streams, real `ttft_ms` capture, and native Promptfoo arrow-function SSE `transformResponse`.
+- **Worker Image & Console Updates:**
+  - Updated `infrastructure/jenkins/agent-untrusted/Dockerfile` to layered `uv pip install` with `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1` and optional `PIP_INDEX_URL`/`NPM_REGISTRY` build args for reliable pinned `deepeval==2.6.5` & `promptfoo@0.109.0` builds.
+  - Updated `Pipeline.vue`, `QualityGates.vue`, `EvaluationDetail.vue`, `contracts.ts`, and `i18n.ts` with SUT protocol & SSE mapping editors, binary rubric checklists, agent trajectory summaries, multi-turn transcript drawers, and run token/latency/cost cards.
+- Updated workspace packages and Windows installers to `1.9.6`.
+
+---
+
 ## 1.9.5
 
 ### Local Dev Workspace Docker Dependency Recognition, 3-State Port Reconciliation & Auto-Start

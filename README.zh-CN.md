@@ -5,14 +5,14 @@
 [English](README.md) · **简体中文**
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v1.9.5-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.9.6-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20Desktop%20%7C%20Docker-informational.svg)](#快速开始)
 
 **开源、本地优先的 LLM 与 Agent 应用一站式开发、评估、质量门禁与受控交付平台。**
 提供零端口 **Windows 桌面端安装包** 与 **Docker Compose** 两种运行方式。
 
-> **[前往 GitHub Releases 下载 Windows 桌面端（`v1.9.5`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
-> 提供 NSIS（`AgentOpsFlow_1.9.5_x64-setup.exe`）与 MSI 安装包。安装后**无需 Docker 即可立即管理本地项目、虚拟环境、端口与运行日志**；需要执行隔离 CI/评估时，界面内一键开关按需拉起 Docker CI 引擎。
+> **[前往 GitHub Releases 下载 Windows 桌面端（`v1.9.6`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
+> 提供 NSIS（`AgentOpsFlow_1.9.6_x64-setup.exe`）与 MSI 安装包。安装后**无需 Docker 即可立即管理本地项目、虚拟环境、端口与运行日志**；需要执行隔离 CI/评估时，界面内一键开关按需拉起 Docker CI 引擎。
 
 </div>
 
@@ -48,7 +48,7 @@
 | --- | --- |
 | **1. 本地开发工作区** | 自动发现授权目录内的本地 Python / Node.js 项目（结合 `Dockerfile` / `docker-compose` 收敛权威启动入口与端口），精准匹配虚拟环境（`venv` / Conda / `uv` / 外部 `.venv`），**自动识别并在点 `Start` 时联动预拉起 50+ 类 Docker 中间件依赖容器**（精准排除 `build:` 应用与网关防抢端口、外部已有同类实例占端口自动标绿跳过、无 `ports:` 容器自动桥接 `127.0.0.1` 回环端口，支持按项目勾选记忆），支持 Tailscale / 局域网绑定、完整清理进程树，以及统一根因排障弹窗与可选本地/脱敏云端 AI 报错诊断。 |
 | **2. 私有 Git 与本地源码快照** | 无需将私有代码上传到公有 GitHub / Gitee：原生支持自建 **GitLab**、**Gitea / Forgejo**、**通用 HTTPS / SSH Git**（云效 Codeup、Coding、Bitbucket、局域网裸仓等），支持管理员配置内网白名单、自定义 CA 证书、独立 SSH 密钥与 Webhook；更支持**一键捕获本地目录快照**（通过内置伴随进程或上传 `.tar.gz`/`.zip`，自动剔除 `.env` 与密钥），**零 Git 服务器**即可跑通完整 CI/CD 与部署。 |
-| **3. 统一开源 AI 评估引擎** | 内置零 LLM 离线**确定性评估**（零 API 费用），可自由组合 **DeepEval**（RAG / Agent 语义指标，如忠实度、相关性、上下文召回）与 **Promptfoo**（黑盒 HTTP 端到端测试与提示词注入、PII 泄露、越狱等 AI 红队安全评测）；默认锁定稳定版本，同时支持按需指定 `X.Y.Z` 版本覆盖，并自动校验跨版本可比性。 |
+| **3. 统一开源 AI 评估引擎** | 内置零 LLM 离线**确定性评估**与柔性 Agent 轨迹指标（`ToolSelectionAccuracy`、`ToolArgumentAccuracy`、`TrajectoryEfficiency`、`ToolRecoveryRate`），自由组合 **DeepEval**（证据锚定 `BinaryRubricPassRate`、`AuthoritativeSemanticCorrectness`、`MultiTurnConsistency`、RAG 指标，并原生支持本地 Ollama 与 OpenAI 兼容裁判模型）与 **Promptfoo**（开箱即用黑盒 HTTP 端到端与提示词注入、PII 泄露、越狱红队套件）。内置有状态多轮 HTTP SUT 循环与**原生 W3C SSE（`text/event-stream`）流式 SUT 协议适配**（支持 OpenAI、Anthropic 及自定义事件/字段/会话 ID 映射，采集真实 `ttft_ms` 与 Token/成本/延迟用于门禁卡点），支持默认锁版或 `X.Y.Z` 版本覆盖及跨版本可比性校验。 |
 | **4. 五态确定性质量门禁与版本对比** | 提供 `PASS` / `FAIL` / `WARNING` / `SKIPPED` / `ERROR` 五态门禁，统一编排单元测试、AI 评估指标与基线退化规则；报告缺失或引擎漂移时自动 Fail-Closed 阻断，支持任意两次运行并排对比、可审计人工豁免，以及内置根因排障指南与本地优先 / 云端脱敏预览确认的 AI 故障诊断。 |
 | **5. 受控部署、数据持久化迁移与回滚** | 内置**首次部署依赖与版本定制器**（自由选择自建容器或外部云服务 URL 生成合规 `docker-compose.yml` 与 `.env.example`），支持按环境配置 `compose_options`（勾选启用服务、Compose Profile 与镜像版本 / `PROTECTED` `@sha256` 覆盖），支持本机与远端 Linux SSH 交付、按 key 增量合并加密 `.env` 包、首次部署迁移前自动预拉起基础设施探活、流量切换前**失败闭环 Schema 迁移**（支持 SQLite WAL 备份、卷归档与容器内 `pg_dump` / `mysqldump` 真实备份）、一次性数据初始化与保卷回滚。 |
 | **6. 可选生态集成** | 支持对接只读外部知识源（**本地文件**支持中文 UTF-8/BOM/GBK 安全解码、**HTTP API**、**MySQL**、**Milvus**）并结合评估 **Playbook** 辅助生成经人工审核的回归测试用例；支持在设置页直接测试本地/云端模型连接；支持按需连接外部 **Langfuse**（默认零额外容器）；内置 **MCP 服务器**（18 项受限工具、可吊销令牌），一键接入 **Cursor**、**Claude Code**、**Codex** 与 **Antigravity**。 |
@@ -87,7 +87,7 @@
 
 适合个人 Windows 开发者，开箱即用，无需先折腾容器即可管理本地项目。
 
-1. **下载安装包：** 前往 **[GitHub Releases（`v1.9.5`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)** 下载 `AgentOpsFlow_1.9.5_x64-setup.exe`（NSIS，推荐，内置中文向导）或 `AgentOpsFlow_1.9.5_x64_en-US.msi`。
+1. **下载安装包：** 前往 **[GitHub Releases（`v1.9.6`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)** 下载 `AgentOpsFlow_1.9.6_x64-setup.exe`（NSIS，推荐，内置中文向导）或 `AgentOpsFlow_1.9.6_x64_en-US.msi`。
 2. **安装并启动：** 完成安装后打开 **AgentOpsFlow**。桌面端通过本机私有管道通信（**零本地 TCP 端口暴露**），支持最小化到系统托盘后台常驻。
 3. **授权本地工作目录：** 进入 **设置 → 本地宿主**（或在仪表盘点击 **发现本地项目**），通过系统目录选择器授权项目文件夹，即可一键启停本地 Python / Node.js 服务、自动排查端口冲突并按需联动拉起 Docker 依赖容器。
 4. **按需开启 CI 引擎：** 需要运行隔离 CI、AI 评估或一键本地快照流水线时，点击顶部栏 **启动 CI 引擎** 开关即可按需拉起 Docker CI 栈（需已安装 Docker Desktop，无需克隆平台源码仓库）。
@@ -167,6 +167,11 @@ flowchart LR
 
 ## 更新日志
 
+### `v1.9.6`
+- **Tier 1 & Tier 2 AI 评估体系补全：** 新增证据锚定二值 Rubric（`BinaryRubricPassRate`，支持 `strict_mode=True` 与必选项失败强制归零 `0.000000`）、`AuthoritativeSemanticCorrectness` 与 `MultiTurnConsistency` 的 DeepEval GEval 接入及本地 Ollama / OpenAI 兼容裁判模型适配、有状态多轮 HTTP SUT 执行循环与真实 Token/成本/延迟采集（支持 `GateEngine` 资源门禁卡点）、开箱即用的 Promptfoo v0.109.0 安全/端到端套件（`blackbox_e2e`、`redteam_prompt_injection`、`redteam_pii`、`redteam_jailbreak`），以及零 LLM 柔性 Agent 轨迹指标（`ToolSelectionAccuracy`、`ToolArgumentAccuracy`、`TrajectoryEfficiency`、`ToolRecoveryRate`）。
+- **原生 SSE 流式 SUT 协议适配（`sut_protocol` & `sut_sse`）：** 在控制面校验与评测执行器中原生支持 W3C `text/event-stream` 流式被测服务（覆盖 `deterministic`、`deepeval`、`promptfoo` 三大引擎），兼容 OpenAI 流式、Anthropic Messages SSE 及自定义事件名/字段路径/会话 ID 字段映射，内置墙钟超时与 4 MiB 体积保护、自动采集真实首字延迟 `ttft_ms`，无需额外外部桥接服务。
+- **评估控制台与执行节点镜像加固：** 在 `Pipeline.vue` 中新增 SUT 协议与 SSE 映射折叠配置，在 `EvaluationDetail.vue` 中新增二值 Rubric 检查清单、Agent 轨迹摘要、多轮对话记录与 Token/延迟/成本汇总卡，并升级执行节点 `Dockerfile` 为分层 `uv` 安装以稳定构建锁定版 `deepeval==2.6.5` 与 `promptfoo@0.109.0`。
+
 ### `v1.9.5`
 - **4 层本地 Docker 依赖识别、三态端口对账与随应用自动拉起（`aof-hostd`）：** 自动精准识别 50+ 类数据库/连接池、缓存、NoSQL/图数据库、AI 向量库与本地模型推理服务、搜索/时序库、消息队列/Temporal、对象存储/云模拟器、认证/密钥、OTLP/Jaeger 与无头浏览器/文档引擎容器，自动排除 `build:` 应用容器、反向代理网关与一次性迁移任务；拉起前实盘探测外部容器与宿主机原生服务避免撞端口，对未写 `ports:` 的纯容器 Compose 中间件自动桥接 `127.0.0.1` 回环端口，支持随应用 `Start` 自动预拉起与按项目勾选持久记忆（`Alembic 0023`）。
 - **首次部署依赖定制器、多环境 Compose 覆盖与真实数据库备份：** 在接入体检面板新增交互式首次部署依赖与版本定制器（支持自建容器或外部云服务 URL 生成合规 `docker-compose.yml` 与 `.env.example`），支持按部署环境勾选服务、开启 Profile 与覆盖镜像版本（`PROTECTED` 强制 `@sha256` 锁定，`Alembic 0022`），补齐首次部署迁移前基础设施预拉起探活与容器内 `pg_dump` / `mysqldump` 真实逻辑备份。
@@ -239,7 +244,7 @@ flowchart LR
 支持。管理员可在 **设置 → Git 与网络** 中配置允许访问的内网域名或 CIDR 网段、上传私有 CA 证书、保存专用 SSH 私钥（`git_ssh`）与受信任主机指纹，随后即可直接接入内网 GitLab、Gitea / Forgejo 或通用 HTTPS / SSH Git 仓库（含云效 Codeup、Coding、Bitbucket 与局域网裸仓）。
 
 **6. 团队版（`v2.0`）和企业版（`v3.0`）目前可用吗？**
-当前 `v1.9.5` 交付的是开源 **开发者版（Developer Edition）**（单机桌面端或 Docker Compose）。**团队版（`v2.0`）**（PostgreSQL、Redis、S3/MinIO、多用户 RBAC）与 **企业版（`v3.0`）**（OIDC/SAML、Vault/KMS、Kubernetes 临时执行器、高可用）目前处于**路线图规划阶段**，尚未发布。详细边界请参阅 [版本形态说明](docs/product/deployment-editions.md)。
+当前 `v1.9.6` 交付的是开源 **开发者版（Developer Edition）**（单机桌面端或 Docker Compose）。**团队版（`v2.0`）**（PostgreSQL、Redis、S3/MinIO、多用户 RBAC）与 **企业版（`v3.0`）**（OIDC/SAML、Vault/KMS、Kubernetes 临时执行器、高可用）目前处于**路线图规划阶段**，尚未发布。详细边界请参阅 [版本形态说明](docs/product/deployment-editions.md)。
 
 ---
 
