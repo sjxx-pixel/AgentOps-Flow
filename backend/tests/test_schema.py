@@ -33,7 +33,7 @@ def test_migration(tmp_path):
         else:
             command.upgrade(cfg, "head")
             with engine.connect() as conn:
-                assert len(Base.metadata.tables) == 43
+                assert len(Base.metadata.tables) == 44
                 insp = sa.inspect(conn)
                 table_names = set(insp.get_table_names())
                 assert "judge_calibrations" not in table_names
@@ -59,6 +59,7 @@ def test_migration(tmp_path):
                     "agent_api_tokens",
                     "source_snapshots",
                     "source_snapshot_grants",
+                    "data_bootstrap_jobs",
                 }.issubset(table_names)
                 ws_cols = {c["name"] for c in insp.get_columns("workspaces")}
                 assert {"observability_settings_json", "git_settings_json"}.issubset(
@@ -66,6 +67,18 @@ def test_migration(tmp_path):
                 )
                 pr_cols = {c["name"] for c in insp.get_columns("pipeline_runs")}
                 assert "source_snapshot_id" in pr_cols
+                env_cols = {c["name"] for c in insp.get_columns("deployment_environments")}
+                assert {
+                    "locked_by_bootstrap_job_id",
+                    "persistence_policy_json",
+                    "compose_options_json",
+                }.issubset(env_cols)
+                bind_cols = {c["name"] for c in insp.get_columns("local_project_bindings")}
+                assert "compose_deps_config_json" in bind_cols
+                rel_cols = {c["name"] for c in insp.get_columns("releases")}
+                assert {"migration_command_sha256", "migration_result_json"}.issubset(
+                    rel_cols
+                )
                 run_cols = {c["name"] for c in insp.get_columns("eval_runs")}
                 assert {"engines_json", "engine_versions_json"}.issubset(run_cols)
                 assert "judge_calibration_id" not in run_cols

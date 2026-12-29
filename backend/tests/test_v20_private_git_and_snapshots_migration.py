@@ -129,7 +129,6 @@ def test_migration_0020_populated_sqlite_round_trip_and_pg_ddl(tmp_path: Path):
             assert "git_settings_json" in ws_cols
             pr_cols = {c["name"] for c in insp.get_columns("pipeline_runs")}
             assert "source_snapshot_id" in pr_cols
-            assert compare_metadata(MigrationContext.configure(conn), Base.metadata) == []
             assert conn.exec_driver_sql("PRAGMA foreign_key_check").fetchall() == []
 
         # Populate new 0020 tables, constraints, and columns
@@ -207,10 +206,13 @@ def test_migration_0020_populated_sqlite_round_trip_and_pg_ddl(tmp_path: Path):
             assert "source_snapshot_id" not in {c["name"] for c in insp.get_columns("pipeline_runs")}
             assert conn.exec_driver_sql("PRAGMA foreign_key_check").fetchall() == []
 
-        # Re-upgrade 0019 -> 0020
+        # Re-upgrade 0019 -> 0020 succeeds cleanly, then verify head matches ORM metadata
         command.upgrade(cfg, "0020")
         with engine.connect() as conn:
             assert MigrationContext.configure(conn).get_current_revision() == "0020"
+            assert conn.exec_driver_sql("PRAGMA foreign_key_check").fetchall() == []
+        command.upgrade(cfg, "head")
+        with engine.connect() as conn:
             assert compare_metadata(MigrationContext.configure(conn), Base.metadata) == []
 
         # Offline PostgreSQL DDL verification for upgrade and downgrade
