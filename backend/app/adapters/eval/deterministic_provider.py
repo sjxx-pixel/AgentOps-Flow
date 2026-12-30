@@ -311,6 +311,19 @@ def _tool_call_has_error(call: Mapping[str, Any]) -> bool:
     return False
 
 
+def _compute_tool_selection_score(
+    exp_names: set[str], act_names: set[str], *, allow_extra: bool
+) -> Decimal:
+    if not exp_names and (not act_names or allow_extra):
+        return Decimal("1")
+    if not exp_names or not act_names:
+        return Decimal("0")
+    inter = Decimal(len(exp_names & act_names))
+    if allow_extra:
+        return inter / Decimal(len(exp_names))
+    return (Decimal("2") * inter) / Decimal(len(exp_names) + len(act_names))
+
+
 def evaluate_tool_trajectory(
     actual_tools: list[Any],
     expected_tools: list[Any] | None,
@@ -334,13 +347,9 @@ def evaluate_tool_trajectory(
 
         exp_names = {str(e.get("name") or "") for e in exp_list if e.get("name")}
         act_names = {str(a.get("name") or "") for a in act_list if a.get("name")}
-        if not exp_names and not act_names:
-            sel_score = Decimal("1")
-        elif not exp_names or not act_names:
-            sel_score = Decimal("0")
-        else:
-            inter = Decimal(len(exp_names & act_names))
-            sel_score = (Decimal("2") * inter) / Decimal(len(exp_names) + len(act_names))
+        sel_score = _compute_tool_selection_score(
+            exp_names, act_names, allow_extra=(policy.get("allow_extra_tools") is True)
+        )
         metrics["ToolSelectionAccuracy"] = _six(sel_score)
 
         if exp_list:
@@ -434,8 +443,15 @@ def _score_tools_and_trajectory(
         return "ERROR", {**scores, err_metric: None}, "INVALID_TOOL_OBSERVATION"
     tool_scores, traj_meta = evaluate_tool_trajectory(list(act_tools), exp_tools, traj_policy)
     scores.update(tool_scores)
-    if exp_tools is not None and tool_scores.get("ToolSequenceMatch") == "0.000000":
-        failures.append("TOOL_SEQUENCE_OR_ARGUMENT_MISMATCH")
+    allow_extra = isinstance(traj_policy, Mapping) and traj_policy.get("allow_extra_tools") is True
+    if exp_tools is not None:
+        if allow_extra:
+            if tool_scores.get("ToolSelectionAccuracy") != "1.000000":
+                failures.append("TOOL_SELECTION_MISMATCH")
+            if exp_tools and tool_scores.get("ToolArgumentAccuracy") != "1.000000":
+                failures.append("TOOL_ARGUMENT_MISMATCH")
+        elif tool_scores.get("ToolSequenceMatch") == "0.000000":
+            failures.append("TOOL_SEQUENCE_OR_ARGUMENT_MISMATCH")
     if isinstance(traj_policy, Mapping):
         if traj_meta["total_steps"] > traj_meta["max_steps"]:
             failures.append("TRAJECTORY_MAX_STEPS_EXCEEDED")

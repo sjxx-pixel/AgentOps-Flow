@@ -247,6 +247,7 @@ class _RepoSnapshot:
     files: dict[str, str] = field(default_factory=dict)
     has_tracked_dotenv: bool = False
     has_dockerignore: bool = False
+    dockerignore_text: str | None = None
     gitignore_text: str | None = None
     dotenv_example_text: str | None = None
     compose_path: str | None = None
@@ -339,6 +340,7 @@ def _scan_snapshot_archive(
         files=files,
         has_tracked_dotenv=".env" in extras,
         has_dockerignore=".dockerignore" in extras,
+        dockerignore_text=_decode_bounded(extras.get(".dockerignore")),
         gitignore_text=_decode_bounded(extras.get(".gitignore")),
         dotenv_example_text=dotenv_example,
         compose_path=compose_path,
@@ -402,6 +404,7 @@ def _scan_repository(
         files=files,
         has_tracked_dotenv=tracked_dotenv,
         has_dockerignore=dockerignore is not None,
+        dockerignore_text=dockerignore,
         gitignore_text=gitignore,
         dotenv_example_text=dotenv_example,
         compose_path=compose_path,
@@ -1334,7 +1337,8 @@ def _check_compose_env_files(
         if not item.get("required", True):
             continue
         var_name = item.get("var_name")
-        if isinstance(var_name, str) and var_name in configured_keys:
+        full_var_path = bool(_COMPOSE_VAR_RE.fullmatch(str(item.get("raw_path") or "").strip()))
+        if full_var_path and isinstance(var_name, str) and var_name in configured_keys:
             continue
         default_path = item.get("default_path")
         resolved = (
@@ -1352,9 +1356,10 @@ def _check_compose_env_files(
                 "raw_path": item["raw_path"],
                 "default_path": default_path,
                 "var_name": var_name,
+                "full_var_path": full_var_path,
             }
         )
-        if isinstance(var_name, str) and var_name not in missing_vars:
+        if full_var_path and isinstance(var_name, str) and var_name not in missing_vars:
             missing_vars.append(var_name)
     if not missing_entries:
         checks.append(
@@ -1368,7 +1373,7 @@ def _check_compose_env_files(
             )
         )
         return
-    all_var_driven = all(bool(m.get("var_name")) for m in missing_entries)
+    all_var_driven = all(bool(m.get("full_var_path")) and bool(m.get("var_name")) for m in missing_entries)
     sample = ", ".join(f"{m['service']}:{m['raw_path']}" for m in missing_entries[:5])
     if all_var_driven and missing_vars:
         var_hints = ", ".join(f"{v}=.aof.env" for v in missing_vars)
@@ -1411,6 +1416,49 @@ def _check_compose_env_files(
     )
 
 
+def _find_dockerignore_markdown_hazards(
+    dockerignore_text: str | None, files: Mapping[str, str]
+) -> list[str]:
+    if not dockerignore_text:
+        return []
+    rules = [
+        ln.strip()
+        for ln in dockerignore_text.splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    ignores_all_md = any(r in {"*.md", "**/*.md"} for r in rules)
+    ignores_readme = ignores_all_md or any(r.lstrip("/").lower() == "readme.md" for r in rules)
+    negations = [r[1:].lstrip("/").lower() for r in rules if r.startswith("!")]
+    hazards: list[str] = []
+    pyproject = files.get("pyproject.toml") or ""
+    if (
+        ignores_readme
+        and re.search(r'(?mi)^\s*readme\s*=\s*["\']readme\.md["\']', pyproject)
+        and not any(n in {"readme.md", "*.md", "**/*.md"} for n in negations)
+    ):
+        hazards.append("pyproject.toml declares readme='README.md' while .dockerignore excludes README.md")
+    if ignores_all_md and not any(
+        n in {"*.md", "**/*.md"} or n.startswith(("app/", "src/", "prompts/"))
+        for n in negations
+    ):
+        has_runtime_md = any(
+            p.startswith(("app/", "src/", "prompts/"))
+            and (
+                p.lower().endswith(".md")
+                or (
+                    p.endswith((".py", ".ts", ".js"))
+                    and bool(re.search(r'["\'][\w./-]+\.md["\']', content))
+                )
+            )
+            for p, content in files.items()
+        )
+        if has_runtime_md:
+            hazards.append(
+                "blanket '*.md' exclusion strips runtime prompt/template .md files under app/, src/, or prompts/"
+            )
+    return hazards
+
+
 def _check_cd_packaging(
     *,
     project: Project,
@@ -1448,18 +1496,35 @@ def _check_cd_packaging(
     scanned = repo.status in ("SCANNED", "SNAPSHOT_SCANNED")
     missing_di = scanned and not repo.has_dockerignore
     if scanned:
+        di_hazards = (
+            _find_dockerignore_markdown_hazards(repo.dockerignore_text, repo.files)
+            if repo.has_dockerignore
+            else []
+        )
+        if not repo.has_dockerignore:
+            di_status: Literal["PASS", "WARNING", "BLOCKED"] = "WARNING"
+            di_owner: ActionOwner = "AGENT_AUTO_FIX"
+            di_summary = "Add .dockerignore to exclude .git, .venv, node_modules, and local .env files."
+        elif di_hazards:
+            di_status = "WARNING"
+            di_owner = "AGENT_AUTO_FIX"
+            di_summary = (
+                f".dockerignore may break container builds ({'; '.join(di_hazards)}). "
+                "Exclude 'docs/' instead of blanket '*.md', or add '!README.md' and '!app/**/*.md'."
+            )
+        else:
+            di_status = "PASS"
+            di_owner = "NONE"
+            di_summary = ".dockerignore present."
         checks.append(
             ReadinessCheckItem(
                 id="dockerignore",
                 category="cd",
                 title=".dockerignore Hygiene",
-                status="PASS" if repo.has_dockerignore else "WARNING",
-                action_owner="NONE" if repo.has_dockerignore else "AGENT_AUTO_FIX",
-                summary=(
-                    ".dockerignore present."
-                    if repo.has_dockerignore
-                    else "Add .dockerignore to exclude .git, .venv, node_modules, and local .env files."
-                ),
+                status=di_status,
+                action_owner=di_owner,
+                summary=di_summary,
+                details={"hazards": di_hazards} if di_hazards else {},
             )
         )
 

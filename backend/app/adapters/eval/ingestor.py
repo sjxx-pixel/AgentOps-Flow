@@ -170,6 +170,7 @@ class Trial(Input):
     status: Literal["PASS", "FAIL", "ERROR", "SKIPPED"]
     metric_scores_json: dict[str, Quantity | None]
     failure_reason: str | None
+    actual_output: JsonValue = None
     authorized_sources: dict[str, str] | None = None
     verification_stages: dict[str, str] | None = None
 

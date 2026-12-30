@@ -81,8 +81,39 @@ _MIGRATION_CONTENT_PATTERNS: dict[str, re.Pattern[str]] = {
     "goose": re.compile(r"\bgoose\b", re.IGNORECASE),
 }
 
-_HEAVY_ASSET_DIR_TOKENS = frozenset(
-    {"models", "weights", "checkpoints", "loras", "embeddings", "gguf", "hf_cache"}
+_DEDICATED_WEIGHT_DIRS = frozenset({"weights", "loras", "gguf", "hf_cache"})
+_AMBIGUOUS_ASSET_DIRS = frozenset({"models", "checkpoints", "embeddings"})
+_NON_WEIGHT_TEXT_EXTS = frozenset(
+    {
+        ".py",
+        ".pyi",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".go",
+        ".rs",
+        ".java",
+        ".kt",
+        ".rb",
+        ".php",
+        ".cs",
+        ".sql",
+        ".md",
+        ".rst",
+        ".txt",
+        ".toml",
+        ".yaml",
+        ".yml",
+        ".ini",
+        ".cfg",
+        ".html",
+        ".css",
+        ".scss",
+        ".vue",
+    }
 )
 _HEAVY_ASSET_EXT_RE = re.compile(
     r"\.(?:safetensors|gguf|onnx|ckpt|pt|pth|bin)\b", re.IGNORECASE
@@ -224,7 +255,12 @@ def _scan_path_signals(
 ) -> None:
     if low_path.endswith((".sqlite", ".sqlite3")):
         embedded.add("sqlite")
-    if any(tok in parts[:-1] for tok in _HEAVY_ASSET_DIR_TOKENS):
+    dir_parts = parts[:-1]
+    suffix = PurePosixPath(low_path).suffix
+    if any(tok in dir_parts for tok in _DEDICATED_WEIGHT_DIRS) or (
+        any(tok in dir_parts for tok in _AMBIGUOUS_ASSET_DIRS)
+        and suffix not in _NON_WEIGHT_TEXT_EXTS
+    ):
         heavy_assets.add(f"dir:{parts[0]}")
     if _HEAVY_ASSET_EXT_RE.search(low_path):
         heavy_assets.add(f"ext:{PurePosixPath(low_path).suffix}")

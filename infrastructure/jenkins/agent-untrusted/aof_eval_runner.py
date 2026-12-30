@@ -2141,10 +2141,15 @@ def _evaluate_tool_trajectory(
 
         exp_names = {str(e.get("name") or "") for e in exp_list if e.get("name")}
         act_names = {str(a.get("name") or "") for a in act_list if a.get("name")}
+        allow_extra = policy.get("allow_extra_tools") is True
         if not exp_names and not act_names:
+            sel_score = Decimal("1")
+        elif not exp_names and allow_extra:
             sel_score = Decimal("1")
         elif not exp_names or not act_names:
             sel_score = Decimal("0")
+        elif allow_extra:
+            sel_score = Decimal(len(exp_names & act_names)) / Decimal(len(exp_names))
         else:
             sel_score = (Decimal("2") * Decimal(len(exp_names & act_names))) / Decimal(
                 len(exp_names) + len(act_names)
@@ -2227,8 +2232,9 @@ def _check_deterministic_tools(
     for m_name, m_val in tool_scores.items():
         if (not explicit) or (m_name in direct_requested):
             scores[m_name] = m_val
+    allow_extra = isinstance(traj_policy, Mapping) and traj_policy.get("allow_extra_tools") is True
     if exp_tools is not None:
-        if want_seq:
+        if want_seq and not allow_extra:
             if tool_scores.get("ToolSequenceMatch") == "0.000000":
                 failures.append("TOOL_SEQUENCE_OR_ARGUMENT_MISMATCH")
         else:
@@ -2342,6 +2348,66 @@ def _score_deterministic_observation(
     return result
 
 
+def _configured_eval_concurrency() -> int:
+    raw = (os.environ.get("AOF_EVAL_CONCURRENCY") or "1").strip()
+    try:
+        return max(1, min(16, int(raw))) if raw else 1
+    except ValueError:
+        return 1
+
+
+def _populate_sut_observations(
+    cases: list[dict[str, Any]],
+    sut_observations: dict[str, dict[str, Any]],
+    *,
+    sut_url: str | None,
+    timeout_s: float,
+    allow_remote: bool = False,
+    pipeline_run_id: str = "",
+    trial_index: int = 1,
+    sut_protocol: str = "auto",
+    sut_sse: Mapping[str, Any] | None = None,
+) -> None:
+    missing = [c for c in cases if str(c["case_key"]) not in sut_observations]
+    if not missing:
+        return
+    workers = _configured_eval_concurrency() if sut_url else 1
+    if workers <= 1 or len(missing) <= 1:
+        for case in missing:
+            _ensure_sut_observation(
+                case,
+                sut_observations,
+                sut_url=sut_url,
+                timeout_s=timeout_s,
+                allow_remote=allow_remote,
+                pipeline_run_id=pipeline_run_id,
+                trial_index=trial_index,
+                sut_protocol=sut_protocol,
+                sut_sse=sut_sse,
+            )
+        return
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _fetch_one(case_item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        local_store: dict[str, dict[str, Any]] = {}
+        obs = _ensure_sut_observation(
+            case_item,
+            local_store,
+            sut_url=sut_url,
+            timeout_s=timeout_s,
+            allow_remote=allow_remote,
+            pipeline_run_id=pipeline_run_id,
+            trial_index=trial_index,
+            sut_protocol=sut_protocol,
+            sut_sse=sut_sse,
+        )
+        return str(case_item["case_key"]), obs
+
+    with ThreadPoolExecutor(max_workers=min(workers, len(missing))) as pool:
+        for key, obs in pool.map(_fetch_one, missing):
+            sut_observations[key] = obs
+
+
 def _run_deterministic_engine(
     plan: Mapping[str, Any],
     cases: list[dict[str, Any]],
@@ -2380,21 +2446,22 @@ def _run_deterministic_engine(
         }
         return block, {}
 
+    _populate_sut_observations(
+        cases,
+        sut_observations,
+        sut_url=sut_url,
+        timeout_s=timeout_s,
+        allow_remote=allow_external_llm,
+        pipeline_run_id=pipeline_run_id,
+        trial_index=trial_index,
+        sut_protocol=sut_protocol,
+        sut_sse=sut_sse,
+    )
     case_results: dict[str, dict[str, Any]] = {}
     has_error = False
     for case in cases:
         key = str(case["case_key"])
-        obs = _ensure_sut_observation(
-            case,
-            sut_observations,
-            sut_url=sut_url,
-            timeout_s=timeout_s,
-            allow_remote=allow_external_llm,
-            pipeline_run_id=pipeline_run_id,
-            trial_index=trial_index,
-            sut_protocol=sut_protocol,
-            sut_sse=sut_sse,
-        )
+        obs = sut_observations[key]
         scored = _score_deterministic_observation(
             case, obs, requested_metrics=requested_metrics
         )
@@ -2778,8 +2845,7 @@ def _eval_multiturn_consistency(item, tc, thresh, model):
     }
 
 
-results = []
-for item in payload["cases"]:
+def _score_deepeval_item(item):
     def _to_tool_calls(raw):
         if not isinstance(raw, list):
             return None
@@ -2815,7 +2881,7 @@ for item in payload["cases"]:
             if cls is None:
                 metrics_data.append({"name": name, "score": None, "success": False, "error": f"UNSUPPORTED_DEEPEVAL_METRIC:{name}"})
                 continue
-            kwargs = {"threshold": threshold}
+            kwargs = {"threshold": threshold, "async_mode": False}
             if judge_obj:
                 kwargs["model"] = judge_obj
             metric = cls(**kwargs)
@@ -2829,7 +2895,19 @@ for item in payload["cases"]:
             })
         except Exception as exc:
             metrics_data.append({"name": name, "score": None, "success": False, "error": f"{type(exc).__name__}:{exc}"})
-    results.append({"case_key": item["case_key"], "input_hash": item["input_hash"], "metrics_data": metrics_data})
+    return {"case_key": item["case_key"], "input_hash": item["input_hash"], "metrics_data": metrics_data}
+
+
+try:
+    _workers = max(1, min(16, int((os.environ.get("AOF_EVAL_CONCURRENCY") or "1").strip() or "1")))
+except ValueError:
+    _workers = 1
+if _workers > 1 and len(payload["cases"]) > 1:
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(_workers, len(payload["cases"]))) as _pool:
+        results = list(_pool.map(_score_deepeval_item, payload["cases"]))
+else:
+    results = [_score_deepeval_item(item) for item in payload["cases"]]
 out.write_text(json.dumps({"engine_version": version, "results": results}), encoding="utf-8")
 """
 
@@ -4028,6 +4106,8 @@ def compose_composite_report(
             cost_samples.append(cost_dec)
 
         evidence_doc: dict[str, Any] = {"engines": engine_results}
+        if "actual_output" in obs and not obs.get("error"):
+            evidence_doc["aof_actual_output"] = obs["actual_output"]
         if rubric_results is not None:
             evidence_doc["rubric_results"] = rubric_results
         if rubric_summary is not None:
@@ -4237,14 +4317,16 @@ def compose_multitrial_report(
                 reasons.append(f"t{idx}:{t_reason}")
             t_scores = dict(sample.get("metric_scores_json") or {})
             metric_names.update(t_scores.keys())
-            aof_trials.append(
-                {
-                    "trial_index": idx,
-                    "status": t_status,
-                    "metric_scores_json": t_scores,
-                    "failure_reason": t_reason,
-                }
-            )
+            t_ev = sample.get("evidence_json")
+            trial_entry: dict[str, Any] = {
+                "trial_index": idx,
+                "status": t_status,
+                "metric_scores_json": t_scores,
+                "failure_reason": t_reason,
+            }
+            if isinstance(t_ev, Mapping) and "aof_actual_output" in t_ev:
+                trial_entry["actual_output"] = t_ev["aof_actual_output"]
+            aof_trials.append(trial_entry)
             lat = _extract_nonneg_decimal(sample.get("latency_ms"))
             if lat is not None:
                 all_latencies.append(lat)

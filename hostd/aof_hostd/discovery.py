@@ -19,7 +19,10 @@ SKIP = set(
 )
 PYTHON = ("main.py", "app.py", "server.py")
 NODE = ("server.js", "index.mjs", "index.js")
-FILES = {"pyproject.toml", "requirements.txt", "package.json", *PYTHON, *NODE}
+PY_MANIFESTS = frozenset({"pyproject.toml", "requirements.txt"})
+ALL_MANIFESTS = frozenset({*PY_MANIFESTS, "package.json"})
+FILES = {*ALL_MANIFESTS, *PYTHON, *NODE}
+_FASTAPI_APP_RE = re.compile(rb"(?m)^([A-Za-z_]\w*)\s*=\s*(?:fastapi\.)?FastAPI\s*\(")
 
 
 def _check(path: Path, directory: bool):
@@ -107,23 +110,98 @@ def directory_identity(
     }
 
 
+def _owning_python_root(
+    relative: str, groups: dict[str, dict[str, bytes]], py_roots: set[str]
+) -> str | None:
+    if relative == "." or ALL_MANIFESTS.intersection(groups.get(relative, ())):
+        return None
+    cur = PurePosixPath(relative)
+    for _ in range(2):
+        parent = "." if cur.parent == PurePosixPath(".") else cur.parent.as_posix()
+        if parent in py_roots:
+            return parent
+        if parent == ".":
+            break
+        cur = cur.parent
+    return None
+
+
+def _package_uvicorn_target(
+    root_rel: str, child_rel: str, child_files: dict[str, bytes]
+) -> tuple[int, dict, str] | None:
+    sub = (
+        PurePosixPath(child_rel).parts
+        if root_rel == "."
+        else PurePosixPath(child_rel).relative_to(root_rel).parts
+    )
+    if len(sub) == 1 and sub[0].isidentifier():
+        pkg, rel_root, ev_prefix, prio = sub[0], ".", sub[0], (0 if sub[0] == "app" else 1)
+    elif len(sub) == 2 and sub[0] == "src" and sub[1].isidentifier():
+        pkg, rel_root, ev_prefix, prio = sub[1], "src", f"src/{sub[1]}", 2
+    else:
+        return None
+    for script in PYTHON:
+        raw = child_files.get(script)
+        if raw is None:
+            continue
+        match = _FASTAPI_APP_RE.search(raw)
+        if match:
+            module_target = f"{pkg}.{script[:-3]}:{match[1].decode('ascii')}"
+            svc = dict(
+                name="python",
+                service_kind="BACKEND",
+                relative_root=rel_root,
+                launch_profile_json=dict(
+                    executable="python",
+                    args=["-m", "uvicorn", module_target],
+                    shell=False,
+                    port=8000,
+                ),
+            )
+            return prio, svc, f"{ev_prefix}/{script}"
+    return None
+
+
+def _rolled_up_python_service(
+    root_rel: str, groups: dict[str, dict[str, bytes]], py_roots: set[str]
+) -> tuple[dict, str] | None:
+    best: tuple[int, str, dict, str] | None = None
+    for child_rel, child_files in sorted(groups.items()):
+        if _owning_python_root(child_rel, groups, py_roots) != root_rel:
+            continue
+        hit = _package_uvicorn_target(root_rel, child_rel, child_files)
+        if hit is not None:
+            cand = (hit[0], child_rel, hit[1], hit[2])
+            if best is None or cand[:2] < best[:2]:
+                best = cand
+    return (best[2], best[3]) if best is not None else None
+
+
 def _candidates(groups: dict) -> list:
+    py_roots = {
+        rel for rel, files in groups.items() if PY_MANIFESTS.intersection(files)
+    }
     candidates = []
     for relative, files in sorted(groups.items()):
+        if _owning_python_root(relative, groups, py_roots) is not None:
+            continue
         services = []
+        evidence = set(files)
         for program, names, port, kind in (
             ("python", PYTHON, 8000, "BACKEND"),
             ("node", NODE, 3000, "FRONTEND"),
         ):
             script = next((name for name in names if name in files), None)
             if not script:
+                if program == "python" and relative in py_roots:
+                    rolled = _rolled_up_python_service(relative, groups, py_roots)
+                    if rolled is not None:
+                        services.append(rolled[0])
+                        evidence.add(rolled[1])
                 continue
             args = [script]
             if program == "python":
-                match = re.search(
-                    rb"(?m)^([A-Za-z_]\w*)\s*=\s*(?:fastapi\.)?FastAPI\s*\(",
-                    files[script],
-                )
+                match = _FASTAPI_APP_RE.search(files[script])
                 if match:
                     args = [
                         "-m",
@@ -141,7 +219,9 @@ def _candidates(groups: dict) -> list:
             )
         candidates.append(
             dict(
-                relative_path=relative, services=services, evidence_paths=sorted(files)
+                relative_path=relative,
+                services=services,
+                evidence_paths=sorted(evidence),
             )
         )
     return candidates

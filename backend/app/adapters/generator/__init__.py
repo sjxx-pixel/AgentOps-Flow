@@ -306,7 +306,22 @@ def _python_dependency_setup(
     managers: list[str], detected_req_files: list[str]
 ) -> list[str]:
     if "uv" in managers:
-        return ["uv sync --locked"]
+        uv_sync = (
+            'UV_FLAGS=""\n'
+            "if [ -f pyproject.toml ]; then\n"
+            '  UV_FLAGS="$(python3 -c '
+            "'import pathlib, tomllib; "
+            'doc=tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8")); '
+            'want={"dev","test","tests","testing","ci"}; '
+            'extras=[f"--extra {k}" for k in doc.get("project",{}).get("optional-dependencies",{}) if k.lower() in want]; '
+            'groups=[f"--group {k}" for k in doc.get("dependency-groups",{}) if k.lower() in want]; '
+            'print(" ".join([*extras, *groups]))'
+            "' 2>/dev/null || true)\"\n"
+            "fi\n"
+            "# shellcheck disable=SC2086\n"
+            "uv sync --locked $UV_FLAGS"
+        )
+        return [uv_sync]
     if "poetry" in managers:
         return ["POETRY_VIRTUALENVS_IN_PROJECT=true poetry install --no-interaction"]
     extra_req_files = [

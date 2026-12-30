@@ -14,7 +14,7 @@ _RUBRIC_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _MAX_BINARY_RUBRICS = 32
 _ALLOWED_RUBRIC_KEYS = frozenset({"id", "statement", "evidence_anchor", "weight", "required"})
 _ALLOWED_TRAJECTORY_KEYS = frozenset(
-    {"max_steps", "forbid_identical_retries", "require_error_recovery"}
+    {"max_steps", "forbid_identical_retries", "require_error_recovery", "allow_extra_tools"}
 )
 
 
@@ -105,7 +105,7 @@ def _validate_trajectory_policy(tpol: JsonValue) -> None:
         ms = tpol["max_steps"]
         if type(ms) is not int or not 1 <= ms <= 100:
             raise ValueError("trajectory_policy.max_steps must be an integer in 1..100")
-    for bkey in ("forbid_identical_retries", "require_error_recovery"):
+    for bkey in ("forbid_identical_retries", "require_error_recovery", "allow_extra_tools"):
         if bkey in tpol and type(tpol[bkey]) is not bool:
             raise ValueError(f"trajectory_policy.{bkey} must be a boolean")
 
