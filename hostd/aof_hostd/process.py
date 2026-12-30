@@ -465,23 +465,24 @@ def _pm_search_dirs(node_dir: Path, pm: str = "") -> list[Path]:
 
 
 def _locate_native_pnpm() -> str | None:
-    native = shutil.which("pnpm.exe" if os.name == "nt" else "pnpm")
+    if os.name != "nt":
+        return None
+    native = shutil.which("pnpm.exe")
     if (
         native
         and os.path.isabs(native)
         and not _is_windows_app_alias(native)
-        and (os.name != "nt" or native.lower().endswith(".exe"))
+        and native.lower().endswith(".exe")
     ):
         return native
-    if os.name == "nt":
-        candidates: list[Path] = []
-        if os.environ.get("PNPM_HOME"):
-            candidates.append(Path(os.environ["PNPM_HOME"]) / "pnpm.exe")
-        if os.environ.get("LOCALAPPDATA"):
-            candidates.append(Path(os.environ["LOCALAPPDATA"]) / "pnpm" / "pnpm.exe")
-        for cand in candidates:
-            if _is_regular_file(cand):
-                return str(cand)
+    candidates: list[Path] = []
+    if os.environ.get("PNPM_HOME"):
+        candidates.append(Path(os.environ["PNPM_HOME"]) / "pnpm.exe")
+    if os.environ.get("LOCALAPPDATA"):
+        candidates.append(Path(os.environ["LOCALAPPDATA"]) / "pnpm" / "pnpm.exe")
+    for cand in candidates:
+        if _is_regular_file(cand):
+            return str(cand)
     return None
 
 
@@ -514,7 +515,11 @@ def _locate_pm_command(pm: str) -> list[str]:
                 return [node_exe, str(cli)]
     if os.name != "nt":
         native_posix = shutil.which(pm)
-        if native_posix and os.path.isabs(native_posix):
+        if (
+            native_posix
+            and os.path.isabs(native_posix)
+            and "corepack" not in os.path.realpath(native_posix).lower()
+        ):
             return [native_posix]
     for rel in corepack_scripts:
         for base in search_dirs:
