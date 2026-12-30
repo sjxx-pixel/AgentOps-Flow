@@ -86,7 +86,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install -r examples/order-support-agent/requirements.txt
+      - run: python -m pip install -r examples/order-support-agent/requirements.txt ./backend
       - run: python scripts/init_demo_repo.py
       - working-directory: .local/demo-repos/order-support-agent
         run: |
