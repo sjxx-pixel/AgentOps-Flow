@@ -53,13 +53,10 @@ function sha256Sync(bytes: Uint8Array): string {
   return [h0, h1, h2, h3, h4, h5, h6, h7].map(v => v.toString(16).padStart(8, '0')).join('')
 }
 
+export function sha256HexSync(text: string): string {
+  return sha256Sync(new TextEncoder().encode(text))
+}
+
 export async function sha256Hex(text: string): Promise<string> {
-  const bytes = new TextEncoder().encode(text)
-  if (typeof crypto !== 'undefined' && crypto.subtle?.digest) {
-    try {
-      const digest = await crypto.subtle.digest('SHA-256', bytes)
-      return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('')
-    } catch { /* fall back to sync implementation */ }
-  }
-  return sha256Sync(bytes)
+  return sha256HexSync(text)
 }

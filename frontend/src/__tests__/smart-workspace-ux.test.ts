@@ -603,7 +603,9 @@ describe('LocalDevWorkspacePanel smart UX', () => {
 
       calls.length = 0
       await wrapper.get('form.form-stack').trigger('submit')
-      await flushPromises()
+      await vi.waitFor(() => {
+        expect(calls.find(c => c.url.endsWith('/services/svc-fe/confirm'))).toBeDefined()
+      })
       const feSaved = calls.find(c => c.url.endsWith('/services/svc-fe/confirm'))
       expect(feSaved?.body).toMatchObject({
         launch_profile_json: {
@@ -812,6 +814,9 @@ describe('LocalDevWorkspacePanel smart UX', () => {
       expect(feRow.textContent).toContain('Update Existing')
 
       ;(document.body.querySelector('[data-testid="apply-redetect-btn"]') as HTMLButtonElement).click()
+      await vi.waitFor(() => {
+        expect(calls.filter(c => c.url.endsWith('/services/svc-fe/confirm'))).toHaveLength(1)
+      })
       await flushPromises()
 
       // svc-be confirmed ONCE (never double-confirmed), backend-2 created as new service

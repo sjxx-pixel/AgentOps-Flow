@@ -41,7 +41,7 @@ from app.models import Project
 from app.models.base import new_id
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-FETCH_SCRIPT = REPO_ROOT / "infrastructure" / "jenkins" / "agent-untrusted" / "aof_snapshot_fetch.py"
+FETCH_SCRIPT = REPO_ROOT / "infrastructure" / "jenkins" / "common" / "aof_snapshot_fetch.py"
 
 
 def _load_fetch_module():
@@ -113,17 +113,20 @@ def test_infra_configs_and_synced_agent_files():
     infra_jenkins = REPO_ROOT / "infrastructure" / "jenkins"
     desktop_jenkins = REPO_ROOT / "desktop" / "src-tauri" / "ci-stack" / "jenkins"
 
-    canonical_fetch = (infra_jenkins / "agent-untrusted" / "aof_snapshot_fetch.py").read_bytes()
-    assert (
-        infra_jenkins / "agent-trusted" / "aof_snapshot_fetch.py"
-    ).read_bytes() == canonical_fetch
+    canonical_fetch = (infra_jenkins / "common" / "aof_snapshot_fetch.py").read_bytes()
+    assert not (infra_jenkins / "agent-untrusted" / "aof_snapshot_fetch.py").exists()
+    assert not (infra_jenkins / "agent-trusted" / "aof_snapshot_fetch.py").exists()
 
     infra_untrusted_df = (infra_jenkins / "agent-untrusted" / "Dockerfile").read_text(
         encoding="utf-8"
     )
+    infra_trusted_df = (infra_jenkins / "agent-trusted" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
     assert "protected_eval_runner.py" not in infra_untrusted_df
     assert "aof_eval_runner.py" in infra_untrusted_df
-    assert "aof_snapshot_fetch.py" in infra_untrusted_df
+    assert "common/aof_snapshot_fetch.py" in infra_untrusted_df
+    assert "common/aof_snapshot_fetch.py" in infra_trusted_df
     assert "openssh-client" in infra_untrusted_df and "ca-certificates" in infra_untrusted_df
 
     sidecar_script = (REPO_ROOT / "desktop" / "sidecar" / "build_sidecar.ps1").read_text(
@@ -133,9 +136,8 @@ def test_infra_configs_and_synced_agent_files():
     assert "desktop\\src-tauri\\ci-stack\\jenkins" in sidecar_script
 
     if desktop_jenkins.exists():
-        for agent_dir in ("agent-untrusted", "agent-trusted"):
-            path = desktop_jenkins / agent_dir / "aof_snapshot_fetch.py"
-            assert path.read_bytes() == canonical_fetch, f"Out-of-sync: {path}"
+        path = desktop_jenkins / "common" / "aof_snapshot_fetch.py"
+        assert path.read_bytes() == canonical_fetch, f"Out-of-sync: {path}"
         desktop_untrusted_df = (desktop_jenkins / "agent-untrusted" / "Dockerfile").read_text(
             encoding="utf-8"
         )

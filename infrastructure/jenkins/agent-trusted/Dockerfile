@@ -14,6 +14,6 @@ RUN apt-get update \
     && install -d -o jenkins -g jenkins /home/jenkins/agent /tmp/aof-releases
 
 COPY --chmod=0755 agent-trusted/entrypoint.sh /usr/local/bin/aof-inbound-agent
-COPY --chmod=0555 agent-trusted/aof_snapshot_fetch.py /opt/aof/aof_snapshot_fetch.py
+COPY --chmod=0555 common/aof_snapshot_fetch.py /opt/aof/aof_snapshot_fetch.py
 USER jenkins
 ENTRYPOINT ["/usr/local/bin/aof-inbound-agent"]

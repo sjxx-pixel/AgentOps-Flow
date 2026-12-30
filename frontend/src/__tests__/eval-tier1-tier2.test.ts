@@ -177,11 +177,19 @@ describe('Evaluation Tier 1 & Tier 2 UI rendering and i18n integrity', () => {
     expect(t('TrajectoryEfficiency')).toBe('Trajectory Efficiency')
     expect(t('ToolRecoveryRate')).toBe('Tool Recovery Rate')
 
-    const src = readFileSync(resolve(__dirname, '../i18n.ts'), 'utf-8')
-    const enMatch = src.slice(src.indexOf('const english: Record<string, string> = {'))
+    const enMatch = readFileSync(resolve(__dirname, '../locales/enUS.ts'), 'utf-8')
     expect(enMatch.match(/'BinaryRubricPassRate':/g)?.length).toBe(1)
     expect(enMatch.match(/'TrajectoryEfficiency':/g)?.length).toBe(1)
     expect(enMatch.match(/'ToolRecoveryRate':/g)?.length).toBe(1)
+
+    const zhMatch = [
+      readFileSync(resolve(__dirname, '../locales/zhCN_part1.ts'), 'utf-8'),
+      readFileSync(resolve(__dirname, '../locales/zhCN_part2.ts'), 'utf-8'),
+      readFileSync(resolve(__dirname, '../locales/zhCN_part3.ts'), 'utf-8'),
+    ].join('\n')
+    expect(zhMatch.match(/'BinaryRubricPassRate':/g)?.length).toBe(1)
+    expect(zhMatch.match(/'TrajectoryEfficiency':/g)?.length).toBe(1)
+    expect(zhMatch.match(/'ToolRecoveryRate':/g)?.length).toBe(1)
   })
 
   it('defensively filters malformed evidence entries and localizes transcript role labels (P3-01)', async () => {

@@ -40,7 +40,8 @@ RUN mkdir -p /opt/aof-nodebase \
 ENV PATH="/opt/aof-pybase/bin:/opt/aof-nodebase/node_modules/.bin:${PATH}" PYTHONDONTWRITEBYTECODE=1
 RUN git config --system --add safe.directory '*'
 COPY --chmod=0755 agent-untrusted/entrypoint.sh /usr/local/bin/aof-inbound-agent
+COPY --chmod=0555 agent-untrusted/aof_eval /opt/aof/aof_eval
 COPY --chmod=0555 agent-untrusted/aof_eval_runner.py /opt/aof/aof_eval_runner.py
-COPY --chmod=0555 agent-untrusted/aof_snapshot_fetch.py /opt/aof/aof_snapshot_fetch.py
+COPY --chmod=0555 common/aof_snapshot_fetch.py /opt/aof/aof_snapshot_fetch.py
 USER jenkins
 ENTRYPOINT ["/usr/local/bin/aof-inbound-agent"]

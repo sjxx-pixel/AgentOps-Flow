@@ -1,5 +1,11 @@
 name: CI
-on: [push, pull_request]
+on:
+  push:
+    branches: [main, "feat/**", "fix/**", "refactor/**"]
+  pull_request:
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 permissions:
   contents: read
 jobs:
@@ -25,6 +31,11 @@ jobs:
       - name: Lint backend
         if: ${{ !cancelled() }}
         run: python -m ruff check .
+      - name: Run hostd unit tests and repository code-health guard
+        if: ${{ !cancelled() }}
+        run: |
+          PYTHONPATH=../hostd python -m pytest ../hostd/tests -q
+          python ../scripts/check_code_health.py
   postgres-migrations:
     runs-on: ubuntu-latest
     services:
