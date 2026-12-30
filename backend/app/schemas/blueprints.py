@@ -3,8 +3,9 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field, JsonValue, StrictBool, StrictInt, model_validator
 
+from app.adapters.eval.sut_protocol import validate_sut_protocol_config
 from app.adapters.git.files import SHA_PATTERN
-from app.core.eval_policy import SEMVER_PATTERN
+from app.core.eval_policy import EvalIngestionError, SEMVER_PATTERN
 from app.schemas.governance import Input, Resource
 from app.schemas.projects import BranchName
 
@@ -70,6 +71,10 @@ def _validate_engine_config_dict(provider: EvalProviderId, cfg: dict[str, JsonVa
                 or not all(isinstance(p, str) and 1 <= len(p) <= 80 for p in plugins)
             ):
                 raise ValueError("Invalid promptfoo plugins")
+    try:
+        validate_sut_protocol_config(cfg, provider=provider)
+    except EvalIngestionError as exc:
+        raise ValueError(str(exc)) from None
 
 
 class EvalEngineConfig(Input):

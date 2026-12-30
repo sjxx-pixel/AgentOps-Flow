@@ -24,6 +24,7 @@ from .common import (
 )
 from .sse_stream import _normalize_sut_protocol_config
 from .sut_client import _ensure_sut_observation
+from .sut_http_mapping import normalize_sut_http_config
 
 _DEEPEVAL_HELPER_SCRIPT = """import importlib.metadata, json, os, re, sys
 from pathlib import Path
@@ -592,6 +593,7 @@ def _run_deepeval_engine(
         )
     try:
         sut_protocol, sut_sse = _normalize_sut_protocol_config(config)
+        sut_http = normalize_sut_http_config(config, sut_protocol=sut_protocol)
     except ValueError as exc:
         return (
             {
@@ -623,6 +625,7 @@ def _run_deepeval_engine(
                 trial_index=trial_index,
                 sut_protocol=sut_protocol,
                 sut_sse=sut_sse,
+                sut_http=sut_http,
             )
         obs = obs_store.get(key)
         obs_view = obs or {}

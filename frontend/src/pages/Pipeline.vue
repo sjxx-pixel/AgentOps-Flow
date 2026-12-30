@@ -41,7 +41,17 @@ import {
 import { Camera, Download, RefreshCw, Save, Upload } from 'lucide-vue-next'
 import Failure from '../components/Failure.vue'
 import ProjectHeader from '../components/ProjectHeader.vue'
+import SutMappingEditor from '../components/SutMappingEditor.vue'
 import { useProjectContext } from '../projectContext'
+import {
+  emptyHttpForm,
+  emptySseForm,
+  hydrateSutConfig,
+  serializeSutConfig,
+  validateSutHttpFormJson,
+  type EngineHttpFormState,
+  type EngineSseFormState,
+} from '../sutMapping'
 
 const props = defineProps<{ id: string }>()
 const path = projectPath(props.id), endpoint = path + '/pipeline-blueprints'
@@ -88,36 +98,6 @@ const promptfooSuiteDefaultMetric: Record<PromptfooSuite, string> = {
   redteam_jailbreak: 'JailbreakPassRate',
 }
 
-interface EngineSseFormState {
-  text_path: string
-  final_output_path: string
-  contexts_path: string
-  context_text_field: string
-  tools_path: string
-  usage_path: string
-  session_id_field: string
-  delta_events: string
-  done_events: string
-  error_events: string
-  done_sentinel: string
-}
-
-function emptySseForm(): EngineSseFormState {
-  return {
-    text_path: '',
-    final_output_path: '',
-    contexts_path: '',
-    context_text_field: '',
-    tools_path: '',
-    usage_path: '',
-    session_id_field: '',
-    delta_events: '',
-    done_events: '',
-    error_events: '',
-    done_sentinel: '',
-  }
-}
-
 interface EngineCardState {
   enabled: boolean
   version: string
@@ -125,6 +105,7 @@ interface EngineCardState {
   sut_url: string
   sut_protocol: SutProtocol
   sut_sse: EngineSseFormState
+  sut_http: EngineHttpFormState
   threshold: number | null
   target_profile_id: string
   judge_profile_id: string
@@ -138,53 +119,17 @@ interface EngineCardState {
 const evalEngines = reactive<Record<EvalProviderId, EngineCardState>>({
   deterministic: {
     enabled: true, version: '', metrics: [],
-    sut_url: '', sut_protocol: 'auto', sut_sse: emptySseForm(), threshold: null, target_profile_id: '', judge_profile_id: '', target_url: '', suites: [], config_path: '', redteam_mode: '', plugins: [],
+    sut_url: '', sut_protocol: 'auto', sut_sse: emptySseForm(), sut_http: emptyHttpForm(), threshold: null, target_profile_id: '', judge_profile_id: '', target_url: '', suites: [], config_path: '', redteam_mode: '', plugins: [],
   },
   deepeval: {
     enabled: false, version: '', metrics: ['Faithfulness', 'AnswerRelevancy'],
-    sut_url: '', sut_protocol: 'auto', sut_sse: emptySseForm(), threshold: null, target_profile_id: '', judge_profile_id: '', target_url: '', suites: [], config_path: '', redteam_mode: '', plugins: [],
+    sut_url: '', sut_protocol: 'auto', sut_sse: emptySseForm(), sut_http: emptyHttpForm(), threshold: null, target_profile_id: '', judge_profile_id: '', target_url: '', suites: [], config_path: '', redteam_mode: '', plugins: [],
   },
   promptfoo: {
     enabled: false, version: '', metrics: ['RedTeamPassRate'],
-    sut_url: '', sut_protocol: 'auto', sut_sse: emptySseForm(), threshold: null, target_profile_id: '', judge_profile_id: '', target_url: '', suites: ['blackbox_e2e'], config_path: '', redteam_mode: '', plugins: [],
+    sut_url: '', sut_protocol: 'auto', sut_sse: emptySseForm(), sut_http: emptyHttpForm(), threshold: null, target_profile_id: '', judge_profile_id: '', target_url: '', suites: ['blackbox_e2e'], config_path: '', redteam_mode: '', plugins: [],
   },
 })
-
-function hydrateSutProtocol(card: EngineCardState, cfg: Record<string, unknown>) {
-  card.sut_protocol = typeof cfg.sut_protocol === 'string' && (sutProtocols as readonly string[]).includes(cfg.sut_protocol)
-    ? cfg.sut_protocol as SutProtocol
-    : 'auto'
-  const form = emptySseForm()
-  const rawSse = cfg.sut_sse && typeof cfg.sut_sse === 'object' && !Array.isArray(cfg.sut_sse)
-    ? cfg.sut_sse as Record<string, unknown>
-    : null
-  if (rawSse) {
-    for (const k of ['text_path', 'final_output_path', 'contexts_path', 'context_text_field', 'tools_path', 'usage_path', 'session_id_field', 'done_sentinel'] as const) {
-      if (typeof rawSse[k] === 'string') form[k] = rawSse[k]
-    }
-    for (const k of ['delta_events', 'done_events', 'error_events'] as const) {
-      if (Array.isArray(rawSse[k])) {
-        form[k] = rawSse[k].filter((v): v is string => typeof v === 'string' && v.trim().length > 0).join(', ')
-      }
-    }
-  }
-  card.sut_sse = form
-}
-
-function serializeSutProtocol(card: EngineCardState, config: Record<string, unknown>) {
-  if (card.sut_protocol !== 'auto') config.sut_protocol = card.sut_protocol
-  if (card.sut_protocol === 'json') return
-  const sse: Record<string, unknown> = {}
-  for (const k of ['text_path', 'final_output_path', 'contexts_path', 'context_text_field', 'tools_path', 'usage_path', 'session_id_field', 'done_sentinel'] as const) {
-    const val = card.sut_sse[k].trim()
-    if (val) sse[k] = val
-  }
-  for (const k of ['delta_events', 'done_events', 'error_events'] as const) {
-    const parts = card.sut_sse[k].split(',').map(s => s.trim()).filter(Boolean)
-    if (parts.length) sse[k] = parts
-  }
-  if (Object.keys(sse).length) config.sut_sse = sse
-}
 
 function syncPromptfooMetricsWithSuites(nextSuites: PromptfooSuite[]) {
   if (!nextSuites.length) return
@@ -200,10 +145,21 @@ const versionErrors = computed(() => {
   }
   return errors
 })
+const sutHttpErrors = computed(() => {
+  const errors: Partial<Record<EvalProviderId, string>> = {}
+  for (const id of evalProviderIds) {
+    if (!evalEngines[id].enabled) continue
+    const err = validateSutHttpFormJson(evalEngines[id].sut_http)
+    if (err) errors[id] = err
+  }
+  return errors
+})
 const evalHasScriptOverride = computed(() => Boolean(evalStage.script.trim()))
 const evalConfigInvalid = computed(() =>
   evalStage.enabled && mode.value === 'GENERATED' && !evalHasScriptOverride.value && (
-    enabledEngineIds.value.length === 0 || Object.keys(versionErrors.value).length > 0
+    enabledEngineIds.value.length === 0
+    || Object.keys(versionErrors.value).length > 0
+    || Object.keys(sutHttpErrors.value).length > 0
   ),
 )
 const invalidParameters = computed(() => {
@@ -297,15 +253,15 @@ function toggleEngine(provider: EvalProviderId, next: boolean) {
 function hydrateEvalEngines(parameters: Record<string, unknown>) {
   evalEngines.deterministic = {
     enabled: true, version: '', metrics: [],
-    sut_url: '', sut_protocol: 'auto', sut_sse: emptySseForm(), threshold: null, target_profile_id: '', judge_profile_id: '', target_url: '', suites: [], config_path: '', redteam_mode: '', plugins: [],
+    sut_url: '', sut_protocol: 'auto', sut_sse: emptySseForm(), sut_http: emptyHttpForm(), threshold: null, target_profile_id: '', judge_profile_id: '', target_url: '', suites: [], config_path: '', redteam_mode: '', plugins: [],
   }
   evalEngines.deepeval = {
     enabled: false, version: '', metrics: ['Faithfulness', 'AnswerRelevancy'],
-    sut_url: '', sut_protocol: 'auto', sut_sse: emptySseForm(), threshold: null, target_profile_id: '', judge_profile_id: '', target_url: '', suites: [], config_path: '', redteam_mode: '', plugins: [],
+    sut_url: '', sut_protocol: 'auto', sut_sse: emptySseForm(), sut_http: emptyHttpForm(), threshold: null, target_profile_id: '', judge_profile_id: '', target_url: '', suites: [], config_path: '', redteam_mode: '', plugins: [],
   }
   evalEngines.promptfoo = {
     enabled: false, version: '', metrics: ['RedTeamPassRate'],
-    sut_url: '', sut_protocol: 'auto', sut_sse: emptySseForm(), threshold: null, target_profile_id: '', judge_profile_id: '', target_url: '', suites: ['blackbox_e2e'], config_path: '', redteam_mode: '', plugins: [],
+    sut_url: '', sut_protocol: 'auto', sut_sse: emptySseForm(), sut_http: emptyHttpForm(), threshold: null, target_profile_id: '', judge_profile_id: '', target_url: '', suites: ['blackbox_e2e'], config_path: '', redteam_mode: '', plugins: [],
   }
 
   const rawEngines = parameters.engines
@@ -325,7 +281,7 @@ function hydrateEvalEngines(parameters: Record<string, unknown>) {
       const cfg = row.config && typeof row.config === 'object' && !Array.isArray(row.config)
         ? row.config as Record<string, unknown>
         : {}
-      hydrateSutProtocol(card, cfg)
+      hydrateSutConfig(card, cfg)
       if (provider === 'deterministic') {
         card.sut_url = typeof cfg.sut_url === 'string' ? cfg.sut_url : ''
       } else if (provider === 'deepeval') {
@@ -373,7 +329,7 @@ function serializeEvalEngines(): EvalEngineConfig[] {
     const config: Record<string, unknown> = {}
     if (id === 'deterministic') {
       if (card.sut_url.trim()) config.sut_url = card.sut_url.trim()
-      serializeSutProtocol(card, config)
+      serializeSutConfig(card, config)
     } else if (id === 'deepeval') {
       const targetId = card.target_profile_id.trim() || defaultModelProfile.value || ''
       const judgeId = card.judge_profile_id.trim() || defaultModelProfile.value || ''
@@ -381,7 +337,7 @@ function serializeEvalEngines(): EvalEngineConfig[] {
       if (judgeId) config.judge_profile_id = judgeId
       if (card.sut_url.trim()) config.sut_url = card.sut_url.trim()
       if (card.threshold !== null && Number.isFinite(card.threshold)) config.threshold = card.threshold
-      serializeSutProtocol(card, config)
+      serializeSutConfig(card, config)
     } else if (id === 'promptfoo') {
       if (card.target_url.trim()) config.target_url = card.target_url.trim()
       if (card.judge_profile_id.trim()) config.judge_profile_id = card.judge_profile_id.trim()
@@ -389,7 +345,7 @@ function serializeEvalEngines(): EvalEngineConfig[] {
       if (card.config_path.trim()) config.config_path = card.config_path.trim()
       if (card.redteam_mode.trim()) config.redteam_mode = card.redteam_mode.trim()
       if (card.plugins.length) config.plugins = [...card.plugins]
-      serializeSutProtocol(card, config)
+      serializeSutConfig(card, config)
     }
     list.push({ provider: id, enabled: true, version, metrics: [...card.metrics], config })
   }
@@ -766,35 +722,12 @@ function download() {
                           <el-option value="sse" :label="t('SSE Stream (text/event-stream)')" />
                         </el-select>
                       </label>
-                      <details v-if="evalEngines.deterministic.sut_protocol !== 'json'" class="version-override" data-testid="sse-config-deterministic">
-                        <summary>{{ t('SSE Protocol Mapping (Optional)') }}</summary>
-                        <div class="grid">
-                          <label>{{ t('Delta Text Path') }}
-                            <el-input v-model="evalEngines.deterministic.sut_sse.text_path" placeholder="text / choices.0.delta.content" />
-                          </label>
-                          <label>{{ t('Final Output Path') }}
-                            <el-input v-model="evalEngines.deterministic.sut_sse.final_output_path" placeholder="answer / actual_output" />
-                          </label>
-                          <label>{{ t('Contexts Path') }}
-                            <el-input v-model="evalEngines.deterministic.sut_sse.contexts_path" placeholder="sources / retrieved_contexts" />
-                          </label>
-                          <label>{{ t('Context Text Field') }}
-                            <el-input v-model="evalEngines.deterministic.sut_sse.context_text_field" placeholder="snippet / text" />
-                          </label>
-                          <label>{{ t('Tools Path') }}
-                            <el-input v-model="evalEngines.deterministic.sut_sse.tools_path" placeholder="tool_calls / actual_tools" />
-                          </label>
-                          <label>{{ t('Session ID Field') }}
-                            <el-input v-model="evalEngines.deterministic.sut_sse.session_id_field" placeholder="session_id / conversationId" />
-                          </label>
-                          <label>{{ t('Delta Events') }}
-                            <el-input v-model="evalEngines.deterministic.sut_sse.delta_events" placeholder="message, delta, token" />
-                          </label>
-                          <label>{{ t('Done Events') }}
-                            <el-input v-model="evalEngines.deterministic.sut_sse.done_events" placeholder="done, end, complete" />
-                          </label>
-                        </div>
-                      </details>
+                      <SutMappingEditor
+                        provider="deterministic"
+                        :sut-protocol="evalEngines.deterministic.sut_protocol"
+                        :sut-sse="evalEngines.deterministic.sut_sse"
+                        :sut-http="evalEngines.deterministic.sut_http"
+                      />
                       <details class="version-override" data-testid="version-override-deterministic">
                         <summary>{{ t('Version Override') }} <span class="meta">({{ evalEngines.deterministic.version.trim() || t('Pinned default') }})</span></summary>
                         <label>{{ t('Engine Version (X.Y.Z)') }}
@@ -854,29 +787,12 @@ function download() {
                           </el-select>
                         </label>
                       </div>
-                      <details v-if="evalEngines.deepeval.sut_protocol !== 'json'" class="version-override" data-testid="sse-config-deepeval">
-                        <summary>{{ t('SSE Protocol Mapping (Optional)') }}</summary>
-                        <div class="grid">
-                          <label>{{ t('Delta Text Path') }}
-                            <el-input v-model="evalEngines.deepeval.sut_sse.text_path" placeholder="text / choices.0.delta.content" />
-                          </label>
-                          <label>{{ t('Final Output Path') }}
-                            <el-input v-model="evalEngines.deepeval.sut_sse.final_output_path" placeholder="answer / actual_output" />
-                          </label>
-                          <label>{{ t('Contexts Path') }}
-                            <el-input v-model="evalEngines.deepeval.sut_sse.contexts_path" placeholder="sources / retrieved_contexts" />
-                          </label>
-                          <label>{{ t('Context Text Field') }}
-                            <el-input v-model="evalEngines.deepeval.sut_sse.context_text_field" placeholder="snippet / text" />
-                          </label>
-                          <label>{{ t('Session ID Field') }}
-                            <el-input v-model="evalEngines.deepeval.sut_sse.session_id_field" placeholder="session_id / conversationId" />
-                          </label>
-                          <label>{{ t('Delta Events') }}
-                            <el-input v-model="evalEngines.deepeval.sut_sse.delta_events" placeholder="message, delta, token" />
-                          </label>
-                        </div>
-                      </details>
+                      <SutMappingEditor
+                        provider="deepeval"
+                        :sut-protocol="evalEngines.deepeval.sut_protocol"
+                        :sut-sse="evalEngines.deepeval.sut_sse"
+                        :sut-http="evalEngines.deepeval.sut_http"
+                      />
                       <details class="version-override" data-testid="version-override-deepeval">
                         <summary>{{ t('Version Override') }} <span class="meta">({{ evalEngines.deepeval.version.trim() || t('Pinned default') }})</span></summary>
                         <label>{{ t('Engine Version (X.Y.Z)') }}
@@ -938,23 +854,12 @@ function download() {
                           </el-select>
                         </label>
                       </div>
-                      <details v-if="evalEngines.promptfoo.sut_protocol !== 'json'" class="version-override" data-testid="sse-config-promptfoo">
-                        <summary>{{ t('SSE Protocol Mapping (Optional)') }}</summary>
-                        <div class="grid">
-                          <label>{{ t('Delta Text Path') }}
-                            <el-input v-model="evalEngines.promptfoo.sut_sse.text_path" placeholder="text / choices.0.delta.content" />
-                          </label>
-                          <label>{{ t('Final Output Path') }}
-                            <el-input v-model="evalEngines.promptfoo.sut_sse.final_output_path" placeholder="answer / actual_output" />
-                          </label>
-                          <label>{{ t('Session ID Field') }}
-                            <el-input v-model="evalEngines.promptfoo.sut_sse.session_id_field" placeholder="session_id / conversationId" />
-                          </label>
-                          <label>{{ t('Delta Events') }}
-                            <el-input v-model="evalEngines.promptfoo.sut_sse.delta_events" placeholder="message, delta, token" />
-                          </label>
-                        </div>
-                      </details>
+                      <SutMappingEditor
+                        provider="promptfoo"
+                        :sut-protocol="evalEngines.promptfoo.sut_protocol"
+                        :sut-sse="evalEngines.promptfoo.sut_sse"
+                        :sut-http="evalEngines.promptfoo.sut_http"
+                      />
                       <details class="version-override" data-testid="version-override-promptfoo">
                         <summary>{{ t('Version Override') }} <span class="meta">({{ evalEngines.promptfoo.version.trim() || t('Pinned default') }})</span></summary>
                         <label>{{ t('Engine Version (X.Y.Z)') }}

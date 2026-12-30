@@ -16,6 +16,7 @@ from .common import (
 )
 from .sse_stream import _normalize_sut_protocol_config
 from .sut_client import _populate_sut_observations
+from .sut_http_mapping import normalize_sut_http_config
 
 def _tool_call_has_error(call: Mapping[str, Any]) -> bool:
     if call.get("error"):
@@ -303,6 +304,7 @@ def _run_deterministic_engine(
         return block, {}
     try:
         sut_protocol, sut_sse = _normalize_sut_protocol_config(config)
+        sut_http = normalize_sut_http_config(config, sut_protocol=sut_protocol)
     except ValueError as exc:
         block = {
             "provider": "deterministic",
@@ -324,6 +326,7 @@ def _run_deterministic_engine(
         trial_index=trial_index,
         sut_protocol=sut_protocol,
         sut_sse=sut_sse,
+        sut_http=sut_http,
     )
     case_results: dict[str, dict[str, Any]] = {}
     has_error = False

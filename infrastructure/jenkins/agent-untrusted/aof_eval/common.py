@@ -574,6 +574,54 @@ def _extract_usage_telemetry(
     }
 
 
+def _coerce_tool_entry(item: Mapping[str, Any]) -> tuple[str, dict[str, Any], Any] | None:
+    """Coerce native, OpenAI function tool_calls, and LangChain/LangGraph tool entries."""
+    fn_block = item.get("function")
+    if isinstance(fn_block, Mapping):
+        raw_name = fn_block.get("name")
+        raw_args = fn_block.get("arguments")
+        if isinstance(raw_args, str):
+            text = raw_args.strip()
+            if not text:
+                raw_args = {}
+            else:
+                try:
+                    raw_args = json.loads(text)
+                except json.JSONDecodeError:
+                    return None
+    else:
+        raw_name = item.get("name") if "name" in item else item.get("tool")
+        if "arguments" in item:
+            raw_args = item.get("arguments")
+        elif "args" in item:
+            raw_args = item.get("args")
+        else:
+            raw_args = item.get("tool_input")
+        if isinstance(raw_args, str):
+            try:
+                parsed_args = json.loads(raw_args)
+            except json.JSONDecodeError:
+                return None
+            raw_args = parsed_args
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        return None
+    if raw_args is not None and not isinstance(raw_args, Mapping):
+        return None
+    args_dict = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+    raw_result = item.get("result") if "result" in item else item.get("output")
+    raw_err = item.get("error")
+    if raw_err is not None:
+        if raw_result is None:
+            result: Any = {"error": raw_err}
+        elif isinstance(raw_result, Mapping):
+            result = {"error": raw_err, **dict(raw_result)}
+        else:
+            result = {"value": raw_result, "error": raw_err}
+    else:
+        result = raw_result
+    return raw_name, args_dict, result
+
+
 def _normalize_tool_calls(raw: Any) -> tuple[list[dict[str, Any]] | None, str | None]:
     """Normalize tool calls to strict ToolCall schema {name, arguments, result}; fail closed on malformed data."""
     if raw is None:
@@ -584,25 +632,11 @@ def _normalize_tool_calls(raw: Any) -> tuple[list[dict[str, Any]] | None, str | 
     for item in raw:
         if not isinstance(item, Mapping):
             return None, "INVALID_TOOL_OBSERVATION"
-        raw_name = item.get("name")
-        if not isinstance(raw_name, str) or not raw_name.strip():
+        coerced = _coerce_tool_entry(item)
+        if coerced is None:
             return None, "INVALID_TOOL_OBSERVATION"
-        raw_args = item.get("arguments")
-        if raw_args is not None and not isinstance(raw_args, Mapping):
-            return None, "INVALID_TOOL_OBSERVATION"
-        args_dict = dict(raw_args) if isinstance(raw_args, Mapping) else {}
-        raw_result = item.get("result")
-        raw_err = item.get("error")
-        if raw_err is not None:
-            if raw_result is None:
-                result: Any = {"error": raw_err}
-            elif isinstance(raw_result, Mapping):
-                result = {"error": raw_err, **dict(raw_result)}
-            else:
-                result = {"value": raw_result, "error": raw_err}
-        else:
-            result = raw_result
-        normalized.append({"name": raw_name, "arguments": args_dict, "result": result})
+        name, args_dict, result = coerced
+        normalized.append({"name": name, "arguments": args_dict, "result": result})
     return normalized, None
 
 

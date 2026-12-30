@@ -125,4 +125,9 @@ export const english: Record<string, string> = {
   'Session ID Field': 'Session ID Field',
   'Delta Events': 'Delta Events',
   'Done Events': 'Done Events',
+  passthrough: 'Native / Passthrough (Default)',
+  openai_chat: 'OpenAI Chat Completions (/v1/chat/completions)',
+  langserve_invoke: 'LangServe (/invoke)',
+  dify_chat: 'Dify Chat App (/v1/chat-messages)',
+  custom_sut_mapping: 'Custom JSON Request / Response Mapping',
 }

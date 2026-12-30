@@ -14,7 +14,6 @@ import urllib.request
 from .common import (
     MAX_SUT_RESPONSE_BYTES,
     MAX_TURNS,
-    TRACE_ID_RE,
     UNIT,
     _MAX_EXACT_NUMERIC,
     _MAX_INT32,
@@ -34,6 +33,11 @@ from .sse_stream import (
     _read_and_parse_sse_response,
     _read_bounded_body,
 )
+from .sut_http_mapping import (
+    build_sut_request_payload,
+    extract_mapped_json_response,
+    resolve_sut_request_headers,
+)
 
 def _parse_json_sut_response(
     raw: bytes,
@@ -41,6 +45,7 @@ def _parse_json_sut_response(
     *,
     elapsed: Decimal,
     trace_hdr: str | None,
+    sut_http: Mapping[str, Any] | None = None,
 ) -> tuple[Any, list[dict[str, Any]] | None, list[str] | None, str | None, str | None, Decimal, dict[str, Any]]:
     empty_tel = {
         "prompt_tokens": None,
@@ -53,31 +58,25 @@ def _parse_json_sut_response(
         decoded = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
         return None, None, None, None, "SUT_INVALID_JSON", elapsed, empty_tel
-    actual = decoded.get("actual_output", decoded) if isinstance(decoded, dict) else decoded
-    tools, tool_err = (
-        _normalize_tool_calls(decoded.get("actual_tools"))
-        if isinstance(decoded, dict)
-        else (None, None)
+    actual, tools, contexts, trace_id, err, telemetry, server_sid = extract_mapped_json_response(
+        decoded, resp_headers, sut_http, trace_hdr=trace_hdr
     )
-    if tool_err:
-        return None, None, None, None, tool_err, elapsed, empty_tel
-    contexts = decoded.get("retrieved_contexts") if isinstance(decoded, dict) else None
-    body_trace = decoded.get("trace_id") if isinstance(decoded, dict) else None
-    trace_id = trace_hdr or (body_trace if isinstance(body_trace, str) else None)
-    if trace_id is not None and not TRACE_ID_RE.fullmatch(trace_id):
-        trace_id = None
-    telemetry = {**_extract_usage_telemetry(decoded, resp_headers), "ttft_ms": None}
+    if err:
+        return None, None, None, None, err, elapsed, empty_tel
+    if server_sid is not None:
+        telemetry = {**telemetry, "server_session_id": server_sid}
     return actual, tools, contexts, trace_id, None, elapsed, telemetry
 
 
 def _invoke_http_sut(
     url: str,
-    payload: Mapping[str, Any],
+    payload: Mapping[str, Any] | list[Any],
     *,
     timeout_seconds: float = 30.0,
     allow_remote: bool = False,
     sut_protocol: str = "auto",
     sut_sse: Mapping[str, Any] | None = None,
+    sut_http: Mapping[str, Any] | None = None,
 ) -> tuple[Any, list[dict[str, Any]] | None, list[str] | None, str | None, str | None, Decimal, dict[str, Any]]:
     """Call validated, IP-pinned HTTP/SSE SUT endpoint and capture output, tools, contexts, trace_id, error, latency, telemetry."""
     empty_tel = {
@@ -88,17 +87,16 @@ def _invoke_http_sut(
         "ttft_ms": None,
     }
     pinned_ip = _validate_sut_destination(url, allow_remote=allow_remote)
+    req_headers, auth_err = resolve_sut_request_headers(sut_http, sut_protocol=sut_protocol)
+    if auth_err or req_headers is None:
+        return None, None, None, None, auth_err or "SUT_MISSING_AUTH_ENV", Decimal("0"), empty_tel
+    method = str((sut_http or {}).get("method") or "POST")
     body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
-    req_headers = {"Content-Type": "application/json"}
-    if sut_protocol == "sse":
-        req_headers["Accept"] = "text/event-stream"
-    elif sut_protocol == "json":
-        req_headers["Accept"] = "application/json"
     req = urllib.request.Request(
         url,
         data=body,
         headers=req_headers,
-        method="POST",
+        method=method,
     )
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
@@ -154,7 +152,9 @@ def _invoke_http_sut(
     elapsed = Decimal(str((time.perf_counter() - started) * 1000.0))
     if read_err or raw is None:
         return None, None, None, None, read_err or "SUT_ERROR:EmptyRead", elapsed, empty_tel
-    return _parse_json_sut_response(raw, resp_headers, elapsed=elapsed, trace_hdr=trace_hdr)
+    return _parse_json_sut_response(
+        raw, resp_headers, elapsed=elapsed, trace_hdr=trace_hdr, sut_http=sut_http
+    )
 
 
 def _scoped_session_id(case_key: str, *, pipeline_run_id: str = "", trial_index: int = 1) -> str:
@@ -173,6 +173,7 @@ def _invoke_multiturn_sut(
     trial_index: int = 1,
     sut_protocol: str = "auto",
     sut_sse: Mapping[str, Any] | None = None,
+    sut_http: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute a stateful multi-turn conversation against the HTTP/SSE SUT and collect per-turn transcript & usage."""
     mt_plan = _extract_multiturn_plan(input_json)
@@ -181,7 +182,12 @@ def _invoke_multiturn_sut(
     session_id = _scoped_session_id(
         case_key, pipeline_run_id=pipeline_run_id, trial_index=trial_index
     )
-    session_field = str((sut_sse or {}).get("session_id_field") or "session_id")
+    session_field = str(
+        (sut_http or {}).get("session_id_field")
+        or (sut_sse or {}).get("session_id_field")
+        or "session_id"
+    )
+    server_session_id = ""
     if len(user_turns) > MAX_TURNS:
         return {
             "actual_output": None,
@@ -223,14 +229,26 @@ def _invoke_multiturn_sut(
             or turn_data.get("input")
             or json.dumps(turn_data, ensure_ascii=False)
         )
-        req_payload = {
+        default_turn_payload = {
             **base_fields,
             **turn_data,
-            session_field: session_id,
+            session_field: server_session_id or session_id,
             "turn_index": idx,
             "history": list(history),
             "messages": [*history, {"role": "user", "content": user_msg}],
         }
+        req_payload = build_sut_request_payload(
+            {**base_fields, **turn_data},
+            sut_http=sut_http,
+            sut_sse=sut_sse,
+            case_key=case_key,
+            session_id=session_id,
+            server_session_id=server_session_id,
+            turn_index=idx,
+            history=history,
+            prompt_override=str(user_msg),
+            multiturn_default_payload=default_turn_payload,
+        )
         try:
             actual, tools, contexts, t_trace, err, elapsed, tel = _invoke_http_sut(
                 url,
@@ -239,6 +257,7 @@ def _invoke_multiturn_sut(
                 allow_remote=allow_remote,
                 sut_protocol=sut_protocol,
                 sut_sse=sut_sse,
+                sut_http=sut_http,
             )
         except ValueError as exc:
             return {
@@ -258,6 +277,8 @@ def _invoke_multiturn_sut(
                 "session_id": session_id,
             }
         total_latency += elapsed
+        if isinstance(tel.get("server_session_id"), str) and tel["server_session_id"]:
+            server_session_id = tel["server_session_id"]
         if tel.get("ttft_ms") is not None:
             ttft_vals.append(tel["ttft_ms"])
         if t_trace and trace_id is None:
@@ -367,6 +388,7 @@ def _ensure_sut_observation(
     trial_index: int = 1,
     sut_protocol: str = "auto",
     sut_sse: Mapping[str, Any] | None = None,
+    sut_http: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     key = str(case["case_key"])
     obs = sut_observations.get(key)
@@ -384,21 +406,19 @@ def _ensure_sut_observation(
                 trial_index=trial_index,
                 sut_protocol=sut_protocol,
                 sut_sse=sut_sse,
+                sut_http=sut_http,
             )
         else:
-            single_payload = case["input_json"]
-            custom_session_field = (sut_sse or {}).get("session_id_field")
-            if (
-                isinstance(custom_session_field, str)
-                and isinstance(single_payload, Mapping)
-                and custom_session_field not in single_payload
-            ):
-                single_payload = {
-                    **dict(single_payload),
-                    custom_session_field: _scoped_session_id(
-                        key, pipeline_run_id=pipeline_run_id, trial_index=trial_index
-                    ),
-                }
+            scoped_sid = _scoped_session_id(
+                key, pipeline_run_id=pipeline_run_id, trial_index=trial_index
+            )
+            single_payload = build_sut_request_payload(
+                case["input_json"],
+                sut_http=sut_http,
+                sut_sse=sut_sse,
+                case_key=key,
+                session_id=scoped_sid,
+            )
             try:
                 actual, tools, contexts, trace_id, err, latency, tel = _invoke_http_sut(
                     sut_url,
@@ -407,6 +427,7 @@ def _ensure_sut_observation(
                     allow_remote=allow_remote,
                     sut_protocol=sut_protocol,
                     sut_sse=sut_sse,
+                    sut_http=sut_http,
                 )
             except ValueError as exc:
                 actual, tools, contexts, trace_id = None, None, None, None
@@ -487,6 +508,7 @@ def _populate_sut_observations(
     trial_index: int = 1,
     sut_protocol: str = "auto",
     sut_sse: Mapping[str, Any] | None = None,
+    sut_http: Mapping[str, Any] | None = None,
 ) -> None:
     missing = [c for c in cases if str(c["case_key"]) not in sut_observations]
     if not missing:
@@ -504,6 +526,7 @@ def _populate_sut_observations(
                 trial_index=trial_index,
                 sut_protocol=sut_protocol,
                 sut_sse=sut_sse,
+                sut_http=sut_http,
             )
         return
     from concurrent.futures import ThreadPoolExecutor
@@ -520,6 +543,7 @@ def _populate_sut_observations(
             trial_index=trial_index,
             sut_protocol=sut_protocol,
             sut_sse=sut_sse,
+            sut_http=sut_http,
         )
         return str(case_item["case_key"]), obs
 

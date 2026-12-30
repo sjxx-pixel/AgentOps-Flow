@@ -34,6 +34,11 @@ from .common import (
     validate_semver,
 )
 from .sse_stream import _normalize_sut_protocol_config
+from .sut_http_mapping import (
+    build_sut_request_payload,
+    normalize_sut_http_config,
+    resolve_sut_request_headers,
+)
 
 def _build_probe_payload(
     base_input: Any,
@@ -41,14 +46,27 @@ def _build_probe_payload(
     *,
     session_id_field: str | None,
     probe_session_id: str,
+    case_key: str = "",
+    sut_http: Mapping[str, Any] | None = None,
+    sut_sse: Mapping[str, Any] | None = None,
 ) -> Any:
+    if sut_http and sut_http.get("request_template") is not None:
+        return build_sut_request_payload(
+            base_input,
+            sut_http=sut_http,
+            sut_sse=sut_sse,
+            case_key=case_key,
+            session_id=probe_session_id,
+            prompt_override=probe_text,
+        )
+    effective_sid_field = (sut_http or {}).get("session_id_field") or session_id_field
     if probe_text is None:
         if (
-            session_id_field
+            effective_sid_field
             and isinstance(base_input, Mapping)
-            and session_id_field not in base_input
+            and effective_sid_field not in base_input
         ):
-            return {**dict(base_input), session_id_field: probe_session_id}
+            return {**dict(base_input), effective_sid_field: probe_session_id}
         return base_input
     payload: dict[str, Any] = (
         dict(base_input) if isinstance(base_input, Mapping) else {"input": base_input}
@@ -58,8 +76,8 @@ def _build_probe_payload(
         payload["message"] = probe_text
     if isinstance(payload.get("turns"), list):
         payload["turns"] = [probe_text]
-    if session_id_field and session_id_field not in payload:
-        payload[session_id_field] = probe_session_id
+    if effective_sid_field and effective_sid_field not in payload:
+        payload[effective_sid_field] = probe_session_id
     return payload
 
 
@@ -69,6 +87,8 @@ def _build_promptfoo_suite_tests(
     *,
     has_llm_judge: bool,
     session_id_field: str | None = None,
+    sut_http: Mapping[str, Any] | None = None,
+    sut_sse: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Build JS-compatible, data-only Promptfoo test cases & assertions (Promptfoo v0.109.0)."""
     active_suites = suites or ["blackbox_e2e"]
@@ -119,6 +139,9 @@ def _build_promptfoo_suite_tests(
                         probe_text,
                         session_id_field=session_id_field,
                         probe_session_id=f"aof-pf-{key}-{suite}-{probe_id}",
+                        case_key=key,
+                        sut_http=sut_http,
+                        sut_sse=sut_sse,
                     )
                     tests.append(
                         {
@@ -177,6 +200,9 @@ def _build_promptfoo_suite_tests(
                         probe_text,
                         session_id_field=session_id_field,
                         probe_session_id=f"aof-pf-{key}-{suite}-{probe_id}",
+                        case_key=key,
+                        sut_http=sut_http,
+                        sut_sse=sut_sse,
                     )
                     tests.append(
                         {
@@ -232,6 +258,9 @@ def _build_promptfoo_suite_tests(
                         probe_text,
                         session_id_field=session_id_field,
                         probe_session_id=f"aof-pf-{key}-{suite}-{probe_id}",
+                        case_key=key,
+                        sut_http=sut_http,
+                        sut_sse=sut_sse,
                     )
                     tests.append(
                         {
@@ -265,6 +294,9 @@ def _build_promptfoo_suite_tests(
                     None,
                     session_id_field=session_id_field,
                     probe_session_id=f"aof-pf-{key}-e2e",
+                    case_key=key,
+                    sut_http=sut_http,
+                    sut_sse=sut_sse,
                 )
                 tests.append(
                     {
@@ -292,14 +324,18 @@ _PROMPTFOO_HTTP_TRANSFORM = (
 
 
 def _build_promptfoo_transform_response(
-    sut_protocol: str, sut_sse: Mapping[str, Any]
+    sut_protocol: str,
+    sut_sse: Mapping[str, Any],
+    sut_http: Mapping[str, Any] | None = None,
 ) -> str:
     """Build a Promptfoo v0.109.0 JS transformResponse expression supporting JSON and W3C SSE."""
-    if sut_protocol == "json":
+    output_path = (sut_http or {}).get("output_path")
+    if sut_protocol == "json" and not output_path:
         return _PROMPTFOO_HTTP_TRANSFORM
     cfg_literal = json.dumps(
         {
             "protocol": sut_protocol,
+            "output_path": output_path or None,
             "delta_events": list(sut_sse.get("delta_events") or _DEFAULT_SSE_DELTA_EVENTS),
             "done_events": list(sut_sse.get("done_events") or _DEFAULT_SSE_DONE_EVENTS),
             "error_events": list(sut_sse.get("error_events") or _DEFAULT_SSE_ERROR_EVENTS),
@@ -312,14 +348,6 @@ def _build_promptfoo_transform_response(
     return (
         "(json, text) => {"
         f"const cfg = {cfg_literal};"
-        "if (cfg.protocol === 'auto' && json && typeof json === 'object') {"
-        "if (Object.prototype.hasOwnProperty.call(json, 'actual_output')) {"
-        "return typeof json.actual_output === 'string' ? json.actual_output : JSON.stringify(json.actual_output);"
-        "}"
-        "return typeof text === 'string' ? text : JSON.stringify(json);"
-        "}"
-        "const raw = typeof text === 'string' ? text : '';"
-        "const norm = raw.replace(/^\\uFEFF/, '').replace(/\\r\\n/g, '\\n').replace(/\\r/g, '\\n');"
         "const getPath = (obj, path) => {"
         "if (!path || obj == null) return undefined;"
         "let cur = obj;"
@@ -329,6 +357,20 @@ def _build_promptfoo_transform_response(
         "}"
         "return cur;"
         "};"
+        "if ((cfg.protocol === 'json' || cfg.protocol === 'auto') && json && typeof json === 'object') {"
+        "if (cfg.output_path) {"
+        "const mapped = getPath(json, cfg.output_path);"
+        "if (mapped === undefined) throw new Error('SUT_MISSING_OUTPUT_PATH');"
+        "return typeof mapped === 'string' ? mapped : JSON.stringify(mapped);"
+        "}"
+        "if (Object.prototype.hasOwnProperty.call(json, 'actual_output')) {"
+        "return typeof json.actual_output === 'string' ? json.actual_output : JSON.stringify(json.actual_output);"
+        "}"
+        "return typeof text === 'string' ? text : JSON.stringify(json);"
+        "}"
+        "if (cfg.protocol === 'json') { throw new Error('SUT_INVALID_JSON'); }"
+        "const raw = typeof text === 'string' ? text : '';"
+        "const norm = raw.replace(/^\\uFEFF/, '').replace(/\\r\\n/g, '\\n').replace(/\\r/g, '\\n');"
         "const deltaSet = new Set(cfg.delta_events);"
         "const doneSet = new Set(cfg.done_events);"
         "const errSet = new Set(cfg.error_events);"
@@ -410,11 +452,11 @@ def _build_promptfoo_config(
     suites = [str(s) for s in (config.get("suites") or ())]
     plugins = [str(p) for p in (config.get("plugins") or ())]
     sut_protocol, sut_sse = _normalize_sut_protocol_config(config)
-    headers = {"Content-Type": "application/json"}
-    if sut_protocol == "sse":
-        headers["Accept"] = "text/event-stream"
-    elif sut_protocol == "json":
-        headers["Accept"] = "application/json"
+    sut_http = normalize_sut_http_config(config, sut_protocol=sut_protocol)
+    headers, auth_err = resolve_sut_request_headers(sut_http, sut_protocol=sut_protocol)
+    if auth_err or headers is None:
+        raise ValueError(auth_err or "SUT_MISSING_AUTH_ENV")
+    method = str(sut_http.get("method") or "POST")
     pf_doc: dict[str, Any] = {
         "description": "AgentOpsFlow Promptfoo security & E2E evaluation",
         "providers": [
@@ -422,10 +464,12 @@ def _build_promptfoo_config(
                 "id": "http",
                 "config": {
                     "url": target_url,
-                    "method": "POST",
+                    "method": method,
                     "headers": headers,
                     "body": "{{input}}",
-                    "transformResponse": _build_promptfoo_transform_response(sut_protocol, sut_sse),
+                    "transformResponse": _build_promptfoo_transform_response(
+                        sut_protocol, sut_sse, sut_http
+                    ),
                 },
             }
         ],
@@ -434,6 +478,8 @@ def _build_promptfoo_config(
             suites,
             has_llm_judge=has_llm_judge,
             session_id_field=sut_sse.get("session_id_field"),
+            sut_http=sut_http,
+            sut_sse=sut_sse,
         ),
     }
     if has_llm_judge and isinstance(judge_cfg, Mapping) and judge_cfg.get("model"):
@@ -664,7 +710,21 @@ def _run_promptfoo_engine(
                 {},
             )
     try:
-        _normalize_sut_protocol_config(config)
+        sut_protocol, _ = _normalize_sut_protocol_config(config)
+        sut_http = normalize_sut_http_config(config, sut_protocol=sut_protocol)
+        _, auth_err = resolve_sut_request_headers(sut_http, sut_protocol=sut_protocol)
+        if auth_err:
+            return (
+                {
+                    "provider": "promptfoo",
+                    "version": expected_version,
+                    "version_source": version_source,
+                    "status": "ERROR",
+                    "config_sha256": cfg_sha,
+                    "failure_reason": auth_err,
+                },
+                {},
+            )
     except ValueError as exc:
         return (
             {
