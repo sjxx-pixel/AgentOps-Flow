@@ -25,6 +25,58 @@ jobs:
       - name: Lint backend
         if: ${{ !cancelled() }}
         run: python -m ruff check .
+  postgres-migrations:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: aof
+          POSTGRES_PASSWORD: aof_ci_password
+          POSTGRES_DB: agentopsflow_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U aof -d agentopsflow_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install . "psycopg[binary]"
+      - name: Verify Alembic 0001..head upgrade/downgrade and ORM parity on live PostgreSQL 16
+        run: |
+          export DATABASE_URL="postgresql+psycopg://aof:aof_ci_password@127.0.0.1:5432/agentopsflow_ci"
+          python -m alembic upgrade head
+          python -m alembic downgrade base
+          python -m alembic upgrade head
+          python - <<'PY'
+          import os
+          import sqlalchemy as sa
+          from alembic.autogenerate import compare_metadata
+          from alembic.migration import MigrationContext
+          import app.models  # noqa: F401
+          from app.models.base import Base
+
+          engine = sa.create_engine(os.environ["DATABASE_URL"])
+          try:
+              with engine.connect() as conn:
+                  diffs = compare_metadata(MigrationContext.configure(conn), Base.metadata)
+                  assert diffs == [], f"PostgreSQL metadata drift: {diffs!r}"
+                  tables = set(sa.inspect(conn).get_table_names())
+                  assert len(Base.metadata.tables) == 44
+                  assert set(Base.metadata.tables).issubset(tables)
+          finally:
+              engine.dispose()
+          PY
   demo:
     runs-on: ubuntu-latest
     steps:
@@ -69,6 +121,8 @@ jobs:
               if branch == "main":
                   assert set(results.values()) == {"PASS"}
           PY
+      - name: Run live W3C SSE SUT + GateEngine contract check
+        run: python scripts/ci_sse_gate_contract.py
   frontend:
     runs-on: ubuntu-latest
     defaults:
