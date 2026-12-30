@@ -5,14 +5,14 @@
 **English** · [简体中文](README.zh-CN.md)
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.9.0-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.9.1-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20Desktop%20%7C%20Docker-informational.svg)](#quick-start)
 
 **Local-first AI Agent regression gate, deterministic evaluation, and controlled delivery workbench.**
 Runs offline with zero GPU and zero paid LLM APIs — available as a zero-port **Windows Desktop App** or **Docker Compose**.
 
-> **[Download AgentOpsFlow `v0.9.0` for Windows (GitHub Releases)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
-> Install the NSIS (`AgentOpsFlow_0.9.0_x64-setup.exe`) or MSI package. Manage local services immediately with **zero TCP ports exposed**, and toggle the isolated Docker CI/Eval engine on demand.
+> **[Download AgentOpsFlow `v0.9.1` for Windows (GitHub Releases)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
+> Install the cloud-built NSIS (`AgentOpsFlow_0.9.1_x64-setup.exe`) or MSI package (attested with SLSA Build Provenance & `SHA256SUMS.txt`). Manage local services immediately with **zero TCP ports exposed**, and toggle the isolated Docker CI/Eval engine on demand.
 
 </div>
 
@@ -41,7 +41,7 @@ AgentOpsFlow focuses on three tightly integrated core guarantees — built for p
 
 | Core Pillar | What It Does |
 | --- | --- |
-| **1. Deterministic & Composable OSS AI Evaluation** | Combine built-in zero-LLM **Deterministic** assertions & flexible agent trajectory metrics (`ToolSelectionAccuracy`, `ToolArgumentAccuracy`, `TrajectoryEfficiency`, `ToolRecoveryRate`) with pinned or `X.Y.Z`-overridable **DeepEval** (evidence-anchored `BinaryRubricPassRate`, `AuthoritativeSemanticCorrectness`, `MultiTurnConsistency`, local Ollama / OpenAI-compatible Judges) and **Promptfoo** (black-box HTTP E2E & red-team security suites). Supports SHA-256 immutable datasets, stateful multi-turn loops, and **native W3C SSE (`text/event-stream`) streaming SUT adaptation** with real `ttft_ms`, token, cost, and latency telemetry. |
+| **1. Deterministic & Composable OSS AI Evaluation** | Combine built-in zero-LLM **Deterministic** assertions & flexible agent trajectory metrics (`ToolSelectionAccuracy`, `ToolArgumentAccuracy`, `TrajectoryEfficiency`, `ToolRecoveryRate`) with pinned or `X.Y.Z`-overridable **DeepEval** (evidence-anchored `BinaryRubricPassRate`, `AuthoritativeSemanticCorrectness`, `MultiTurnConsistency`, local Ollama / OpenAI-compatible Judges) and **Promptfoo** (black-box HTTP E2E & red-team security suites). Supports SHA-256 immutable datasets, stateful multi-turn loops, **zero-code HTTP SUT request/response mapping (`sut_http` presets for OpenAI, LangServe, Dify & custom REST APIs)**, and **native W3C SSE (`text/event-stream`) streaming SUT adaptation** with real `ttft_ms`, token, cost, and latency telemetry. |
 | **2. 5-State Fail-Closed Quality Gate & Lineage** | Pure, deterministic policy evaluation across `PASS` / `FAIL` / `WARNING` / `SKIPPED` / `ERROR` combining unit tests, AI metrics, and baseline deltas. Missing reports, crashed evaluators, schema/version drift, or egress blocks fail closed as `ERROR`. Preserves full `commit / snapshot ↔ dataset version ↔ eval run ↔ gate verdict ↔ release` lineage with side-by-side run comparison and audited human waivers. |
 | **3. Private-First Controlled Delivery & Rollback** | Run full CI/CD from **self-hosted Git** (GitLab, Gitea/Forgejo, Codeup, LAN bare repos with SSRF allowlists, custom CA bundles, and SSH keys) or **zero-Git immutable local source snapshots**. Deploy via `compose_guard`-validated Docker Compose or verified SSH with per-environment `compose_options` (`PROTECTED` `@sha256` locks), fail-closed pre-deploy schema migrations & real backups (SQLite WAL / `pg_dump` / `mysqldump`), and volume-preserving automatic rollback. |
 
@@ -87,10 +87,15 @@ For engineers and reviewers evaluating the codebase directly, see **[Architectur
 
 ### Option A: Windows Desktop App (Zero-Port Installer)
 
-1. **Download:** Grab `AgentOpsFlow_0.9.0_x64-setup.exe` (NSIS, recommended) or `AgentOpsFlow_0.9.0_x64_en-US.msi` from **[GitHub Releases (`v0.9.0`)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**.
-2. **Launch:** Open **AgentOpsFlow** (communicates over a private owner-only Named Pipe with **zero TCP ports exposed**).
-3. **Discover Local Projects:** Authorize a workspace folder under **Settings → Local Hosts** to manage local services, virtualenvs, ports, and logs immediately.
-4. **Toggle CI Engine On Demand:** Click **Start CI Engine** in the top bar whenever you want isolated Docker CI, AI evaluation, or 1-click local snapshot pipelines.
+1. **Download:** Grab `AgentOpsFlow_0.9.1_x64-setup.exe` (NSIS, recommended) or `AgentOpsFlow_0.9.1_x64_en-US.msi` alongside `SHA256SUMS.txt` from **[GitHub Releases (`v0.9.1`)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**.
+2. **Verify Build Provenance & Checksum (Optional):** Every Windows installer is built on an ephemeral GitHub-hosted runner from a tag on the protected `main` branch (bundling the Tauri shell + unified `aof-sidecar` for `backend`, `aof-hostd`, and `mcp`) and signed with GitHub SLSA Build Provenance:
+   ```powershell
+   gh attestation verify AgentOpsFlow_0.9.1_x64-setup.exe -R sjxx-pixel/AgentOps-Flow
+   ```
+   *(Note: SLSA build provenance cryptographically proves clean GitHub Actions origin from an exact commit, but it is **not** an Authenticode code-signing certificate — Windows SmartScreen will still display an "Unknown Publisher" prompt until Authenticode signing via SignPath or Azure Trusted Signing is attached.)*
+3. **Launch:** Open **AgentOpsFlow** (communicates over a private owner-only Named Pipe with **zero TCP ports exposed**).
+4. **Discover Local Projects:** Authorize a workspace folder under **Settings → Local Hosts** to manage local services, virtualenvs, ports, and logs immediately.
+5. **Toggle CI Engine On Demand:** Click **Start CI Engine** in the top bar whenever you want isolated Docker CI, AI evaluation, or 1-click local snapshot pipelines.
 
 ### Option B: Docker Compose (Self-Hosted / Linux / Windows)
 
@@ -147,13 +152,13 @@ flowchart LR
 
 ---
 
-## Latest Release (`v0.9.0` — Pre-1.0 Developer Edition)
+## Latest Release (`v0.9.1` — Pre-1.0 Developer Edition)
 
-- **Pre-1.0 Maturity Realignment & Code-Health Hardening (`v0.9.0`):** Realigned version numbering from earlier `1.x` labels to `0.9.0` to honestly reflect pre-1.0 maturity while external blind QA and broader third-party dogfooding continue; decomposed all large modules across Python, Vue/TS, and Rust to enforce a zero-exemption `<= 1,500 lines` / `<= 90 KiB` and zero-duplicate-script CI guard (`scripts/check_code_health.py`), and hardened CI determinism.
-- **Tier 1 & Tier 2 AI Evaluation & Native W3C SSE SUT Protocol:** Evidence-anchored `BinaryRubricPassRate` (`strict_mode=True`), DeepEval GEval (`AuthoritativeSemanticCorrectness`, `MultiTurnConsistency`) with local Ollama / OpenAI-compatible Judges, stateful multi-turn HTTP & native W3C SSE (`sut_protocol` & `sut_sse`) streaming SUT execution (`ttft_ms`, token, cost, latency gating), Promptfoo v0.109.0 E2E/red-team suites, and zero-LLM agent trajectory metrics.
-- **Local Docker Dependency Auto-Start & 3-Layer CD Persistence:** Automatic recognition & pre-start for 50+ middleware containers, First-Deploy Compose Customizer, per-environment `compose_options` (`PROTECTED` `@sha256` locks), fail-closed pre-deploy schema migrations with WAL/`pg_dump`/`mysqldump` backups, and `DataBootstrapJob`.
+- **28-Repo Public OSS Agent Skeleton Regression Corpus & Zero-False-Blocked Onboarding (`v0.9.1`):** Added a static regression corpus built from **28 public GitHub open-source Agent repositories** (`Dify`, `RAGFlow`, `LiteLLM`, `AutoGen`, `OpenHands`, `LobeChat`, `Flowise`, `AnythingLLM`, `PydanticAI`, `OpenAI Agents`, `DSPy`, `Agno`, `Mastra`, `Smolagents`, `Haystack`, `Chainlit`, etc.), eliminating monorepo shallow-manifest eviction, `pdm`/`bun`/`conda`/`setup.py` detection blind spots, subdirectory `compose_guard` path false blocks, and false-positive `env_bundle` / prebuilt-image `Dockerfile` `BLOCKED` checks.
+- **Zero-Code HTTP SUT Request/Response Mapping Escape Hatch (`sut_http`):** Connect existing third-party Agent APIs (`openai_chat`, `langserve_invoke`, `dify_chat`, or `custom` `POST`/`PUT` templates with `AOF_SUT_*` auth header injection, multi-turn `conversation_id`/`thread_id` chaining, and OpenAI `function.arguments` / LangGraph `args` tool-call normalization) to Deterministic, DeepEval, and Promptfoo quality gates with **zero code changes** to the target Agent.
+- **Cloud-Built Windows Installers & SLSA Build Provenance ([`release-windows.yml`](.github/workflows/release-windows.yml)):** Automated GitHub Actions Windows packaging gated strictly to tags on the protected `main` branch, bundling the unified `aof-sidecar` (`backend` + `aof-hostd` + `mcp`), publishing `SHA256SUMS.txt`, and generating `gh attestation verify`-verifiable SLSA Build Provenance.
 
-For full version history and the `0.9.0` realignment notes, see [`CHANGELOG.md`](CHANGELOG.md).
+For full version history and the `0.9.x` pre-1.0 realignment notes, see [`CHANGELOG.md`](CHANGELOG.md).
 
 ---
 
@@ -169,7 +174,7 @@ No. Run full CI/CD and evaluation using **1-click Local Source Snapshots** (auto
 No. Langfuse is completely optional and disabled by default (pure HTTP to your existing server), and Developer Edition uses zero Redis or Celery containers.
 
 **4. What is the status of Team (`v2.0`) and Enterprise (`v3.0`) editions?**
-`v0.9.0` delivers the open-source **Developer Edition** (pre-1.0 baseline). **Team Edition (`v2.0`)** (PostgreSQL, Redis, S3/MinIO, multi-user RBAC) and **Enterprise Edition (`v3.0`)** (OIDC/SAML, Vault/KMS, Kubernetes ephemeral workers, HA) are **planned on the roadmap** and not yet implemented. See [Deployment Editions](docs/product/deployment-editions.md) and [Roadmap](docs/product/roadmap.md).
+`v0.9.1` delivers the open-source **Developer Edition** (pre-1.0 baseline). **Team Edition (`v2.0`)** (PostgreSQL, Redis, S3/MinIO, multi-user RBAC) and **Enterprise Edition (`v3.0`)** (OIDC/SAML, Vault/KMS, Kubernetes ephemeral workers, HA) are **planned on the roadmap** and not yet implemented. See [Deployment Editions](docs/product/deployment-editions.md) and [Roadmap](docs/product/roadmap.md).
 
 ---
 

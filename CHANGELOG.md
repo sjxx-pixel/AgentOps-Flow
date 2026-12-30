@@ -2,6 +2,33 @@
 
 All notable user-facing changes to **AgentOpsFlow (Developer Edition)** are documented in this file.
 
+## 0.9.1
+
+### 28-Repo Public OSS Agent Skeleton Regression Corpus & Onboarding Blind-Spot Fixes
+
+- **28-Repo Public GitHub OSS Agent Skeleton Corpus (`backend/tests/fixtures/oss_agent_skeletons/public_oss_agents.json` & `backend/tests/test_oss_agent_skeleton_corpus.py`):**
+  - Harvested sanitized directory/manifest skeletons exclusively from **28 real public GitHub open-source Agent repositories** (`langgenius/dify`, `infiniflow/ragflow`, `BerriAI/litellm`, `microsoft/autogen`, `langchain-ai/open-agent-platform`, `langchain-ai/chat-langchain`, `langchain-ai/local-deep-researcher`, `langchain-ai/react-agent`, `run-llama/chat-llamaindex`, `wassim249/fastapi-langgraph-agent-production-ready-template`, `pydantic/pydantic-ai`, `openai/openai-agents-python`, `stanfordnlp/dspy`, `agno-agi/agno`, `mem0ai/mem0`, `Significant-Gravitas/AutoGPT`, `All-Hands-AI/OpenHands`, `Mintplex-Labs/anything-llm`, `FlowiseAI/Flowise`, `lobehub/lobe-chat`, `vercel/ai-chatbot`, `mastra-ai/mastra`, `JoshuaC215/agent-service-toolkit`, `qdrant/mcp-server-qdrant`, `modelcontextprotocol/servers`, `huggingface/smolagents`, `deepset-ai/haystack`, `chainlit/chainlit`) to verify bounded file collection, stack detection, Jenkinsfile generation, onboarding readiness, and `aof-hostd` service discovery continuously in CI.
+- **Monorepo, Multi-Package-Manager & False-Positive `BLOCKED` Fixes:**
+  - **Shallow-first manifest prioritization (`backend/app/adapters/git/files.py`):** Ordered `tier0` manifests by `(path.count("/"), path)` and raised manifest scan depth to `<= 4` so deep `apps/*`/`packages/*` manifests never evict root `package.json`, `pnpm-lock.yaml`, `pyproject.toml`, or `docker-compose.yml` under `MAX_FILES = 64`; added `pdm.lock`, `Pipfile.lock`, `bun.lock`, and `bun.lockb` to `NAME_ONLY_MANIFESTS`.
+  - **Expanded package manager & framework detection (`backend/app/adapters/detector/__init__.py`, `backend/app/adapters/generator/__init__.py`):** Added `pdm`, `bun`, `conda`, `setup.py`/`setup.cfg`, and `*.dockerfile` support; fixed `package.json` `"packageManager": "bun@..."` classification; added monorepo Python subdirectory resolution and lockfile-optional `uv sync` fallback in generated `Jenkinsfile`s; expanded Agent framework detection (`PydanticAI`, `OpenAI Agents`, `CrewAI`, `AutoGen`, `DSPy`, `Agno`, `Smolagents`, `Haystack`, `Semantic Kernel`, `MCP`, `Mem0`, `LiteLLM`, `Next.js`, `Nuxt`, `Hono`, `NestJS`, `Vercel AI SDK`, `LangChain.js`, `LangGraph.js`, `Mastra`).
+  - **Eliminated false-positive readiness & Compose `BLOCKED` checks (`backend/app/adapters/deploy/compose_guard.py`, `backend/app/project_readiness/`):** Added `compose_relpath` root-relative mount jailing so subdirectory Compose files (e.g. `containers/dev/compose.yml` mounting `../../:/app`) validate cleanly; excluded empty-default `${VAR:-}`, non-secret config parameters (`MAX_TOKENS`, `BYPASS_*`), and blank optional `.env.example` integrations (`LANGFUSE_*`, `SENTRY_DSN`) from mandatory `BLOCKED` secrets; treated prebuilt-image-only `REPO_COMPOSE` stacks (`image:` without `build:`) as `PASS` on `dockerfile` readiness.
+  - **Monorepo & package-boundary discovery (`hostd/aof_hostd/project_discovery/`):** Added depth-2 `apps/*`/`packages/*`/`services/*` workspace discovery and `docker/`/`containers/` Compose recognition while preventing internal submodules of a single Python package (`__init__.py` in `dname != "src"`) or `examples`/`evals`/`benchmarks`/`tutorials` directories from splitting into spurious services.
+
+### Zero-Code HTTP SUT Request/Response Mapping Escape Hatch (`sut_http`)
+
+- **Declarative Zero-Code `sut_http` Mapping (`backend/app/adapters/eval/sut_protocol.py`, `infrastructure/jenkins/agent-untrusted/aof_eval/sut_http_mapping.py`):**
+  - Added Fail-Closed `sut_http` configuration across `deterministic`, `deepeval`, and `promptfoo` engines (`preset` in `passthrough` / `openai_chat` / `langserve_invoke` / `dify_chat` / `custom`, `method` `POST`/`PUT`, static non-secret `headers`, strictly scoped `auth_env` matching `^AOF_SUT_[A-Z0-9_]{1,48}$` with `auth_header`/`auth_scheme`, bounded `request_template` with `{{prompt}}` / `{{messages}}` / `{{history}}` / `{{session_id}}` / `{{server_session_id}}` / `{{input_json}}` / `{{input.field:-default}}` placeholders, and dot-path extractors `input_prompt_path`, `output_path`, `contexts_path`, `context_text_field`, `tools_path`, `usage_path`, `trace_id_path`, `session_id_field`, `response_session_id_path`).
+  - Added server-assigned multi-turn session chaining (`response_session_id_path`, including Dify's empty-on-turn-1 `conversation_id` lifecycle) and automatic normalization of OpenAI `function.arguments` (JSON string or object) and LangChain/LangGraph `args` / `tool_input` tool-call payloads in `_normalize_tool_calls`.
+  - Added `SutMappingEditor.vue` (`frontend/src/sutMapping.ts`, `Pipeline.vue`) for configuring presets, custom templates, auth env names, and response dot-paths directly in the Pipeline Designer.
+
+### Automated Cloud Windows Installer Build & SLSA Build Provenance
+
+- **Protected-Branch GitHub Actions Release Pipeline (`.github/workflows/release-windows.yml` & `backend/tests/test_release_workflow_contract.py`):**
+  - Automated clean-environment Windows installer builds on `windows-latest` triggered by SemVer tags (`v*`), failing closed unless the tagged commit is an ancestor of `origin/main`, `main` is verified `protected: true` via GitHub API, and all 7 workspace manifests share the exact tag version.
+  - Bundles and smoke-tests the unified Python sidecar (`aof-sidecar.exe`: `backend` + `aof-hostd` + `mcp`) and `ci-stack/jenkins` templates in the same workflow before running `tauri build`, publishes `SHA256SUMS.txt` alongside `AgentOpsFlow_0.9.1_x64-setup.exe` and `AgentOpsFlow_0.9.1_x64_en-US.msi`, generates Sigstore SLSA Build Provenance attestations via `actions/attest-build-provenance@v4` (`gh attestation verify`), and documents the distinction between SLSA provenance and Windows SmartScreen Authenticode signing in `README.md`, `README.zh-CN.md`, and Release notes.
+
+---
+
 ## 0.9.0
 
 ### Version Realignment to Pre-1.0 (`0.9.0`)

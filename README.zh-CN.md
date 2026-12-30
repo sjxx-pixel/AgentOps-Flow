@@ -5,14 +5,14 @@
 [English](README.md) · **简体中文**
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.9.0-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.9.1-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20Desktop%20%7C%20Docker-informational.svg)](#快速开始)
 
 **开源、本地优先的 AI Agent 回归质量门禁、确定性评估与受控交付工作台。**
 无需 GPU 或付费大模型 API 即可本地离线运行，提供零端口 **Windows 桌面端安装包** 与 **Docker Compose** 两种形态。
 
-> **[前往 GitHub Releases 下载 Windows 桌面端（`v0.9.0`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
-> 提供 NSIS（`AgentOpsFlow_0.9.0_x64-setup.exe`）与 MSI 安装包。安装后**零本地 TCP 端口暴露**即可直接管理本地服务，需要隔离 CI/评估时界面内一键按需拉起 Docker 引擎。
+> **[前往 GitHub Releases 下载 Windows 桌面端（`v0.9.1`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
+> 提供由 GitHub Actions 官方云端构建并附带 SLSA 构建溯源签名与 `SHA256SUMS.txt` 的 NSIS（`AgentOpsFlow_0.9.1_x64-setup.exe`）与 MSI 安装包。安装后**零本地 TCP 端口暴露**即可直接管理本地服务，需要隔离 CI/评估时界面内一键按需拉起 Docker 引擎。
 
 </div>
 
@@ -41,7 +41,7 @@ AgentOpsFlow 聚焦于内网、离线与私有化场景下最核心的三项工�
 
 | 核心支柱 | 核心能力 |
 | --- | --- |
-| **1. 确定性与组合式开源 AI 评估** | 内置零 LLM 离线**确定性评估**与柔性 Agent 轨迹指标（`ToolSelectionAccuracy`、`ToolArgumentAccuracy`、`TrajectoryEfficiency`、`ToolRecoveryRate`），自由组合锁版或可覆盖版本的 **DeepEval**（证据锚定 `BinaryRubricPassRate`、`AuthoritativeSemanticCorrectness`、`MultiTurnConsistency`，原生支持本地 Ollama / OpenAI 兼容裁判模型）与 **Promptfoo**（黑盒 HTTP 端到端与红队安全套件）。支持 SHA-256 不可变数据集、有状态多轮对话与**原生 W3C SSE（`text/event-stream`）流式 SUT 协议适配**，采集真实 `ttft_ms` 与 Token/成本/延迟指标。 |
+| **1. 确定性与组合式开源 AI 评估** | 内置零 LLM 离线**确定性评估**与柔性 Agent 轨迹指标（`ToolSelectionAccuracy`、`ToolArgumentAccuracy`、`TrajectoryEfficiency`、`ToolRecoveryRate`），自由组合锁版或可覆盖版本的 **DeepEval**（证据锚定 `BinaryRubricPassRate`、`AuthoritativeSemanticCorrectness`、`MultiTurnConsistency`，原生支持本地 Ollama / OpenAI 兼容裁判模型）与 **Promptfoo**（黑盒 HTTP 端到端与红队安全套件）。支持 SHA-256 不可变数据集、有状态多轮对话、**零改代码 HTTP SUT 请求/响应映射逃生舱（`sut_http`，内置 OpenAI / LangServe / Dify 预设与自定义 REST 模板）**及**原生 W3C SSE（`text/event-stream`）流式 SUT 协议适配**，采集真实 `ttft_ms` 与 Token/成本/延迟指标。 |
 | **2. 五态 Fail-Closed 质量门禁与全链路血缘** | 纯确定性、无副作用的策略引擎，严格区分 `PASS` / `FAIL` / `WARNING` / `SKIPPED` / `ERROR`，统一编排单元测试、AI 指标与基线退化规则；报告缺失、评估器崩溃、版本漂移或出境拦截自动 Fail-Closed 判 `ERROR` 阻断发版。完整记录 `commit / 快照 ↔ 数据集版本 ↔ 评估运行 ↔ 门禁裁决 ↔ 发布` 双向血缘，支持并排对比与可审计人工豁免。 |
 | **3. 私有优先的受控交付与保卷回滚** | 支持自建内网 **GitLab / Gitea / Codeup / 局域网裸仓**（工作区内网白名单、自定义 CA 证书、独立 SSH 密钥与 Webhook），也支持**零 Git 服务器的一键本地源码快照**（自动排除 `.env` 与密钥）。通过 `compose_guard` 校验本机/SSH 多容器部署、按环境定制 `compose_options`（`PROTECTED` 强制 `@sha256` 锁定），执行流量切换前失败闭环 Schema 迁移与真实备份（SQLite WAL / `pg_dump` / `mysqldump`），并支持保卷自动回滚。 |
 
@@ -87,10 +87,15 @@ AgentOpsFlow 聚焦于内网、离线与私有化场景下最核心的三项工�
 
 ### 方式一：Windows 桌面端（零端口安装包，推荐）
 
-1. **下载安装包：** 前往 **[GitHub Releases（`v0.9.0`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)** 下载 `AgentOpsFlow_0.9.0_x64-setup.exe`（NSIS，推荐）或 `AgentOpsFlow_0.9.0_x64_en-US.msi`。
-2. **安装并启动：** 打开 **AgentOpsFlow**，通过当前用户独占的本机 Named Pipe 通信（**零本地 TCP 端口暴露**），支持最小化至系统托盘。
-3. **授权本地工作目录：** 在 **设置 → 本地宿主** 选择项目目录，即可管理本地服务、虚拟环境、端口冲突与脱敏日志。
-4. **按需开启 CI 引擎：** 点击顶部栏 **启动 CI 引擎** 开关，按需拉起隔离 Docker CI/评估执行栈。
+1. **下载安装包：** 前往 **[GitHub Releases（`v0.9.1`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)** 下载 `AgentOpsFlow_0.9.1_x64-setup.exe`（NSIS，推荐）或 `AgentOpsFlow_0.9.1_x64_en-US.msi` 及同目录 `SHA256SUMS.txt`。
+2. **校验云端构建溯源与 SHA-256（可选）：** 所有桌面安装包均仅由受保护 `main` 分支上的版本 Tag 触发 GitHub 官方干净云端环境自动构建（同一流水线完整打包 Tauri 外壳与包含 `backend` + `aof-hostd` + `mcp` 的统一伴随进程），并生成 SLSA 构建溯源证明：
+   ```powershell
+   gh attestation verify AgentOpsFlow_0.9.1_x64-setup.exe -R sjxx-pixel/AgentOps-Flow
+   ```
+   *（安全说明：SLSA 构建溯源证明可密码学验证该二进制确实由 GitHub Actions 从公开源码某个精确 Commit 编译生成，但它**不等于 Windows Authenticode 代码签名证书**——在接入 SignPath 或 Azure Trusted Signing 证书前，首次运行仍会出现 Windows SmartScreen 的“未知发布者”提示，建议先执行 `gh attestation verify` 校验无误后再运行。）*
+3. **安装并启动：** 打开 **AgentOpsFlow**，通过当前用户独占的本机 Named Pipe 通信（**零本地 TCP 端口暴露**），支持最小化至系统托盘。
+4. **授权本地工作目录：** 在 **设置 → 本地宿主** 选择项目目录，即可管理本地服务、虚拟环境、端口冲突与脱敏日志。
+5. **按需开启 CI 引擎：** 点击顶部栏 **启动 CI 引擎** 开关，按需拉起隔离 Docker CI/评估执行栈。
 
 ### 方式二：Docker Compose（自托管 / Linux / Windows）
 
@@ -147,13 +152,13 @@ flowchart LR
 
 ---
 
-## 最新版本亮点（`v0.9.0` · Pre-1.0 开发者版）
+## 最新版本亮点（`v0.9.1` · Pre-1.0 开发者版）
 
-- **版本号回归 `0.9.0` 与深模块结构收敛：** 诚实反映单机开发者版仍处于多项目实盘打磨与外部盲测前的 Pre-1.0 阶段，将版本号从早期 `1.x` 调整回 `0.9.0`；全仓拆分超大文件并在 CI 中机械化强制执行生产源码 `<= 1500 行` / `<= 90 KiB` 与零重复 Worker 脚本守卫（`scripts/check_code_health.py`），消除前端测试 WebCrypto 异步竞态与重复 Tag 触发。
-- **Tier 1 & Tier 2 AI 评估与原生 W3C SSE 流式 SUT 协议：** 证据锚定二值 Rubric（`BinaryRubricPassRate`，`strict_mode=True`）、DeepEval GEval（`AuthoritativeSemanticCorrectness`、`MultiTurnConsistency`，支持本地 Ollama / OpenAI 兼容裁判模型）、有状态多轮 HTTP 与原生 W3C SSE（`sut_protocol` & `sut_sse`）流式评估（真实 `ttft_ms`、Token、成本、延迟门禁）、Promptfoo v0.109.0 红队套件及零 LLM Agent 轨迹指标。
-- **Docker 中间件依赖自动拉起与三层 CD 数据持久化：** 识别并联动拉起 50+ 类中间件依赖容器，提供首次部署 Compose 定制器、多环境 `compose_options`（`PROTECTED` `@sha256` 锁）、流量切换前失败闭环 Schema 迁移与 WAL/`pg_dump`/`mysqldump` 备份及一次性数据初始化。
+- **28 个公开开源 Agent 骨架回归库与误判 `BLOCKED` 消除（`v0.9.1`）：** 基于 GitHub 上 **28 个真实公开开源 Agent 仓库**（`Dify`、`RAGFlow`、`LiteLLM`、`AutoGen`、`OpenHands`、`LobeChat`、`Flowise`、`AnythingLLM`、`PydanticAI`、`OpenAI Agents`、`DSPy`、`Agno`、`Mastra`、`Smolagents`、`Haystack`、`Chainlit` 等）建立纯静态回归测试集，消除大型 Monorepo 顶层清单被深层子包挤出、`pdm`/`bun`/`conda`/`setup.py` 探测盲区、子目录 Compose 挂载相对路径误判越界，以及可选空环境变量与纯预构建镜像栈被误标 `BLOCKED` 的卡点。
+- **零改代码 HTTP SUT 请求/响应映射逃生舱（`sut_http`）：** 内置 OpenAI `/v1/chat/completions`、LangServe `/invoke`、Dify `/v1/chat-messages` 预设及自定义 `POST`/`PUT` 模板（支持 `AOF_SUT_*` 鉴权头安全注入、多轮 `conversation_id`/`thread_id` 会话接力、OpenAI `function.arguments` 与 LangGraph `args` 工具调用自动归一化），让第三方现成 Agent 接口**一行代码不改**即可接入确定性、DeepEval 与 Promptfoo 门禁。
+- **受保护分支 GitHub Actions 云端自动构建与 SLSA 溯源签名（[`release-windows.yml`](.github/workflows/release-windows.yml)）：** 仅允许受保护 `main` 分支上的版本 Tag 触发官方云端打包，同一流水线完整打包 Tauri 外壳与 `aof-sidecar`（`backend` + `aof-hostd` + `mcp`），同步发布 `SHA256SUMS.txt` 与支持 `gh attestation verify` 校验的 SLSA 构建溯源证明。
 
-完整技术变更与 `0.9.0` 版本号校准说明请参阅 [`CHANGELOG.md`](CHANGELOG.md)。
+完整技术变更与 `0.9.x` Pre-1.0 版本号校准说明请参阅 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 
@@ -169,7 +174,7 @@ flowchart LR
 不需要。Langfuse 默认关闭且为纯 HTTP 对接已有服务，开发者版零 Redis、零 Celery、零额外监控容器。
 
 **4. 团队版（`v2.0`）和企业版（`v3.0`）目前可用吗？**
-当前 `v0.9.0` 交付的是开源 **开发者版**（Pre-1.0 基线）。**团队版（`v2.0`）**（PostgreSQL、Redis、S3/MinIO、多用户 RBAC）与 **企业版（`v3.0`）**（OIDC/SAML、Vault/KMS、Kubernetes 临时执行器、高可用）处于**路线图规划阶段**，尚未实现。详见 [版本形态说明](docs/product/deployment-editions.md) 与 [工程路线图](docs/product/roadmap.md)。
+当前 `v0.9.1` 交付的是开源 **开发者版**（Pre-1.0 基线）。**团队版（`v2.0`）**（PostgreSQL、Redis、S3/MinIO、多用户 RBAC）与 **企业版（`v3.0`）**（OIDC/SAML、Vault/KMS、Kubernetes 临时执行器、高可用）处于**路线图规划阶段**，尚未实现。详见 [版本形态说明](docs/product/deployment-editions.md) 与 [工程路线图](docs/product/roadmap.md)。
 
 ---
 
