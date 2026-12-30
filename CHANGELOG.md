@@ -2,7 +2,35 @@
 
 All notable user-facing changes to **AgentOpsFlow (Developer Edition)** are documented in this file.
 
-## 1.9.6
+## 0.9.0
+
+### Version Realignment to Pre-1.0 (`0.9.0`)
+
+- **Honest Pre-1.0 Maturity Versioning:** Realigned workspace packages (`backend`, `hostd`, `frontend`, `desktop`, Tauri/Cargo manifests, MCP `serverInfo`), Windows installers (`AgentOpsFlow_0.9.0_x64-setup.exe`, `AgentOpsFlow_0.9.0_x64_en-US.msi`), and public releases from earlier `1.x` labels back to **`0.9.0`**. While the single-node Developer Edition is functionally complete and dogfooded end-to-end, AgentOpsFlow remains under active real-project onboarding hardening prior to external sealed blind QA (`Wave Q3` / `V1–V6`) and broader external project diversity, so `0.x` accurately communicates pre-1.0 maturity. *(Historical `1.0.0–1.9.6` headings below are preserved verbatim for commit traceability.)*
+
+### Deep-Module Decomposition & CI Code-Health Guard
+
+- **Zero-Exemption Production File Budgets (`<= 1,500 lines` & `<= 90 KiB`):**
+  - Decomposed all oversized modules across the Execution Plane, Control Plane, Host Companion, Web Console, and Desktop runtime into cohesive submodules behind stable public interfaces:
+    - `infrastructure/jenkins/agent-untrusted/aof_eval_runner.py` (`4,593 → 298` lines) + `aof_eval/` (`common.py`, `sse_stream.py`, `sut_client.py`, `deterministic_engine.py`, `deepeval_engine.py`, `promptfoo_engine.py`, `reporting.py`);
+    - `backend/app/domains/evaluations/candidates.py` (`3,166 → 632` lines) + `candidate_templates.py`, `candidate_validation.py`, `candidate_staging.py`;
+    - `backend/app/project_readiness.py` (`2,915` lines) → package `backend/app/project_readiness/` (`__init__.py`, `models_and_scan.py`, `templates.py`, `ci_cd_checks.py`, `env_and_eval_checks.py`);
+    - `backend/app/domains/local_workspace/__init__.py` (`2,712 → 1,047` lines) + `launch_profile.py`, `compose_deps_ops.py`, `lifecycle_ops.py`;
+    - `hostd/aof_hostd/project_discovery.py` (`2,144` lines) → package `hostd/aof_hostd/project_discovery/` (`__init__.py`, `constants_and_env.py`, `directory_browser.py`, `service_inspectors.py`);
+    - `backend/app/adapters/deploy/__init__.py` (`1,898 → 439` lines) + `_worker_driver_local.py`, `_worker_driver_remote.py`;
+    - `frontend/src/components/LocalDevWorkspacePanel.vue` (`3,424 → 1,459` lines), `LocalDiscoveryDialog.vue` (`2,029 → 1,146` lines), `Deployments.vue` (`1,681 → 1,427` lines), `frontend/src/i18n.ts` (`2,079 → 34` lines + `locales/`), and `desktop/src-tauri/src/sidecar.rs` (`1,859 → 1,439` lines + `sidecar_tests.rs`).
+- **Eliminated Duplicated Worker Scripts & Enforced Mechanical CI Ceilings:**
+  - Consolidated duplicated `aof_snapshot_fetch.py` copies from `agent-trusted/` and `agent-untrusted/` into a single shared `infrastructure/jenkins/common/aof_snapshot_fetch.py` referenced by both worker `Dockerfile`s.
+  - Added `scripts/check_code_health.py` and `backend/tests/test_code_health_guard.py` (wired into GitHub Actions CI alongside `hostd/tests`) to enforce `<= 1,500 lines` and `<= 90 KiB` across 100% of production `.py`, `.ts`, `.vue`, and `.rs` files and forbid duplicate worker scripts under `infrastructure/jenkins/`.
+
+### CI Determinism & Workflow Scoping
+
+- **Eliminated Async WebCrypto Threadpool Race in Frontend Tests:** Replaced async `crypto.subtle.digest('SHA-256', ...)` in `frontend/src/sha256.ts` with a deterministic synchronous pure-TypeScript FIPS 180-4 SHA-256 implementation inside `sha256Hex`, eliminating cross-test microtask/threadpool races during `LocalDevWorkspacePanel` service confirmation tests on 2-vCPU CI runners.
+- **Scoped GitHub Actions Triggers:** Added explicit `push.branches` filtering and `concurrency` cancellation to `.github/workflows/ci.yml` so pushing a release tag alongside `main` no longer spawns duplicate CI runs on the same commit.
+
+---
+
+## 1.9.6 *(historical pre-realignment label)*
 
 ### Tier 1 & Tier 2 AI Evaluation Completeness
 

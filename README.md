@@ -5,14 +5,14 @@
 **English** · [简体中文](README.zh-CN.md)
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v1.9.6-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.9.0-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20Desktop%20%7C%20Docker-informational.svg)](#quick-start)
 
 **Local-first AI Agent regression gate, deterministic evaluation, and controlled delivery workbench.**
 Runs offline with zero GPU and zero paid LLM APIs — available as a zero-port **Windows Desktop App** or **Docker Compose**.
 
-> **[Download AgentOpsFlow `v1.9.6` for Windows (GitHub Releases)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
-> Install the NSIS (`AgentOpsFlow_1.9.6_x64-setup.exe`) or MSI package. Manage local services immediately with **zero TCP ports exposed**, and toggle the isolated Docker CI/Eval engine on demand.
+> **[Download AgentOpsFlow `v0.9.0` for Windows (GitHub Releases)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
+> Install the NSIS (`AgentOpsFlow_0.9.0_x64-setup.exe`) or MSI package. Manage local services immediately with **zero TCP ports exposed**, and toggle the isolated Docker CI/Eval engine on demand.
 
 </div>
 
@@ -87,7 +87,7 @@ For engineers and reviewers evaluating the codebase directly, see **[Architectur
 
 ### Option A: Windows Desktop App (Zero-Port Installer)
 
-1. **Download:** Grab `AgentOpsFlow_1.9.6_x64-setup.exe` (NSIS, recommended) or `AgentOpsFlow_1.9.6_x64_en-US.msi` from **[GitHub Releases (`v1.9.6`)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**.
+1. **Download:** Grab `AgentOpsFlow_0.9.0_x64-setup.exe` (NSIS, recommended) or `AgentOpsFlow_0.9.0_x64_en-US.msi` from **[GitHub Releases (`v0.9.0`)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**.
 2. **Launch:** Open **AgentOpsFlow** (communicates over a private owner-only Named Pipe with **zero TCP ports exposed**).
 3. **Discover Local Projects:** Authorize a workspace folder under **Settings → Local Hosts** to manage local services, virtualenvs, ports, and logs immediately.
 4. **Toggle CI Engine On Demand:** Click **Start CI Engine** in the top bar whenever you want isolated Docker CI, AI evaluation, or 1-click local snapshot pipelines.
@@ -147,13 +147,13 @@ flowchart LR
 
 ---
 
-## Latest Release (`v1.9.6`)
+## Latest Release (`v0.9.0` — Pre-1.0 Developer Edition)
 
-- **Tier 1 & Tier 2 AI Evaluation:** Evidence-anchored `BinaryRubricPassRate` (`strict_mode=True`), DeepEval GEval (`AuthoritativeSemanticCorrectness`, `MultiTurnConsistency`) with local Ollama / OpenAI-compatible Judges, stateful multi-turn HTTP SUT execution with real token/cost/latency gating, Promptfoo v0.109.0 E2E/red-team suites, and zero-LLM agent trajectory metrics.
-- **Native W3C SSE SUT Protocol (`sut_protocol` & `sut_sse`):** Direct streaming SUT evaluation across `deterministic`, `deepeval`, and `promptfoo` (OpenAI, Anthropic, and custom SSE mappings) with real `ttft_ms` telemetry and zero external bridge.
-- **Local Docker Dependency Auto-Start & 3-Layer CD Persistence (`v1.9.4–v1.9.5`):** Automatic recognition & pre-start for 50+ middleware containers, First-Deploy Compose Customizer, per-environment `compose_options` (`PROTECTED` `@sha256` locks), fail-closed pre-deploy schema migrations with WAL/`pg_dump`/`mysqldump` backups, and `DataBootstrapJob`.
+- **Pre-1.0 Maturity Realignment & Code-Health Hardening (`v0.9.0`):** Realigned version numbering from earlier `1.x` labels to `0.9.0` to honestly reflect pre-1.0 maturity while external blind QA and broader third-party dogfooding continue; decomposed all large modules across Python, Vue/TS, and Rust to enforce a zero-exemption `<= 1,500 lines` / `<= 90 KiB` and zero-duplicate-script CI guard (`scripts/check_code_health.py`), and hardened CI determinism.
+- **Tier 1 & Tier 2 AI Evaluation & Native W3C SSE SUT Protocol:** Evidence-anchored `BinaryRubricPassRate` (`strict_mode=True`), DeepEval GEval (`AuthoritativeSemanticCorrectness`, `MultiTurnConsistency`) with local Ollama / OpenAI-compatible Judges, stateful multi-turn HTTP & native W3C SSE (`sut_protocol` & `sut_sse`) streaming SUT execution (`ttft_ms`, token, cost, latency gating), Promptfoo v0.109.0 E2E/red-team suites, and zero-LLM agent trajectory metrics.
+- **Local Docker Dependency Auto-Start & 3-Layer CD Persistence:** Automatic recognition & pre-start for 50+ middleware containers, First-Deploy Compose Customizer, per-environment `compose_options` (`PROTECTED` `@sha256` locks), fail-closed pre-deploy schema migrations with WAL/`pg_dump`/`mysqldump` backups, and `DataBootstrapJob`.
 
-For full version history from `v1.0.0` to `v1.9.6`, see [`CHANGELOG.md`](CHANGELOG.md).
+For full version history and the `0.9.0` realignment notes, see [`CHANGELOG.md`](CHANGELOG.md).
 
 ---
 
@@ -169,7 +169,7 @@ No. Run full CI/CD and evaluation using **1-click Local Source Snapshots** (auto
 No. Langfuse is completely optional and disabled by default (pure HTTP to your existing server), and Developer Edition uses zero Redis or Celery containers.
 
 **4. What is the status of Team (`v2.0`) and Enterprise (`v3.0`) editions?**
-`v1.9.6` delivers the open-source **Developer Edition**. **Team Edition (`v2.0`)** (PostgreSQL, Redis, S3/MinIO, multi-user RBAC) and **Enterprise Edition (`v3.0`)** (OIDC/SAML, Vault/KMS, Kubernetes ephemeral workers, HA) are **planned on the roadmap** and not yet implemented. See [Deployment Editions](docs/product/deployment-editions.md) and [Roadmap](docs/product/roadmap.md).
+`v0.9.0` delivers the open-source **Developer Edition** (pre-1.0 baseline). **Team Edition (`v2.0`)** (PostgreSQL, Redis, S3/MinIO, multi-user RBAC) and **Enterprise Edition (`v3.0`)** (OIDC/SAML, Vault/KMS, Kubernetes ephemeral workers, HA) are **planned on the roadmap** and not yet implemented. See [Deployment Editions](docs/product/deployment-editions.md) and [Roadmap](docs/product/roadmap.md).
 
 ---
 

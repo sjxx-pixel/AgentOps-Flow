@@ -17,7 +17,7 @@ AgentOpsFlow's Developer Edition deliberately runs as **one FastAPI Control Plan
   - Zero private (`_`-prefixed) cross-domain imports (`LEGACY_PRIVATE_IMPORTS == frozenset()`);
   - Single write ownership per ORM aggregate (`AGGREGATE_OWNERS`), with all audit writes routed through `audit.append`;
   - Zero domain business policy leaking into `app/core/`.
-- **Strict complexity ceiling:** [`backend/pyproject.toml`](../../backend/pyproject.toml) enforces Ruff `C901 <= 15` across **100% of `backend/app/` and `backend/tests/` with zero per-file exemptions**.
+- **Strict complexity & file-size ceilings:** [`backend/pyproject.toml`](../../backend/pyproject.toml) enforces Ruff `C901 <= 15` across **100% of `backend/app/` and `backend/tests/` with zero per-file exemptions**, and [`scripts/check_code_health.py`](../../scripts/check_code_health.py) enforces `<= 1,500 lines` and `<= 90 KiB` across **100% of production `.py`, `.ts`, `.vue`, and `.rs` files** with zero duplicate worker scripts.
 
 ---
 
@@ -50,7 +50,7 @@ During `v1.4–v1.6`, AgentOpsFlow prototyped an internal universal LLM judge an
 ## 5. Multi-Layer Anti-Gaming Discipline, Minimum Necessary Defense & Portable SQL ([`ADR-0003`](../decisions/0003-workspace-scoped-portable-persistence.md), [`ADR-0011`](../decisions/0011-platform-independent-verification-and-anti-gaming.md), [`ADR-0015`](../decisions/0015-risk-tiered-audit-convergence-and-code-health.md))
 
 - **Five-layer anti-gaming evaluation discipline (`ADR-0011`):** Strictly separates (1) deterministic evidence authenticity, (2) structured factual/business assertions, (3) evidence-anchored semantic rubrics / OSS semantic providers / human review, (4) versioned project configuration, and (5) explicit `UNKNOWN` emission under insufficient capability/evidence while preserving Fail-Closed gates. Generic `EvalProvider` and `EvalReportIngestor` code never embeds benchmark case IDs, project-specific rules, or keyword/regex score-inflation heuristics.
-- **Minimum Necessary Defense & honest verification states (`ADR-0015`):** Explicitly separates task stopping, feature completion, engineering acceptance, production release eligibility, and external blind QA. Every defensive addition must pass a 6-criterion admission gate rather than stacking speculative shims; Developer Edition (`v1.9.6`) is verified while Team/Enterprise editions remain explicitly **Planned**, and external blind QA (`Wave Q3`) stays honestly marked `BLOCKED` on unavailable external sealed corpora.
+- **Minimum Necessary Defense & honest verification states (`ADR-0015`):** Explicitly separates task stopping, feature completion, engineering acceptance, production release eligibility, and external blind QA. Every defensive addition must pass a 6-criterion admission gate rather than stacking speculative shims; Developer Edition (`v0.9.0` pre-1.0 baseline) is verified while Team/Enterprise editions remain explicitly **Planned**, and external blind QA (`Wave Q3`) stays honestly marked `BLOCKED` on unavailable external sealed corpora.
 - **PostgreSQL-portable from day one (`ADR-0003`):** Every core table carries a non-null `workspace_id`, composite `(workspace_id, id)` index, UTC `DateTime(timezone=True)`, exact `Numeric(12, 6)` for scores/thresholds/costs (never `Float`), and `version_no` optimistic concurrency CAS. Public CI verifies Alembic `0001 → 0023` upgrade → downgrade → upgrade and ORM `compare_metadata` parity on **both SQLite and a live PostgreSQL 16 container** on every push.
 
 ---
@@ -59,7 +59,7 @@ During `v1.4–v1.6`, AgentOpsFlow prototyped an internal universal LLM judge an
 
 | Area | File | What to Check |
 | --- | --- | --- |
-| **Architectural Guards** | [`backend/tests/test_domain_boundaries.py`](../../backend/tests/test_domain_boundaries.py) | AST checks for acyclic domain imports, zero private cross-domain calls, and single aggregate write ownership |
+| **Architectural & Size Guards** | [`backend/tests/test_domain_boundaries.py`](../../backend/tests/test_domain_boundaries.py)<br>[`scripts/check_code_health.py`](../../scripts/check_code_health.py) | AST checks for acyclic domain imports & single aggregate write ownership; CI `<= 1,500 lines` / `<= 90 KiB` & zero-duplicate-script guard |
 | **Deterministic 5-State Gate** | [`backend/app/domains/quality_gates/engine.py`](../../backend/app/domains/quality_gates/engine.py) | Pure `PASS`/`FAIL`/`WARNING`/`SKIPPED`/`ERROR` policy evaluation and `DIRECT`/`LIMITED`/`INCOMPATIBLE` comparability |
 | **Zero-Port IPC & Job Objects** | [`backend/app/desktop_ipc.py`](../../backend/app/desktop_ipc.py)<br>[`hostd/aof_hostd/process_win32.py`](../../hostd/aof_hostd/process_win32.py) | `PIPE_REJECT_REMOTE_CLIENTS` + `D:(A;;GA;;;OW)` DACL; `CREATE_SUSPENDED` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` |
 | **Compose & Delivery Guard** | [`backend/app/adapters/deploy/compose_guard.py`](../../backend/app/adapters/deploy/compose_guard.py) | Non-privileged Compose validation, bind-mount jailing, and `PROTECTED` `@sha256` digest lock |

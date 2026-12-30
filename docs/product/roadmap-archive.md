@@ -1,6 +1,6 @@
-# Engineering Roadmap Archive (`v1.0 – v1.9.6` Detailed Delivery Ledger)
+# Engineering Roadmap Archive (Historical `v1.0 – v1.9.6` Detailed Delivery Ledger, Realigned to `v0.9.0`)
 
-This archive preserves the full phase-by-phase engineering history, commit references, and acceptance criteria ledger (`AC01–AC102`) moved out of [`roadmap.md`](roadmap.md) to keep the active roadmap concise and scannable. See [`CHANGELOG.md`](../../CHANGELOG.md) for chronological release notes.
+This archive preserves the full phase-by-phase engineering history, commit references, and acceptance criteria ledger (`AC01–AC102`) moved out of [`roadmap.md`](roadmap.md) to keep the active roadmap concise and scannable. *(Note: Following `1.9.6`, public package/release numbering was realigned to **`0.9.0`** to reflect pre-1.0 maturity honestly; historical labels below are kept verbatim as originally recorded.)* See [`CHANGELOG.md`](../../CHANGELOG.md) for chronological release notes.
 
 ---
 

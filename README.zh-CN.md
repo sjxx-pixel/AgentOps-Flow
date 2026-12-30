@@ -5,14 +5,14 @@
 [English](README.md) · **简体中文**
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v1.9.6-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.9.0-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20Desktop%20%7C%20Docker-informational.svg)](#快速开始)
 
 **开源、本地优先的 AI Agent 回归质量门禁、确定性评估与受控交付工作台。**
 无需 GPU 或付费大模型 API 即可本地离线运行，提供零端口 **Windows 桌面端安装包** 与 **Docker Compose** 两种形态。
 
-> **[前往 GitHub Releases 下载 Windows 桌面端（`v1.9.6`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
-> 提供 NSIS（`AgentOpsFlow_1.9.6_x64-setup.exe`）与 MSI 安装包。安装后**零本地 TCP 端口暴露**即可直接管理本地服务，需要隔离 CI/评估时界面内一键按需拉起 Docker 引擎。
+> **[前往 GitHub Releases 下载 Windows 桌面端（`v0.9.0`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
+> 提供 NSIS（`AgentOpsFlow_0.9.0_x64-setup.exe`）与 MSI 安装包。安装后**零本地 TCP 端口暴露**即可直接管理本地服务，需要隔离 CI/评估时界面内一键按需拉起 Docker 引擎。
 
 </div>
 
@@ -87,7 +87,7 @@ AgentOpsFlow 聚焦于内网、离线与私有化场景下最核心的三项工�
 
 ### 方式一：Windows 桌面端（零端口安装包，推荐）
 
-1. **下载安装包：** 前往 **[GitHub Releases（`v1.9.6`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)** 下载 `AgentOpsFlow_1.9.6_x64-setup.exe`（NSIS，推荐）或 `AgentOpsFlow_1.9.6_x64_en-US.msi`。
+1. **下载安装包：** 前往 **[GitHub Releases（`v0.9.0`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)** 下载 `AgentOpsFlow_0.9.0_x64-setup.exe`（NSIS，推荐）或 `AgentOpsFlow_0.9.0_x64_en-US.msi`。
 2. **安装并启动：** 打开 **AgentOpsFlow**，通过当前用户独占的本机 Named Pipe 通信（**零本地 TCP 端口暴露**），支持最小化至系统托盘。
 3. **授权本地工作目录：** 在 **设置 → 本地宿主** 选择项目目录，即可管理本地服务、虚拟环境、端口冲突与脱敏日志。
 4. **按需开启 CI 引擎：** 点击顶部栏 **启动 CI 引擎** 开关，按需拉起隔离 Docker CI/评估执行栈。
@@ -147,13 +147,13 @@ flowchart LR
 
 ---
 
-## 最新版本亮点（`v1.9.6`）
+## 最新版本亮点（`v0.9.0` · Pre-1.0 开发者版）
 
-- **Tier 1 & Tier 2 AI 评估补全：** 证据锚定二值 Rubric（`BinaryRubricPassRate`，`strict_mode=True`）、DeepEval GEval（`AuthoritativeSemanticCorrectness`、`MultiTurnConsistency`，支持本地 Ollama / OpenAI 兼容裁判模型）、有状态多轮 HTTP SUT 与真实 Token/成本/延迟门禁卡点、Promptfoo v0.109.0 端到端/红队套件，以及零 LLM Agent 轨迹指标。
-- **原生 W3C SSE 流式 SUT 协议（`sut_protocol` & `sut_sse`）：** 在 `deterministic`、`deepeval`、`promptfoo` 三大引擎中原生适配 OpenAI / Anthropic / 自定义 SSE 流式被测服务，采集真实 `ttft_ms` 且无需外部桥接服务。
-- **Docker 中间件依赖自动拉起与三层 CD 数据持久化（`v1.9.4–v1.9.5`）：** 识别并联动拉起 50+ 类中间件依赖容器，提供首次部署 Compose 定制器、多环境 `compose_options`（`PROTECTED` `@sha256` 锁）、流量切换前失败闭环 Schema 迁移与 WAL/`pg_dump`/`mysqldump` 备份及一次性数据初始化。
+- **版本号回归 `0.9.0` 与深模块结构收敛：** 诚实反映单机开发者版仍处于多项目实盘打磨与外部盲测前的 Pre-1.0 阶段，将版本号从早期 `1.x` 调整回 `0.9.0`；全仓拆分超大文件并在 CI 中机械化强制执行生产源码 `<= 1500 行` / `<= 90 KiB` 与零重复 Worker 脚本守卫（`scripts/check_code_health.py`），消除前端测试 WebCrypto 异步竞态与重复 Tag 触发。
+- **Tier 1 & Tier 2 AI 评估与原生 W3C SSE 流式 SUT 协议：** 证据锚定二值 Rubric（`BinaryRubricPassRate`，`strict_mode=True`）、DeepEval GEval（`AuthoritativeSemanticCorrectness`、`MultiTurnConsistency`，支持本地 Ollama / OpenAI 兼容裁判模型）、有状态多轮 HTTP 与原生 W3C SSE（`sut_protocol` & `sut_sse`）流式评估（真实 `ttft_ms`、Token、成本、延迟门禁）、Promptfoo v0.109.0 红队套件及零 LLM Agent 轨迹指标。
+- **Docker 中间件依赖自动拉起与三层 CD 数据持久化：** 识别并联动拉起 50+ 类中间件依赖容器，提供首次部署 Compose 定制器、多环境 `compose_options`（`PROTECTED` `@sha256` 锁）、流量切换前失败闭环 Schema 迁移与 WAL/`pg_dump`/`mysqldump` 备份及一次性数据初始化。
 
-从 `v1.0.0` 到 `v1.9.6` 的完整技术变更请参阅 [`CHANGELOG.md`](CHANGELOG.md)。
+完整技术变更与 `0.9.0` 版本号校准说明请参阅 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 
@@ -169,7 +169,7 @@ flowchart LR
 不需要。Langfuse 默认关闭且为纯 HTTP 对接已有服务，开发者版零 Redis、零 Celery、零额外监控容器。
 
 **4. 团队版（`v2.0`）和企业版（`v3.0`）目前可用吗？**
-当前 `v1.9.6` 交付的是开源 **开发者版**。**团队版（`v2.0`）**（PostgreSQL、Redis、S3/MinIO、多用户 RBAC）与 **企业版（`v3.0`）**（OIDC/SAML、Vault/KMS、Kubernetes 临时执行器、高可用）处于**路线图规划阶段**，尚未实现。详见 [版本形态说明](docs/product/deployment-editions.md) 与 [工程路线图](docs/product/roadmap.md)。
+当前 `v0.9.0` 交付的是开源 **开发者版**（Pre-1.0 基线）。**团队版（`v2.0`）**（PostgreSQL、Redis、S3/MinIO、多用户 RBAC）与 **企业版（`v3.0`）**（OIDC/SAML、Vault/KMS、Kubernetes 临时执行器、高可用）处于**路线图规划阶段**，尚未实现。详见 [版本形态说明](docs/product/deployment-editions.md) 与 [工程路线图](docs/product/roadmap.md)。
 
 ---
 

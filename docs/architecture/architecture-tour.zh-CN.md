@@ -16,7 +16,7 @@
   - 零跨领域违规导入与零跨领域私有符号（`_` 前缀）调用（历史豁免基线已清零：`frozenset()`）；
   - 核心 ORM 聚合根单一写归属（`AGGREGATE_OWNERS`），审计写入唯一经过 `audit.append`；
   - 严禁将领域业务策略下沉到 `app/core/` 伪装解耦。
-- **全仓圈复杂度零豁免：** [`backend/pyproject.toml`](../../backend/pyproject.toml) 在 `backend/app/` 与 `backend/tests/` 全范围强制执行 Ruff `C901 <= 15`，**零 per-file 豁免项**。
+- **全仓圈复杂度与文件规模零豁免：** [`backend/pyproject.toml`](../../backend/pyproject.toml) 在 `backend/app/` 与 `backend/tests/` 全范围强制执行 Ruff `C901 <= 15`，[`scripts/check_code_health.py`](../../scripts/check_code_health.py) 在 CI 中对全仓 `.py`、`.ts`、`.vue`、`.rs` 生产源码强制执行 `<= 1500 行` 且 `<= 90 KiB` 上限与零重复 Worker 脚本检查，**零 per-file 豁免项**。
 
 ---
 
@@ -58,7 +58,7 @@
 
 | 关注维度 | 核心文件 | 审阅看点 |
 | --- | --- | --- |
-| **AST 架构边界守卫** | [`backend/tests/test_domain_boundaries.py`](../../backend/tests/test_domain_boundaries.py) | 单向无环域导入、零跨领域私有符号访问、单聚合写归属检查 |
+| **AST 架构边界与规模守卫** | [`backend/tests/test_domain_boundaries.py`](../../backend/tests/test_domain_boundaries.py)<br>[`scripts/check_code_health.py`](../../scripts/check_code_health.py) | 单向无环域导入、单聚合写归属检查；全仓生产文件 `<= 1500 行` / `<= 90 KiB` 与零重复脚本 CI 守卫 |
 | **五态确定性门禁** | [`backend/app/domains/quality_gates/engine.py`](../../backend/app/domains/quality_gates/engine.py) | 纯函数 `PASS`/`FAIL`/`WARNING`/`SKIPPED`/`ERROR` 判定与基线 `DIRECT`/`LIMITED`/`INCOMPATIBLE` 可比性校验 |
 | **桌面零端口 IPC 与进程树** | [`backend/app/desktop_ipc.py`](../../backend/app/desktop_ipc.py)<br>[`hostd/aof_hostd/process_win32.py`](../../hostd/aof_hostd/process_win32.py) | `PIPE_REJECT_REMOTE_CLIENTS` + `D:(A;;GA;;;OW)` DACL；`CREATE_SUSPENDED` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` |
 | **Compose 部署安全守卫** | [`backend/app/adapters/deploy/compose_guard.py`](../../backend/app/adapters/deploy/compose_guard.py) | 容器提权/敏感挂载静态拦截、绑定目录越界检查、`PROTECTED` `@sha256` 摘要锁 |
