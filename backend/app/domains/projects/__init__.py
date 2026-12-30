@@ -347,6 +347,108 @@ class Projects:
             self.db.commit()
             return response
 
+    def _assert_no_locked_environments(
+        self, ctx: AccessContext, project_id: str
+    ) -> None:
+        if (
+            self.db.scalar(
+                select(DeploymentEnvironment.id)
+                .where(
+                    DeploymentEnvironment.workspace_id == ctx.workspace_id,
+                    DeploymentEnvironment.project_id == project_id,
+                    DeploymentEnvironment.locked_by_release_id.is_not(None),
+                )
+                .limit(1)
+            )
+            is not None
+        ):
+            raise ServiceError(
+                409,
+                "ENVIRONMENT_LOCKED",
+                "Cannot modify deployment or automation authority while an active deployment holds an environment lock",
+            )
+
+    def _validate_webhook_credential(
+        self, ctx: AccessContext, wcred: str | None
+    ) -> None:
+        if wcred is None:
+            return
+        kind = self.db.scalar(
+            select(Credential.kind).where(
+                Credential.workspace_id == ctx.workspace_id,
+                Credential.id == wcred,
+            )
+        )
+        if kind is None:
+            raise missing()
+        if kind != "webhook":
+            raise ServiceError(
+                422, "VALIDATION_ERROR", "Incompatible webhook credential kind"
+            )
+
+    def _validate_project_scoped_ref(
+        self,
+        ctx: AccessContext,
+        model: Any,
+        resource_id: str | None,
+        project_id: str,
+        message: str,
+    ) -> None:
+        if resource_id is None:
+            return
+        if not self.db.scalar(
+            select(model.id).where(
+                model.workspace_id == ctx.workspace_id,
+                model.id == resource_id,
+                model.project_id == project_id,
+            )
+        ):
+            raise ServiceError(422, "VALIDATION_ERROR", message)
+
+    def _validate_admin_authority_patch(
+        self, ctx: AccessContext, project: Project, changes: dict[str, Any]
+    ) -> None:
+        admin_only_fields = {
+            "webhook_credential_id",
+            "webhook_branch_filter",
+            "webhook_blueprint_id",
+            "auto_deploy_environment_id",
+            "baseline_eval_run_id",
+        }
+        if admin_only_fields & changes.keys() and ctx.role != "admin":
+            raise forbidden()
+        if (
+            "default_branch" in changes
+            and ctx.role != "admin"
+            and project.webhook_branch_filter is None
+            and (project.webhook_credential_id or project.auto_deploy_environment_id)
+        ):
+            raise forbidden()
+        if "webhook_credential_id" in changes:
+            self._validate_webhook_credential(ctx, changes["webhook_credential_id"])
+        if "webhook_blueprint_id" in changes:
+            self._validate_project_scoped_ref(
+                ctx,
+                PipelineBlueprint,
+                changes["webhook_blueprint_id"],
+                project.id,
+                "Webhook Blueprint must belong to this Project",
+            )
+        if "auto_deploy_environment_id" in changes:
+            self._validate_project_scoped_ref(
+                ctx,
+                DeploymentEnvironment,
+                changes["auto_deploy_environment_id"],
+                project.id,
+                "Auto-deploy environment must belong to this Project",
+            )
+        if "baseline_eval_run_id" in changes and changes["baseline_eval_run_id"] is not None:
+            if self.validate_baseline is None:
+                raise ServiceError(
+                    500, "MISCONFIGURED", "Baseline eligibility validator not configured"
+                )
+            self.validate_baseline(self.db, ctx, project, changes["baseline_eval_run_id"])
+
     def patch(
         self, ctx: AccessContext, identifier: str, data: ProjectPatch
     ) -> ProjectView:
@@ -370,95 +472,14 @@ class Projects:
                 if "credential_id" in changes:
                     self._check_credential(ctx, provider, changes["credential_id"], url)
             if (fenced_fields & changes.keys()) or changes.get("status") == "ARCHIVED":
-                if (
-                    self.db.scalar(
-                        select(DeploymentEnvironment.id)
-                        .where(
-                            DeploymentEnvironment.workspace_id == ctx.workspace_id,
-                            DeploymentEnvironment.project_id == project.id,
-                            DeploymentEnvironment.locked_by_release_id.is_not(None),
-                        )
-                        .limit(1)
-                    )
-                    is not None
-                ):
-                    raise ServiceError(
-                        409,
-                        "ENVIRONMENT_LOCKED",
-                        "Cannot modify deployment or automation authority while an active deployment holds an environment lock",
-                    )
-            if changes.get("status") == "ARCHIVED" and project.status != "ARCHIVED":
-                if self.before_archive is not None:
-                    self.before_archive(self.db, ctx, project.id)
-            if "default_branch" in changes:
-                if (
-                    ctx.role != "admin"
-                    and project.webhook_branch_filter is None
-                    and (project.webhook_credential_id or project.auto_deploy_environment_id)
-                ):
-                    raise forbidden()
-            if "webhook_credential_id" in changes:
-                if ctx.role != "admin":
-                    raise forbidden()
-                wcred = changes["webhook_credential_id"]
-                if wcred is not None:
-                    kind = self.db.scalar(
-                        select(Credential.kind).where(
-                            Credential.workspace_id == ctx.workspace_id,
-                            Credential.id == wcred,
-                        )
-                    )
-                    if kind is None:
-                        raise missing()
-                    if kind != "webhook":
-                        raise ServiceError(
-                            422, "VALIDATION_ERROR", "Incompatible webhook credential kind"
-                        )
-            if "webhook_branch_filter" in changes:
-                if ctx.role != "admin":
-                    raise forbidden()
-            if "webhook_blueprint_id" in changes:
-                if ctx.role != "admin":
-                    raise forbidden()
-                wbp = changes["webhook_blueprint_id"]
-                if wbp is not None and not self.db.scalar(
-                    select(PipelineBlueprint.id).where(
-                        PipelineBlueprint.workspace_id == ctx.workspace_id,
-                        PipelineBlueprint.id == wbp,
-                        PipelineBlueprint.project_id == project.id,
-                    )
-                ):
-                    raise ServiceError(
-                        422,
-                        "VALIDATION_ERROR",
-                        "Webhook Blueprint must belong to this Project",
-                    )
-            if "auto_deploy_environment_id" in changes:
-                if ctx.role != "admin":
-                    raise forbidden()
-                aenv = changes["auto_deploy_environment_id"]
-                if aenv is not None and not self.db.scalar(
-                    select(DeploymentEnvironment.id).where(
-                        DeploymentEnvironment.workspace_id == ctx.workspace_id,
-                        DeploymentEnvironment.id == aenv,
-                        DeploymentEnvironment.project_id == project.id,
-                    )
-                ):
-                    raise ServiceError(
-                        422,
-                        "VALIDATION_ERROR",
-                        "Auto-deploy environment must belong to this Project",
-                    )
-            if "baseline_eval_run_id" in changes:
-                if ctx.role != "admin":
-                    raise forbidden()
-                baseline = changes["baseline_eval_run_id"]
-                if baseline is not None:
-                    if self.validate_baseline is None:
-                        raise ServiceError(
-                            500, "MISCONFIGURED", "Baseline eligibility validator not configured"
-                        )
-                    self.validate_baseline(self.db, ctx, project, baseline)
+                self._assert_no_locked_environments(ctx, project.id)
+            if (
+                changes.get("status") == "ARCHIVED"
+                and project.status != "ARCHIVED"
+                and self.before_archive is not None
+            ):
+                self.before_archive(self.db, ctx, project.id)
+            self._validate_admin_authority_patch(ctx, project, changes)
             if "remediation_allowed_roots_json" in changes:
                 changes["remediation_allowed_roots_json"] = (
                     self._validate_remediation_roots(

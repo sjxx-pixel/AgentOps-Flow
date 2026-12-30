@@ -396,6 +396,118 @@ def create_environment(
     return environment_view(db, ctx, row, secrets)
 
 
+def _apply_validated_patch(row: DeploymentEnvironment, attr: str, fn, value) -> None:
+    try:
+        setattr(row, attr, fn(value))
+    except ValueError as exc:
+        raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
+
+
+def _apply_deploy_and_probe_patch(
+    row: DeploymentEnvironment, data: EnvironmentPatch, fields: set[str]
+) -> None:
+    for attr in ("minimum_evidence_trust", "deploy_mode", "target_type", "container_port", "probe_mode"):
+        val = getattr(data, attr)
+        if attr in fields and val is not None:
+            setattr(row, attr, val)
+    if "compose_file" in fields and data.compose_file is not None:
+        _apply_validated_patch(row, "compose_file", validate_compose_relpath, data.compose_file)
+    if "entry_service" in fields:
+        _apply_validated_patch(
+            row,
+            "entry_service",
+            lambda v: validate_service_name(v) if v and v.strip() else None,
+            data.entry_service,
+        )
+    if "health_path" in fields and data.health_path is not None:
+        def _require_health(v: str) -> str:
+            hp = validate_probe_path(v)
+            if not hp:
+                raise ValueError("health_path cannot be empty")
+            return hp
+
+        _apply_validated_patch(row, "health_path", _require_health, data.health_path)
+    if "ready_path" in fields:
+        _apply_validated_patch(row, "ready_path", validate_probe_path, data.ready_path)
+    if "allowed_bind_prefixes" in fields and data.allowed_bind_prefixes is not None:
+        _apply_validated_patch(
+            row, "allowed_bind_prefixes_json", normalize_bind_prefixes, data.allowed_bind_prefixes
+        )
+
+
+def _apply_ssh_and_target_patch(
+    db: Session,
+    ctx: AccessContext,
+    row: DeploymentEnvironment,
+    data: EnvironmentPatch,
+    fields: set[str],
+) -> None:
+    for attr in ("ssh_host", "ssh_user", "ssh_known_hosts"):
+        if attr in fields:
+            setattr(row, attr, getattr(data, attr))
+    if "ssh_port" in fields and data.ssh_port is not None:
+        row.ssh_port = data.ssh_port
+    if "ssh_credential_id" in fields:
+        ssh_cred_str = str(data.ssh_credential_id) if data.ssh_credential_id else None
+        _verify_ssh_credential(db, ctx, ssh_cred_str)
+        row.ssh_credential_id = ssh_cred_str
+    if "remote_deploy_dir" in fields:
+        _apply_validated_patch(
+            row,
+            "remote_deploy_dir",
+            lambda v: validate_remote_dir(v) if v and v.strip() else None,
+            data.remote_deploy_dir,
+        )
+    if row.deploy_mode == "REPO_COMPOSE" and not row.entry_service:
+        raise ServiceError(
+            422, "VALIDATION_ERROR", "entry_service is required in REPO_COMPOSE mode"
+        )
+    if row.target_type != "REMOTE_SSH_COMPOSE":
+        return
+    if not (row.ssh_host and row.ssh_user and row.ssh_credential_id and row.ssh_known_hosts):
+        raise ServiceError(
+            422,
+            "VALIDATION_ERROR",
+            "ssh_host, ssh_user, ssh_credential_id, and ssh_known_hosts are required for REMOTE_SSH_COMPOSE",
+        )
+    try:
+        h, u, kh = validate_ssh_target(row.ssh_host, row.ssh_user, row.ssh_known_hosts)
+    except ValueError as exc:
+        raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
+    row.ssh_host, row.ssh_user, row.ssh_known_hosts = h, u, kh
+    if not row.remote_deploy_dir:
+        row.remote_deploy_dir = f"/opt/agentopsflow/{row.compose_project_name}"
+
+
+def _apply_persistence_policy_patch(
+    ctx: AccessContext,
+    row: DeploymentEnvironment,
+    data: EnvironmentPatch,
+    fields: set[str],
+) -> None:
+    if "persistence_policy" in fields:
+        try:
+            normalized_policy = normalize_persistence_policy(
+                data.persistence_policy,
+                list(row.allowed_bind_prefixes_json or []),
+            )
+        except ValueError as exc:
+            raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
+        old_mig = extract_migration_digest(row.persistence_policy_json)
+        new_mig = extract_migration_digest(normalized_policy)
+        if old_mig != new_mig and ctx.principal.machine:
+            raise forbidden()
+        row.persistence_policy_json = normalized_policy
+    elif row.persistence_policy_json is not None and "allowed_bind_prefixes" in fields:
+        try:
+            row.persistence_policy_json = normalize_persistence_policy(
+                row.persistence_policy_json,
+                list(row.allowed_bind_prefixes_json or []),
+            )
+        except ValueError as exc:
+            raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
+
+
 def patch_environment(
     db: Session,
     ctx: AccessContext,
@@ -451,117 +563,9 @@ def patch_environment(
         ),
         explicit_allow_skipped=explicit_allow_skipped,
     )
-    if "minimum_evidence_trust" in fields and data.minimum_evidence_trust is not None:
-        row.minimum_evidence_trust = data.minimum_evidence_trust
-    if "deploy_mode" in fields and data.deploy_mode is not None:
-        row.deploy_mode = data.deploy_mode
-    if "target_type" in fields and data.target_type is not None:
-        row.target_type = data.target_type
-    if "compose_file" in fields and data.compose_file is not None:
-        try:
-            row.compose_file = validate_compose_relpath(data.compose_file)
-        except ValueError as exc:
-            raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
-    if "entry_service" in fields:
-        try:
-            row.entry_service = (
-                validate_service_name(data.entry_service)
-                if data.entry_service and data.entry_service.strip()
-                else None
-            )
-        except ValueError as exc:
-            raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
-    if "container_port" in fields and data.container_port is not None:
-        row.container_port = data.container_port
-    if "probe_mode" in fields and data.probe_mode is not None:
-        row.probe_mode = data.probe_mode
-    if "health_path" in fields and data.health_path is not None:
-        try:
-            hp = validate_probe_path(data.health_path)
-            if not hp:
-                raise ValueError("health_path cannot be empty")
-            row.health_path = hp
-        except ValueError as exc:
-            raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
-    if "ready_path" in fields:
-        try:
-            row.ready_path = validate_probe_path(data.ready_path)
-        except ValueError as exc:
-            raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
-    if "allowed_bind_prefixes" in fields and data.allowed_bind_prefixes is not None:
-        try:
-            row.allowed_bind_prefixes_json = normalize_bind_prefixes(
-                data.allowed_bind_prefixes
-            )
-        except ValueError as exc:
-            raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
-    if "ssh_host" in fields:
-        row.ssh_host = data.ssh_host
-    if "ssh_port" in fields and data.ssh_port is not None:
-        row.ssh_port = data.ssh_port
-    if "ssh_user" in fields:
-        row.ssh_user = data.ssh_user
-    if "ssh_credential_id" in fields:
-        ssh_cred_str = str(data.ssh_credential_id) if data.ssh_credential_id else None
-        _verify_ssh_credential(db, ctx, ssh_cred_str)
-        row.ssh_credential_id = ssh_cred_str
-    if "ssh_known_hosts" in fields:
-        row.ssh_known_hosts = data.ssh_known_hosts
-    if "remote_deploy_dir" in fields:
-        try:
-            row.remote_deploy_dir = (
-                validate_remote_dir(data.remote_deploy_dir)
-                if data.remote_deploy_dir and data.remote_deploy_dir.strip()
-                else None
-            )
-        except ValueError as exc:
-            raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
-    if row.deploy_mode == "REPO_COMPOSE" and not row.entry_service:
-        raise ServiceError(
-            422, "VALIDATION_ERROR", "entry_service is required in REPO_COMPOSE mode"
-        )
-    if row.target_type == "REMOTE_SSH_COMPOSE":
-        if (
-            not row.ssh_host
-            or not row.ssh_user
-            or not row.ssh_credential_id
-            or not row.ssh_known_hosts
-        ):
-            raise ServiceError(
-                422,
-                "VALIDATION_ERROR",
-                "ssh_host, ssh_user, ssh_credential_id, and ssh_known_hosts are required for REMOTE_SSH_COMPOSE",
-            )
-        try:
-            h, u, kh = validate_ssh_target(
-                row.ssh_host, row.ssh_user, row.ssh_known_hosts
-            )
-        except ValueError as exc:
-            raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
-        row.ssh_host, row.ssh_user, row.ssh_known_hosts = h, u, kh
-        if not row.remote_deploy_dir:
-            row.remote_deploy_dir = f"/opt/agentopsflow/{row.compose_project_name}"
-    if "persistence_policy" in fields:
-        try:
-            normalized_policy = normalize_persistence_policy(
-                data.persistence_policy,
-                list(row.allowed_bind_prefixes_json or []),
-            )
-        except ValueError as exc:
-            raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
-        old_mig = extract_migration_digest(row.persistence_policy_json)
-        new_mig = extract_migration_digest(normalized_policy)
-        if old_mig != new_mig and ctx.principal.machine:
-            raise forbidden()
-        row.persistence_policy_json = normalized_policy
-    elif row.persistence_policy_json is not None and "allowed_bind_prefixes" in fields:
-        try:
-            row.persistence_policy_json = normalize_persistence_policy(
-                row.persistence_policy_json,
-                list(row.allowed_bind_prefixes_json or []),
-            )
-        except ValueError as exc:
-            raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
+    _apply_deploy_and_probe_patch(row, data, fields)
+    _apply_ssh_and_target_patch(db, ctx, row, data, fields)
+    _apply_persistence_policy_patch(ctx, row, data, fields)
     _apply_compose_options_patch(row, data, fields)
     _apply_env_bundle_patch(db, ctx, row, data, fields, secrets, artifacts_root)
     row.version_no += 1

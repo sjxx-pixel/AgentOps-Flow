@@ -640,6 +640,240 @@ def start(env, row, subject=None, owner=None):
         transition(subject, "ROLLING_BACK")
 
 
+def _validate_and_cache_compose(
+    compose_bytes_cache: dict[tuple[str, str, str, str], bytes | None],
+    cache_key: tuple[str, str, str, str],
+    raw: bytes | None,
+    compose_file: str,
+    entry_service: str | None,
+    allowed_prefixes: list[str],
+    protection_level: str,
+    image_overrides: dict[str, str] | None = None,
+) -> bytes | None:
+    if raw is None:
+        if protection_level == "PROTECTED":
+            raise ServiceError(
+                422,
+                "VALIDATION_ERROR",
+                f"Committed Compose file '{compose_file}' not found at pinned revision",
+            )
+        compose_bytes_cache[cache_key] = None
+        return None
+    try:
+        validate_repo_compose(
+            raw.decode("utf-8"),
+            entry_service or "",
+            allowed_prefixes,
+            require_digest_locked=(protection_level == "PROTECTED"),
+            image_overrides=image_overrides,
+        )
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
+    compose_bytes_cache[cache_key] = raw
+    return raw
+
+
+def _inspect_compose_outside_tx(
+    ctx,
+    manifests,
+    git,
+    compose_bytes_cache: dict[tuple[str, str, str, str], bytes | None],
+    repo: RepoRef | None,
+    snap_id: str | None,
+    snap_art_ref: ArtifactRef | None,
+    commit_sha: str,
+    compose_file: str,
+    entry_service: str | None,
+    allowed_prefixes: list[str],
+    protection_level: str,
+    image_overrides: dict[str, str] | None = None,
+) -> bytes | None:
+    if snap_id is not None:
+        cache_key = ("SNAPSHOT", snap_id, commit_sha, compose_file)
+        if cache_key in compose_bytes_cache:
+            return compose_bytes_cache[cache_key]
+        artifact_store = getattr(manifests, "artifacts", None)
+        raw = (
+            read_snapshot_file(artifact_store, ctx, snap_art_ref, compose_file)
+            if artifact_store is not None and snap_art_ref is not None
+            else None
+        )
+        return _validate_and_cache_compose(
+            compose_bytes_cache,
+            cache_key,
+            raw,
+            compose_file,
+            entry_service,
+            allowed_prefixes,
+            protection_level,
+            image_overrides=image_overrides,
+        )
+    assert repo is not None
+    cache_key = ("GIT", repo.url, commit_sha, compose_file)
+    if cache_key in compose_bytes_cache:
+        return compose_bytes_cache[cache_key]
+    raw = None
+    if git is not None:
+        try:
+            raw = git.read_file(ctx, repo, commit_sha, compose_file)
+        except ServiceError as exc:
+            if exc.status != 404:
+                raise
+            raw = None
+    return _validate_and_cache_compose(
+        compose_bytes_cache,
+        cache_key,
+        raw,
+        compose_file,
+        entry_service,
+        allowed_prefixes,
+        protection_level,
+        image_overrides=image_overrides,
+    )
+
+
+def _resolve_compose_release_target(
+    env, run, data, cache_key: tuple[str, str, str, str], compose_bytes_cache
+) -> tuple[str, str, str | None]:
+    resolved_tag = data.image_tag or f"repo-compose:{run.commit_sha[:12]}"
+    compose_bytes = compose_bytes_cache.get(cache_key)
+    if env.protection_level == "PROTECTED" and compose_bytes is None:
+        raise ServiceError(
+            422,
+            "VALIDATION_ERROR",
+            "Protected REPO_COMPOSE release requires verified committed Compose content",
+        )
+    if compose_bytes is not None:
+        live_overrides = (
+            dict(((getattr(env, "compose_options_json", None) or {}).get("image_overrides") or {}))
+            or None
+        )
+        try:
+            validate_repo_compose(
+                compose_bytes.decode("utf-8"),
+                env.entry_service or "",
+                list(env.allowed_bind_prefixes_json or []),
+                require_digest_locked=(env.protection_level == "PROTECTED"),
+                image_overrides=live_overrides,
+            )
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
+    resolved_digest, compose_sha = resolve_compose_digest(
+        run.commit_sha,
+        env.compose_file,
+        env.entry_service,
+        compose_bytes,
+        source_snapshot_id=run.source_snapshot_id,
+    )
+    if data.image_digest and data.image_digest != resolved_digest:
+        raise ServiceError(
+            422,
+            "VALIDATION_ERROR",
+            "Caller-supplied image_digest does not match committed Compose release digest",
+        )
+    return resolved_tag, resolved_digest, compose_sha
+
+
+def _resolve_managed_image_release_target(
+    db, ctx, project_id, run, data, verified_stored_keys, stored, binding_box: list
+) -> tuple[str, str]:
+    if not data.image_tag or not data.image_digest:
+        raise ServiceError(
+            422,
+            "VALIDATION_ERROR",
+            "image_tag and image_digest are required in MANAGED_IMAGE mode",
+        )
+    resolved_tag, resolved_digest = data.image_tag, data.image_digest
+    existing = image_manifest(db, ctx, run, resolved_tag, resolved_digest)
+    is_verified_existing = (
+        existing is not None
+        and (existing.storage_key, run.commit_sha, resolved_tag, resolved_digest)
+        in verified_stored_keys
+    )
+    if not is_verified_existing:
+        build = (
+            run.client_run_token,
+            run.external_build_number,
+            run.commit_sha,
+            run.controller_identity_sha256,
+        )
+        if not stored or binding_box[0] != build or stored.sha256 != resolved_digest:
+            binding_box[0] = build
+            raise unverified()
+        if existing is None:
+            db.add(
+                Artifact(
+                    workspace_id=ctx.workspace_id,
+                    project_id=project_id,
+                    pipeline_run_id=run.id,
+                    name=resolved_tag,
+                    content_sha256=stored.sha256,
+                    media_type="application/vnd.oci.image.manifest.v1+json",
+                    storage_key=stored.storage_key,
+                    size_bytes=stored.size_bytes,
+                )
+            )
+    return resolved_tag, resolved_digest
+
+
+def _preread_release_external_inputs(
+    db, ctx, project_id, data, manifests, git, compose_bytes_cache, verified_stored_keys
+) -> None:
+    pre_project = load_project(db, ctx, project_id)
+    pre_env_row = environment(db, ctx, str(data.environment_id))
+    pre_run = _load_pipeline_run(db, ctx, str(data.pipeline_run_id))
+    if pre_env_row.project_id != project_id or pre_run.project_id != project_id:
+        raise missing()
+    pre_mode = pre_env_row.deploy_mode
+    pre_snap_id = pre_run.source_snapshot_id
+    pre_repo: RepoRef | None = None
+    pre_snap_art_ref: ArtifactRef | None = None
+    if pre_snap_id is not None:
+        _, pre_snap_art_ref = resolve_snapshot_artifact_ref(db, ctx, project_id, pre_snap_id)
+    else:
+        pre_provider, pre_url, _ = require_git_binding(pre_project)
+        pre_repo = RepoRef(pre_url, pre_project.credential_id, provider=pre_provider)
+    pre_commit = pre_run.commit_sha
+    pre_compose_file = pre_env_row.compose_file
+    pre_entry = pre_env_row.entry_service
+    pre_prefixes = list(pre_env_row.allowed_bind_prefixes_json or [])
+    pre_protection = pre_env_row.protection_level
+    pre_image_overrides = (
+        dict(((getattr(pre_env_row, "compose_options_json", None) or {}).get("image_overrides") or {}))
+        or None
+    )
+    pre_artifact_ref = None
+    if pre_mode != "REPO_COMPOSE" and data.image_tag and data.image_digest:
+        existing_art = image_manifest(db, ctx, pre_run, data.image_tag, data.image_digest)
+        if existing_art is not None:
+            pre_artifact_ref = artifact_ref_for(existing_art)
+    db.commit()
+
+    if pre_mode == "REPO_COMPOSE" and pre_commit:
+        _inspect_compose_outside_tx(
+            ctx,
+            manifests,
+            git,
+            compose_bytes_cache,
+            pre_repo,
+            pre_snap_id,
+            pre_snap_art_ref,
+            pre_commit,
+            pre_compose_file,
+            pre_entry,
+            pre_prefixes,
+            pre_protection,
+            image_overrides=pre_image_overrides,
+        )
+    elif pre_artifact_ref is not None and pre_commit and manifests is not None:
+        if manifests.verify_stored(
+            ctx, pre_artifact_ref, pre_commit, data.image_tag, data.image_digest
+        ):
+            verified_stored_keys.add(
+                (pre_artifact_ref.storage_key, pre_commit, data.image_tag, data.image_digest)
+            )
+
+
 def create(
     db,
     ctx,
@@ -671,148 +905,16 @@ def create(
             {},
             _unexpected,
         ).body
-    binding = None
+    binding_box: list = [None]
     stored = None
     verified_stored_keys: set[tuple[str, str, str, str]] = set()
     compose_bytes_cache: dict[tuple[str, str, str, str], bytes | None] = {}
 
-    def _validate_and_cache_compose(
-        cache_key: tuple[str, str, str, str],
-        raw: bytes | None,
-        compose_file: str,
-        entry_service: str | None,
-        allowed_prefixes: list[str],
-        protection_level: str,
-        image_overrides: dict[str, str] | None = None,
-    ) -> bytes | None:
-        if raw is None:
-            if protection_level == "PROTECTED":
-                raise ServiceError(
-                    422,
-                    "VALIDATION_ERROR",
-                    f"Committed Compose file '{compose_file}' not found at pinned revision",
-                )
-            compose_bytes_cache[cache_key] = None
-            return None
-        try:
-            validate_repo_compose(
-                raw.decode("utf-8"),
-                entry_service or "",
-                allowed_prefixes,
-                require_digest_locked=(protection_level == "PROTECTED"),
-                image_overrides=image_overrides,
-            )
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
-        compose_bytes_cache[cache_key] = raw
-        return raw
-
-    def _inspect_compose_outside_tx(
-        repo: RepoRef | None,
-        snap_id: str | None,
-        snap_art_ref: ArtifactRef | None,
-        commit_sha: str,
-        compose_file: str,
-        entry_service: str | None,
-        allowed_prefixes: list[str],
-        protection_level: str,
-        image_overrides: dict[str, str] | None = None,
-    ) -> bytes | None:
-        if snap_id is not None:
-            cache_key = ("SNAPSHOT", snap_id, commit_sha, compose_file)
-            if cache_key in compose_bytes_cache:
-                return compose_bytes_cache[cache_key]
-            artifact_store = getattr(manifests, "artifacts", None)
-            raw = (
-                read_snapshot_file(artifact_store, ctx, snap_art_ref, compose_file)
-                if artifact_store is not None and snap_art_ref is not None
-                else None
-            )
-            return _validate_and_cache_compose(
-                cache_key,
-                raw,
-                compose_file,
-                entry_service,
-                allowed_prefixes,
-                protection_level,
-                image_overrides=image_overrides,
-            )
-        assert repo is not None
-        cache_key = ("GIT", repo.url, commit_sha, compose_file)
-        if cache_key in compose_bytes_cache:
-            return compose_bytes_cache[cache_key]
-        raw = None
-        if git is not None:
-            try:
-                raw = git.read_file(ctx, repo, commit_sha, compose_file)
-            except ServiceError as exc:
-                if exc.status != 404:
-                    raise
-                raw = None
-        return _validate_and_cache_compose(
-            cache_key,
-            raw,
-            compose_file,
-            entry_service,
-            allowed_prefixes,
-            protection_level,
-            image_overrides=image_overrides,
-        )
-
-    # Pre-read external inputs (stored OCI bytes or committed Compose file) outside the mutating tx.
-    pre_project = load_project(db, ctx, project_id)
-    pre_env_row = environment(db, ctx, str(data.environment_id))
-    pre_run = _load_pipeline_run(db, ctx, str(data.pipeline_run_id))
-    if pre_env_row.project_id != project_id or pre_run.project_id != project_id:
-        raise missing()
-    pre_mode = pre_env_row.deploy_mode
-    pre_snap_id = pre_run.source_snapshot_id
-    pre_repo: RepoRef | None = None
-    pre_snap_art_ref: ArtifactRef | None = None
-    if pre_snap_id is not None:
-        _, pre_snap_art_ref = resolve_snapshot_artifact_ref(
-            db, ctx, project_id, pre_snap_id
-        )
-    else:
-        pre_provider, pre_url, _ = require_git_binding(pre_project)
-        pre_repo = RepoRef(pre_url, pre_project.credential_id, provider=pre_provider)
-    pre_commit = pre_run.commit_sha
-    pre_compose_file = pre_env_row.compose_file
-    pre_entry = pre_env_row.entry_service
-    pre_prefixes = list(pre_env_row.allowed_bind_prefixes_json or [])
-    pre_protection = pre_env_row.protection_level
-    pre_image_overrides = dict(
-        ((getattr(pre_env_row, "compose_options_json", None) or {}).get("image_overrides") or {})
-    ) or None
-    pre_artifact_ref = None
-    if pre_mode != "REPO_COMPOSE" and data.image_tag and data.image_digest:
-        existing_art = image_manifest(db, ctx, pre_run, data.image_tag, data.image_digest)
-        if existing_art is not None:
-            pre_artifact_ref = artifact_ref_for(existing_art)
-    db.commit()
-
-    if pre_mode == "REPO_COMPOSE" and pre_commit:
-        _inspect_compose_outside_tx(
-            pre_repo,
-            pre_snap_id,
-            pre_snap_art_ref,
-            pre_commit,
-            pre_compose_file,
-            pre_entry,
-            pre_prefixes,
-            pre_protection,
-            image_overrides=pre_image_overrides,
-        )
-    elif pre_artifact_ref is not None and pre_commit and manifests is not None:
-        if manifests.verify_stored(
-            ctx, pre_artifact_ref, pre_commit, data.image_tag, data.image_digest
-        ):
-            verified_stored_keys.add(
-                (pre_artifact_ref.storage_key, pre_commit, data.image_tag, data.image_digest)
-            )
+    _preread_release_external_inputs(
+        db, ctx, project_id, data, manifests, git, compose_bytes_cache, verified_stored_keys
+    )
 
     def execute():
-        nonlocal binding
         project = load_project(db, ctx, project_id)
         if project.status == "ARCHIVED":
             raise ServiceError(409, "CONFLICT", "Project is archived")
@@ -821,9 +923,7 @@ def create(
         if env.project_id != project_id or run.project_id != project_id:
             raise missing()
         if run.source_snapshot_id is not None:
-            snap, _ = resolve_snapshot_artifact_ref(
-                db, ctx, project_id, run.source_snapshot_id
-            )
+            snap, _ = resolve_snapshot_artifact_ref(db, ctx, project_id, run.source_snapshot_id)
             if run.commit_sha != snap.content_sha256:
                 raise ServiceError(
                     409, "AUTHORIZATION_DRIFT", "Snapshot digest does not match run commit_sha"
@@ -835,89 +935,15 @@ def create(
         require_delivery_run(run)
         check_owner(env, None)
         decision, waiver = recheck_delivery_gate(db, ctx, run, env)
-        compose_sha: str | None = None
         if env.deploy_mode == "REPO_COMPOSE":
-            resolved_tag = data.image_tag or f"repo-compose:{run.commit_sha[:12]}"
-            compose_bytes = compose_bytes_cache.get(cache_key)
-            if env.protection_level == "PROTECTED" and compose_bytes is None:
-                raise ServiceError(
-                    422,
-                    "VALIDATION_ERROR",
-                    "Protected REPO_COMPOSE release requires verified committed Compose content",
-                )
-            if compose_bytes is not None:
-                live_overrides = (
-                    dict(
-                        (
-                            (getattr(env, "compose_options_json", None) or {}).get(
-                                "image_overrides"
-                            )
-                            or {}
-                        )
-                    )
-                    or None
-                )
-                try:
-                    validate_repo_compose(
-                        compose_bytes.decode("utf-8"),
-                        env.entry_service or "",
-                        list(env.allowed_bind_prefixes_json or []),
-                        require_digest_locked=(env.protection_level == "PROTECTED"),
-                        image_overrides=live_overrides,
-                    )
-                except (UnicodeDecodeError, ValueError) as exc:
-                    raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
-            resolved_digest, compose_sha = resolve_compose_digest(
-                run.commit_sha,
-                env.compose_file,
-                env.entry_service,
-                compose_bytes,
-                source_snapshot_id=run.source_snapshot_id,
+            resolved_tag, resolved_digest, compose_sha = _resolve_compose_release_target(
+                env, run, data, cache_key, compose_bytes_cache
             )
-            if data.image_digest and data.image_digest != resolved_digest:
-                raise ServiceError(
-                    422,
-                    "VALIDATION_ERROR",
-                    "Caller-supplied image_digest does not match committed Compose release digest",
-                )
         else:
-            if not data.image_tag or not data.image_digest:
-                raise ServiceError(
-                    422,
-                    "VALIDATION_ERROR",
-                    "image_tag and image_digest are required in MANAGED_IMAGE mode",
-                )
-            resolved_tag = data.image_tag
-            resolved_digest = data.image_digest
-            existing = image_manifest(db, ctx, run, resolved_tag, resolved_digest)
-            is_verified_existing = (
-                existing is not None
-                and (existing.storage_key, run.commit_sha, resolved_tag, resolved_digest)
-                in verified_stored_keys
+            compose_sha = None
+            resolved_tag, resolved_digest = _resolve_managed_image_release_target(
+                db, ctx, project_id, run, data, verified_stored_keys, stored, binding_box
             )
-            if not is_verified_existing:
-                build = (
-                    run.client_run_token,
-                    run.external_build_number,
-                    run.commit_sha,
-                    run.controller_identity_sha256,
-                )
-                if not stored or binding != build or stored.sha256 != resolved_digest:
-                    binding = build
-                    raise unverified()
-                if existing is None:
-                    db.add(
-                        Artifact(
-                            workspace_id=ctx.workspace_id,
-                            project_id=project_id,
-                            pipeline_run_id=run.id,
-                            name=resolved_tag,
-                            content_sha256=stored.sha256,
-                            media_type="application/vnd.oci.image.manifest.v1+json",
-                            storage_key=stored.storage_key,
-                            size_bytes=stored.size_bytes,
-                        )
-                    )
         env_sha = environment_config_digest(env, db=db, ctx=ctx)
         recheck_delivery_gate(
             db, ctx, run, env, expected_artifact_digest=resolved_digest
@@ -961,10 +987,10 @@ def create(
     try:
         return command(db, ctx, "release.create", project_id, data, key, execute)
     except ServiceError as exc:
-        if exc.code != "IMAGE_UNVERIFIED" or not binding or not binding[1]:
+        if exc.code != "IMAGE_UNVERIFIED" or not binding_box[0] or not binding_box[0][1]:
             raise
     db.rollback()
-    token, build_num, commit_sha, ctrl = binding
+    token, build_num, commit_sha, ctrl = binding_box[0]
     artifact_store = getattr(manifests, "artifacts", None)
     pub_scope = getattr(artifact_store, "publishing_scope", None)
     with pub_scope(ctx) if callable(pub_scope) else nullcontext():
@@ -996,6 +1022,81 @@ def current_subject(db, ctx, env, subject):
         )
 
 
+def _verify_approval_authorization_snapshots(
+    db, ctx, row, env, run, project, decision, waiver
+) -> None:
+    if not row.environment_config_sha256 or not row.authorization_snapshot_sha256:
+        raise ServiceError(
+            409,
+            "AUTHORIZATION_DRIFT",
+            "Release is missing immutable authorization snapshots; recreate release",
+        )
+    if environment_config_digest(env, db=db, ctx=ctx) != row.environment_config_sha256:
+        raise ServiceError(
+            409, "AUTHORIZATION_DRIFT", "Environment configuration changed since release creation"
+        )
+    if row.automation_policy_sha256:
+        current_auto, _, _ = resolve_effective_automation_policy(db, ctx, project, env=env)
+        if current_auto != row.automation_policy_sha256:
+            raise ServiceError(
+                409, "AUTHORIZATION_DRIFT", "Project automation policy changed since release creation"
+            )
+    expected_auth = authorization_snapshot_digest(
+        run,
+        env,
+        project,
+        decision,
+        waiver,
+        row.image_tag,
+        row.image_digest,
+        is_rollback=row.is_rollback,
+        rollback_target_release_id=row.rollback_target_release_id,
+        db=db,
+        ctx=ctx,
+        commit_sha=row.commit_sha,
+        automation_policy_sha256=row.automation_policy_sha256,
+        compose_content_sha256=row.compose_content_sha256,
+    )
+    if expected_auth != row.authorization_snapshot_sha256:
+        raise ServiceError(
+            409, "AUTHORIZATION_DRIFT", "Release authorization snapshot changed since creation"
+        )
+
+
+def _verify_approval_invariants(db, ctx, row, env, run, data, manifests, verified_key):
+    require_delivery_run(run)
+    check_owner(env, None)
+    if row.version_no != data.version_no:
+        raise ServiceError(409, "STALE_VERSION", "Release changed")
+    if row.status != "PENDING_APPROVAL":
+        raise ServiceError(409, "INVALID_STATE", "Release is not awaiting approval")
+    project = load_project(db, ctx, row.project_id)
+    if project.status == "ARCHIVED":
+        raise ServiceError(409, "CONFLICT", "Project is archived")
+    decision, waiver = recheck_delivery_gate(
+        db, ctx, run, env, expected_artifact_digest=row.image_digest
+    )
+    if row.deploy_mode != env.deploy_mode:
+        raise ServiceError(
+            409, "AUTHORIZATION_DRIFT", "Environment deployment mode changed since release creation"
+        )
+    if env.deploy_mode != "REPO_COMPOSE":
+        art = image_manifest(db, ctx, run, row.image_tag, row.image_digest)
+        if art is None or (
+            manifests is not None
+            and verified_key
+            != (art.storage_key, row.commit_sha, row.image_tag, row.image_digest)
+        ):
+            raise unverified()
+    if run.commit_sha != row.commit_sha:
+        raise ServiceError(409, "GATE_BLOCKED", "Pinned run commit changed")
+    if run.source_snapshot_id is not None:
+        resolve_snapshot_artifact_ref(db, ctx, row.project_id, run.source_snapshot_id)
+    _verify_approval_authorization_snapshots(
+        db, ctx, row, env, run, project, decision, waiver
+    )
+
+
 def approve(db, ctx, identifier, data, key, manifests=None):
     if ctx.role != "admin" or ctx.principal.machine:
         raise forbidden()
@@ -1021,71 +1122,8 @@ def approve(db, ctx, identifier, data, key, manifests=None):
     def execute():
         row = release(db, ctx, identifier)
         run = _load_pipeline_run(db, ctx, row.pipeline_run_id)
-        require_delivery_run(run)
         env = environment(db, ctx, row.environment_id)
-        check_owner(env, None)
-        if row.version_no != data.version_no:
-            raise ServiceError(409, "STALE_VERSION", "Release changed")
-        if row.status != "PENDING_APPROVAL":
-            raise ServiceError(409, "INVALID_STATE", "Release is not awaiting approval")
-        project = load_project(db, ctx, row.project_id)
-        if project.status == "ARCHIVED":
-            raise ServiceError(409, "CONFLICT", "Project is archived")
-        decision, waiver = recheck_delivery_gate(
-            db, ctx, run, env, expected_artifact_digest=row.image_digest
-        )
-        if row.deploy_mode != env.deploy_mode:
-            raise ServiceError(
-                409, "AUTHORIZATION_DRIFT", "Environment deployment mode changed since release creation"
-            )
-        if env.deploy_mode != "REPO_COMPOSE":
-            art = image_manifest(db, ctx, run, row.image_tag, row.image_digest)
-            if art is None or (
-                manifests is not None
-                and verified_key
-                != (art.storage_key, row.commit_sha, row.image_tag, row.image_digest)
-            ):
-                raise unverified()
-        if run.commit_sha != row.commit_sha:
-            raise ServiceError(409, "GATE_BLOCKED", "Pinned run commit changed")
-        if run.source_snapshot_id is not None:
-            resolve_snapshot_artifact_ref(db, ctx, row.project_id, run.source_snapshot_id)
-        if not row.environment_config_sha256 or not row.authorization_snapshot_sha256:
-            raise ServiceError(
-                409,
-                "AUTHORIZATION_DRIFT",
-                "Release is missing immutable authorization snapshots; recreate release",
-            )
-        if environment_config_digest(env, db=db, ctx=ctx) != row.environment_config_sha256:
-            raise ServiceError(
-                409, "AUTHORIZATION_DRIFT", "Environment configuration changed since release creation"
-            )
-        if row.automation_policy_sha256:
-            current_auto, _, _ = resolve_effective_automation_policy(db, ctx, project, env=env)
-            if current_auto != row.automation_policy_sha256:
-                raise ServiceError(
-                    409, "AUTHORIZATION_DRIFT", "Project automation policy changed since release creation"
-                )
-        expected_auth = authorization_snapshot_digest(
-            run,
-            env,
-            project,
-            decision,
-            waiver,
-            row.image_tag,
-            row.image_digest,
-            is_rollback=row.is_rollback,
-            rollback_target_release_id=row.rollback_target_release_id,
-            db=db,
-            ctx=ctx,
-            commit_sha=row.commit_sha,
-            automation_policy_sha256=row.automation_policy_sha256,
-            compose_content_sha256=row.compose_content_sha256,
-        )
-        if expected_auth != row.authorization_snapshot_sha256:
-            raise ServiceError(
-                409, "AUTHORIZATION_DRIFT", "Release authorization snapshot changed since creation"
-            )
+        _verify_approval_invariants(db, ctx, row, env, run, data, manifests, verified_key)
         subject = (
             release(db, ctx, row.rollback_of_release_id) if row.is_rollback else None
         )

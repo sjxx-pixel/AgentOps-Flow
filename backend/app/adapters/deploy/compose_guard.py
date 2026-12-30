@@ -321,6 +321,87 @@ def _check_volume_source(
             raise ValueError(f"Forbidden relative mount target '{source}'")
 
 
+def _validate_top_level_volumes(
+    raw_volumes: Any,
+    declared_volumes: set[str],
+    normalized_prefixes: list[PurePosixPath],
+) -> None:
+    if not isinstance(raw_volumes, dict):
+        return
+    for vcfg in raw_volumes.values():
+        if not isinstance(vcfg, dict):
+            continue
+        driver_opts = vcfg.get("driver_opts")
+        if isinstance(driver_opts, dict) and "device" in driver_opts:
+            _check_volume_source(
+                str(driver_opts["device"]), declared_volumes, normalized_prefixes
+            )
+
+
+def _validate_service_security(
+    svc_name: str, cfg: dict[str, Any], *, require_digest_locked: bool
+) -> None:
+    if require_digest_locked:
+        if cfg.get("build") is not None:
+            raise ValueError(
+                f"Protected REPO_COMPOSE service '{svc_name}' forbids mutable build directive"
+            )
+        image_ref = str(cfg.get("image") or "").strip()
+        if not DIGEST_LOCKED_IMAGE_RE.fullmatch(image_ref):
+            raise ValueError(
+                f"Protected REPO_COMPOSE service '{svc_name}' requires a @sha256 digest-locked image"
+            )
+    if cfg.get("privileged") is True:
+        raise ValueError(f"Service '{svc_name}' sets forbidden privileged: true")
+    net_mode = str(cfg.get("network_mode") or "").strip().lower()
+    if net_mode == "host" or net_mode.startswith(("container:", "service:")):
+        raise ValueError(f"Service '{svc_name}' uses forbidden network_mode '{net_mode}'")
+    for ns_key in ("pid", "ipc", "uts", "cgroup"):
+        if str(cfg.get(ns_key) or "").strip().lower() == "host":
+            raise ValueError(f"Service '{svc_name}' uses forbidden {ns_key}: host")
+    sec_opts = cfg.get("security_opt") or []
+    if isinstance(sec_opts, list):
+        for opt in sec_opts:
+            lowered = str(opt).lower()
+            if "unconfined" in lowered or "disable" in lowered:
+                raise ValueError(
+                    f"Service '{svc_name}' uses forbidden unconfined security_opt"
+                )
+    cap_add = cfg.get("cap_add") or []
+    if isinstance(cap_add, list):
+        for cap in cap_add:
+            norm_cap = str(cap).strip().upper().removeprefix("CAP_")
+            if norm_cap in FORBIDDEN_CAPS:
+                raise ValueError(
+                    f"Service '{svc_name}' requests forbidden capability '{cap}'"
+                )
+    if cfg.get("devices"):
+        raise ValueError(f"Service '{svc_name}' requests forbidden host devices")
+
+
+def _validate_service_volumes(
+    svc_name: str,
+    cfg: dict[str, Any],
+    declared_volumes: set[str],
+    normalized_prefixes: list[PurePosixPath],
+) -> None:
+    volumes = cfg.get("volumes") or []
+    if not isinstance(volumes, list):
+        raise ValueError(f"Service '{svc_name}' volumes must be a list")
+    for vol in volumes:
+        if isinstance(vol, str):
+            parts = vol.split(":")
+            if len(parts) >= 2:
+                _check_volume_source(parts[0], declared_volumes, normalized_prefixes)
+        elif isinstance(vol, dict):
+            vtype = str(vol.get("type") or "volume").lower()
+            src = str(vol.get("source") or "")
+            if vtype == "bind" or "/" in src or src.startswith("."):
+                _check_volume_source(src, declared_volumes, normalized_prefixes)
+        else:
+            raise ValueError(f"Unsupported volume entry in service '{svc_name}'")
+
+
 def validate_repo_compose(
     yaml_text: str,
     entry_service: str,
@@ -354,69 +435,18 @@ def validate_repo_compose(
         )
     raw_volumes = doc.get("volumes")
     declared_volumes = set(raw_volumes.keys()) if isinstance(raw_volumes, dict) else set()
-    if isinstance(raw_volumes, dict):
-        for _vname, vcfg in raw_volumes.items():
-            if isinstance(vcfg, dict):
-                driver_opts = vcfg.get("driver_opts")
-                if isinstance(driver_opts, dict) and "device" in driver_opts:
-                    _check_volume_source(
-                        str(driver_opts["device"]), declared_volumes, normalized_prefixes
-                    )
+    _validate_top_level_volumes(raw_volumes, declared_volumes, normalized_prefixes)
 
     for svc_name, cfg in services.items():
         validate_service_name(str(svc_name))
         if not isinstance(cfg, dict):
             raise ValueError(f"Service '{svc_name}' configuration must be a mapping")
-        if require_digest_locked:
-            if cfg.get("build") is not None:
-                raise ValueError(
-                    f"Protected REPO_COMPOSE service '{svc_name}' forbids mutable build directive"
-                )
-            image_ref = str(cfg.get("image") or "").strip()
-            if not DIGEST_LOCKED_IMAGE_RE.fullmatch(image_ref):
-                raise ValueError(
-                    f"Protected REPO_COMPOSE service '{svc_name}' requires a @sha256 digest-locked image"
-                )
-        if cfg.get("privileged") is True:
-            raise ValueError(f"Service '{svc_name}' sets forbidden privileged: true")
-        net_mode = str(cfg.get("network_mode") or "").strip().lower()
-        if net_mode == "host" or net_mode.startswith("container:") or net_mode.startswith("service:"):
-            raise ValueError(f"Service '{svc_name}' uses forbidden network_mode '{net_mode}'")
-        for ns_key in ("pid", "ipc", "uts", "cgroup"):
-            if str(cfg.get(ns_key) or "").strip().lower() == "host":
-                raise ValueError(f"Service '{svc_name}' uses forbidden {ns_key}: host")
-        sec_opts = cfg.get("security_opt") or []
-        if isinstance(sec_opts, list):
-            for opt in sec_opts:
-                if "unconfined" in str(opt).lower() or "disable" in str(opt).lower():
-                    raise ValueError(
-                        f"Service '{svc_name}' uses forbidden unconfined security_opt"
-                    )
-        cap_add = cfg.get("cap_add") or []
-        if isinstance(cap_add, list):
-            for cap in cap_add:
-                norm_cap = str(cap).strip().upper().removeprefix("CAP_")
-                if norm_cap in FORBIDDEN_CAPS:
-                    raise ValueError(
-                        f"Service '{svc_name}' requests forbidden capability '{cap}'"
-                    )
-        if cfg.get("devices"):
-            raise ValueError(f"Service '{svc_name}' requests forbidden host devices")
-        volumes = cfg.get("volumes") or []
-        if not isinstance(volumes, list):
-            raise ValueError(f"Service '{svc_name}' volumes must be a list")
-        for vol in volumes:
-            if isinstance(vol, str):
-                parts = vol.split(":")
-                if len(parts) >= 2:
-                    _check_volume_source(parts[0], declared_volumes, normalized_prefixes)
-            elif isinstance(vol, dict):
-                vtype = str(vol.get("type") or "volume").lower()
-                src = str(vol.get("source") or "")
-                if vtype == "bind" or "/" in src or src.startswith("."):
-                    _check_volume_source(src, declared_volumes, normalized_prefixes)
-            else:
-                raise ValueError(f"Unsupported volume entry in service '{svc_name}'")
+        _validate_service_security(
+            str(svc_name), cfg, require_digest_locked=require_digest_locked
+        )
+        _validate_service_volumes(
+            str(svc_name), cfg, declared_volumes, normalized_prefixes
+        )
     return doc
 
 

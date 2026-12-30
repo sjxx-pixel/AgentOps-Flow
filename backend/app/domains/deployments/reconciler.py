@@ -347,21 +347,30 @@ def _build_release_spec(
     )
 
 
-def reconcile_release(state, ctx, identifier):
-    # Phase 1: Inspect state & verify pre-dispatch authorization; extract external I/O inputs.
-    pre_check = None
-    initial_version: int | None = None
-    verified_art_ref = None
-    expected_compose_sha: str | None = None
+def _load_release_context(db, ctx, identifier):
+    row = release(db, ctx, identifier)
+    if row.status not in {"DEPLOYING", "VERIFYING_HEALTH"}:
+        return None
+    env = environment(db, ctx, row.environment_id)
+    check_owner(env, row.id)
+    run = db.scalars(scoped(ctx, PipelineRun).where(
+        PipelineRun.id == row.pipeline_run_id, PipelineRun.project_id == row.project_id
+    )).one()
+    project = db.scalar(
+        select(Project).where(
+            Project.workspace_id == ctx.workspace_id, Project.id == row.project_id
+        )
+    )
+    return row, env, run, project
+
+
+def _prepare_pre_dispatch_check(state, ctx, identifier):
+    """Phase 1: Inspect state & verify pre-dispatch authorization; extract external I/O inputs."""
     with state.sessions.begin() as db:
-        row = release(db, ctx, identifier)
-        if row.status not in {"DEPLOYING", "VERIFYING_HEALTH"}:
-            return
-        env = environment(db, ctx, row.environment_id)
-        check_owner(env, row.id)
-        run = db.scalars(scoped(ctx, PipelineRun).where(
-            PipelineRun.id == row.pipeline_run_id, PipelineRun.project_id == row.project_id
-        )).one()
+        loaded = _load_release_context(db, ctx, identifier)
+        if loaded is None:
+            return False, None, None
+        row, env, run, project = loaded
         if run.trigger_type == "REMEDIATION":
             # Only release the mutex if no external submission could have occurred.
             metadata = row.health_check_json or {}
@@ -370,233 +379,170 @@ def reconcile_release(state, ctx, identifier):
             elif metadata.get("recovery") != "VERIFICATION_ONLY":
                 row.health_check_json = {**metadata, "recovery": "VERIFICATION_ONLY"}
                 logger.error("Verification Release %s requires operator reconciliation", row.id)
-            return
-        project = db.scalar(
-            select(Project).where(
-                Project.workspace_id == ctx.workspace_id, Project.id == row.project_id
-            )
-        )
+            return False, None, None
         if project is None:
-            return
+            return False, None, None
         metadata = row.health_check_json or {}
-        first = "dispatch_claimed" not in metadata
-        if first and row.status == "DEPLOYING" and "execution" not in metadata:
-            initial_version = row.version_no
-            try:
-                _validate_pre_dispatch_state(db, ctx, row, env, run, project)
-                if run.source_snapshot_id is not None:
-                    _, snap_art_ref = resolve_snapshot_artifact_ref(
-                        db, ctx, row.project_id, run.source_snapshot_id
-                    )
-                    git_repo = None
-                else:
-                    git_provider, url, _ = require_git_binding(project)
-                    git_repo = RepoRef(url, project.credential_id, provider=git_provider)
-                    snap_art_ref = None
-            except ServiceError as exc:
-                fail(db, ctx, env, row, exc.code, unsubmitted=True)
-                return
-            if env.deploy_mode != "REPO_COMPOSE":
-                art = image_manifest(db, ctx, run, row.image_tag, row.image_digest)
-                if art is None:
-                    fail(db, ctx, env, row, "IMAGE_UNVERIFIED", unsubmitted=True)
-                    return
-                pre_check = (
-                    "OCI",
-                    artifact_ref_for(art),
-                    row.commit_sha,
-                    row.image_tag,
-                    row.image_digest,
-                )
-            elif run.source_snapshot_id is not None:
-                pre_check = (
-                    "SNAPSHOT_COMPOSE",
-                    snap_art_ref,
-                    run.source_snapshot_id,
-                    row.commit_sha,
-                    env.compose_file,
-                    env.entry_service,
-                    list(env.allowed_bind_prefixes_json or []),
-                    env.protection_level,
-                    row.image_digest,
-                    row.compose_content_sha256,
-                    dict(
-                        ((getattr(env, "compose_options_json", None) or {}).get("image_overrides") or {})
-                    ),
-                )
-            else:
-                pre_check = (
-                    "COMPOSE",
-                    git_repo,
-                    None,
-                    row.commit_sha,
-                    env.compose_file,
-                    env.entry_service,
-                    list(env.allowed_bind_prefixes_json or []),
-                    env.protection_level,
-                    row.image_digest,
-                    row.compose_content_sha256,
-                    dict(
-                        ((getattr(env, "compose_options_json", None) or {}).get("image_overrides") or {})
-                    ),
-                )
-
-    # Phase 1b: Perform storage / Git content verification OUTSIDE any open DB transaction (F01, F13, N03).
-    if pre_check is not None:
-        external_error: str | None = None
-        if pre_check[0] == "OCI":
-            _, art_ref, commit_sha, tag, digest = pre_check
-            manifests = getattr(state, "build_manifests", None)
-            if manifests is None or not manifests.verify_stored(
-                ctx, art_ref, commit_sha, tag, digest
-            ):
-                external_error = "IMAGE_UNVERIFIED"
-            else:
-                verified_art_ref = art_ref
-        else:
-            external_error, expected_compose_sha, transient_retry = (
-                _verify_compose_outside_tx(state, ctx, pre_check)
-            )
-            if transient_retry:
-                return
-        if external_error is not None:
-            with state.sessions.begin() as db:
-                row = release(db, ctx, identifier)
-                env = environment(db, ctx, row.environment_id)
-                meta_now = row.health_check_json or {}
-                # Discard stale verification results if another reconciler already claimed/submitted (N01).
-                if (
-                    row.status == "DEPLOYING"
-                    and row.version_no == initial_version
-                    and not {"dispatch_claimed", "execution"}.intersection(meta_now)
-                    and env.locked_by_release_id == row.id
-                ):
-                    fail(db, ctx, env, row, external_error, unsubmitted=True)
-            return
-
-    # Phase 2: Re-check authorization & artifact row atomically, pin controller, and claim dispatch (F01, F10, F12, F20).
-    provider = state.deployment_provider
-    with state.sessions.begin() as db:
-        row = release(db, ctx, identifier)
-        if row.status not in {"DEPLOYING", "VERIFYING_HEALTH"}:
-            return
-        env = environment(db, ctx, row.environment_id)
-        check_owner(env, row.id)
-        run = db.scalars(scoped(ctx, PipelineRun).where(
-            PipelineRun.id == row.pipeline_run_id, PipelineRun.project_id == row.project_id
-        )).one()
-        project = db.scalar(
-            select(Project).where(
-                Project.workspace_id == ctx.workspace_id, Project.id == row.project_id
-            )
-        )
-        if project is None:
-            return
-        metadata = row.health_check_json or {}
-        first = "dispatch_claimed" not in metadata
-        if first and row.status == "DEPLOYING" and "execution" not in metadata:
-            if initial_version is not None and row.version_no != initial_version:
-                return
-            try:
-                _validate_pre_dispatch_state(db, ctx, row, env, run, project)
-                if env.deploy_mode != "REPO_COMPOSE":
-                    art_now = image_manifest(db, ctx, run, row.image_tag, row.image_digest)
-                    if (
-                        art_now is None
-                        or verified_art_ref is None
-                        or (
-                            art_now.workspace_id,
-                            art_now.content_sha256,
-                            art_now.size_bytes,
-                            art_now.storage_key,
-                        )
-                        != (
-                            verified_art_ref.workspace_id,
-                            verified_art_ref.sha256,
-                            verified_art_ref.size_bytes,
-                            verified_art_ref.storage_key,
-                        )
-                    ):
-                        raise ServiceError(
-                            409, "IMAGE_UNVERIFIED", "Pinned image manifest disappeared before dispatch"
-                        )
-            except ServiceError as exc:
-                fail(db, ctx, env, row, exc.code, unsubmitted=True)
-                return
-            settings = (
-                db.scalar(
-                    select(Workspace.jenkins_settings_json).where(
-                        Workspace.id == ctx.workspace_id
-                    )
-                )
-                or {}
-            )
-            jenkins_url = settings.get("url")
-            if isinstance(provider, JenkinsAdapter) and not jenkins_url:
-                raise CIUnavailable("Jenkins controller unconfigured for deployment dispatch")
-            if jenkins_url:
-                row.controller_identity_sha256 = controller_identity(jenkins_url)
-            row.submitted_at = utcnow()
-            row.health_check_json = {"dispatch_claimed": True}
-        if env.locked_until <= utcnow() + timedelta(seconds=40):
-            set_owner(env, row.id, row.id)
+        if "dispatch_claimed" in metadata or row.status != "DEPLOYING" or "execution" in metadata:
+            return True, None, None
+        initial_version = row.version_no
         try:
-            spec = _build_release_spec(
-                db,
-                ctx,
-                row,
-                env,
-                run,
-                project,
-                first=first,
-                expected_compose_sha=expected_compose_sha,
-            )
+            _validate_pre_dispatch_state(db, ctx, row, env, run, project)
+            if run.source_snapshot_id is not None:
+                _, snap_art_ref = resolve_snapshot_artifact_ref(
+                    db, ctx, row.project_id, run.source_snapshot_id
+                )
+                git_repo = None
+            else:
+                git_provider, url, _ = require_git_binding(project)
+                git_repo = RepoRef(url, project.credential_id, provider=git_provider)
+                snap_art_ref = None
         except ServiceError as exc:
-            if first:
-                fail(db, ctx, env, row, exc.code, unsubmitted=True)
-                return
-            raise
-        token = row.client_run_token
-        ctrl_id = row.controller_identity_sha256
-        stored = metadata.get("execution")
-    if not first and isinstance(provider, JenkinsAdapter) and not ctrl_id:
+            fail(db, ctx, env, row, exc.code, unsubmitted=True)
+            return False, None, None
+        if env.deploy_mode != "REPO_COMPOSE":
+            art = image_manifest(db, ctx, run, row.image_tag, row.image_digest)
+            if art is None:
+                fail(db, ctx, env, row, "IMAGE_UNVERIFIED", unsubmitted=True)
+                return False, None, None
+            pre_check = ("OCI", artifact_ref_for(art), row.commit_sha, row.image_tag, row.image_digest)
+        else:
+            overrides = dict(
+                ((getattr(env, "compose_options_json", None) or {}).get("image_overrides") or {})
+            )
+            kind = "SNAPSHOT_COMPOSE" if run.source_snapshot_id is not None else "COMPOSE"
+            source_ref = snap_art_ref if run.source_snapshot_id is not None else git_repo
+            pre_check = (
+                kind,
+                source_ref,
+                run.source_snapshot_id,
+                row.commit_sha,
+                env.compose_file,
+                env.entry_service,
+                list(env.allowed_bind_prefixes_json or []),
+                env.protection_level,
+                row.image_digest,
+                row.compose_content_sha256,
+                overrides,
+            )
+        return True, initial_version, pre_check
+
+
+def _verify_pre_dispatch_outside_tx(state, ctx, identifier, initial_version, pre_check):
+    """Phase 1b: Perform storage / Git content verification OUTSIDE any open DB transaction."""
+    if pre_check is None:
+        return True, None, None
+    verified_art_ref = None
+    expected_compose_sha: str | None = None
+    external_error: str | None = None
+    if pre_check[0] == "OCI":
+        _, art_ref, commit_sha, tag, digest = pre_check
+        manifests = getattr(state, "build_manifests", None)
+        if manifests is None or not manifests.verify_stored(ctx, art_ref, commit_sha, tag, digest):
+            external_error = "IMAGE_UNVERIFIED"
+        else:
+            verified_art_ref = art_ref
+    else:
+        external_error, expected_compose_sha, transient_retry = _verify_compose_outside_tx(
+            state, ctx, pre_check
+        )
+        if transient_retry:
+            return False, None, None
+    if external_error is not None:
         with state.sessions.begin() as db:
             row = release(db, ctx, identifier)
             env = environment(db, ctx, row.environment_id)
             meta_now = row.health_check_json or {}
-            if meta_now.get("recovery") != "UNRESOLVED_LEGACY_CONTROLLER":
-                row.health_check_json = {
-                    **meta_now,
-                    "recovery": "UNRESOLVED_LEGACY_CONTROLLER",
-                }
-                append(
-                    db,
-                    ctx,
-                    "release.legacy_controller_quarantined",
-                    "release",
-                    row.id,
-                    {
-                        "environment_id": env.id,
-                        "had_execution": bool(stored),
-                    },
+            # Discard stale verification results if another reconciler already claimed/submitted (N01).
+            if (
+                row.status == "DEPLOYING"
+                and row.version_no == initial_version
+                and not {"dispatch_claimed", "execution"}.intersection(meta_now)
+                and env.locked_by_release_id == row.id
+            ):
+                fail(db, ctx, env, row, external_error, unsubmitted=True)
+        return False, None, None
+    return True, verified_art_ref, expected_compose_sha
+
+
+def _claim_first_dispatch(db, ctx, row, env, run, project, provider, initial_version, verified_art_ref):
+    if initial_version is not None and row.version_no != initial_version:
+        return False
+    try:
+        _validate_pre_dispatch_state(db, ctx, row, env, run, project)
+        if env.deploy_mode != "REPO_COMPOSE":
+            art_now = image_manifest(db, ctx, run, row.image_tag, row.image_digest)
+            if (
+                art_now is None
+                or verified_art_ref is None
+                or (
+                    art_now.workspace_id,
+                    art_now.content_sha256,
+                    art_now.size_bytes,
+                    art_now.storage_key,
                 )
-                logger.error(
-                    "Legacy claimed Release %s lacks controller_identity_sha256; requires admin recovery",
-                    row.id,
+                != (
+                    verified_art_ref.workspace_id,
+                    verified_art_ref.sha256,
+                    verified_art_ref.size_bytes,
+                    verified_art_ref.storage_key,
                 )
+            ):
+                raise ServiceError(
+                    409, "IMAGE_UNVERIFIED", "Pinned image manifest disappeared before dispatch"
+                )
+    except ServiceError as exc:
+        fail(db, ctx, env, row, exc.code, unsubmitted=True)
+        return False
+    settings = (
+        db.scalar(select(Workspace.jenkins_settings_json).where(Workspace.id == ctx.workspace_id))
+        or {}
+    )
+    jenkins_url = settings.get("url")
+    if isinstance(provider, JenkinsAdapter) and not jenkins_url:
+        raise CIUnavailable("Jenkins controller unconfigured for deployment dispatch")
+    if jenkins_url:
+        row.controller_identity_sha256 = controller_identity(jenkins_url)
+    row.submitted_at = utcnow()
+    row.health_check_json = {"dispatch_claimed": True}
+    return True
+
+
+def _quarantine_legacy_controller(state, ctx, identifier, stored):
+    with state.sessions.begin() as db:
+        row = release(db, ctx, identifier)
+        env = environment(db, ctx, row.environment_id)
+        meta_now = row.health_check_json or {}
+        if meta_now.get("recovery") != "UNRESOLVED_LEGACY_CONTROLLER":
+            row.health_check_json = {**meta_now, "recovery": "UNRESOLVED_LEGACY_CONTROLLER"}
+            append(
+                db,
+                ctx,
+                "release.legacy_controller_quarantined",
+                "release",
+                row.id,
+                {"environment_id": env.id, "had_execution": bool(stored)},
+            )
+            logger.error(
+                "Legacy claimed Release %s lacks controller_identity_sha256; requires admin recovery",
+                row.id,
+            )
+
+
+def _state_redactor(state, ctx):
+    if hasattr(state, "secrets") and hasattr(state, "artifacts"):
+        return redactor_for(state, ctx)
+    return None
+
+
+def _dispatch_or_observe_release(state, ctx, identifier, provider, spec, token, ctrl_id, stored, first):
+    if not first and isinstance(provider, JenkinsAdapter) and not ctrl_id:
+        _quarantine_legacy_controller(state, ctx, identifier, stored)
         return
     if stored:
-        ref = ExecutionRef(
-            client_run_token=token,
-            controller_identity_sha256=ctrl_id,
-            **stored,
-        )
+        ref = ExecutionRef(client_run_token=token, controller_identity_sha256=ctrl_id, **stored)
         observation = provider.observe(ctx, ref)
-        redactor = (
-            redactor_for(state, ctx)
-            if hasattr(state, "secrets") and hasattr(state, "artifacts")
-            else None
-        )
+        redactor = _state_redactor(state, ctx)
         with state.sessions.begin() as db:
             row = release(db, ctx, identifier)
             env = environment(db, ctx, row.environment_id)
@@ -607,32 +553,18 @@ def reconcile_release(state, ctx, identifier):
         try:
             ref = provider.start(ctx, spec, token)
         except DispatchRejected as exc:
-            redactor = (
-                redactor_for(state, ctx)
-                if hasattr(state, "secrets") and hasattr(state, "artifacts")
-                else None
-            )
+            redactor = _state_redactor(state, ctx)
             raw_reason = str(exc).strip()
-            if raw_reason:
-                safe_reason = (
-                    redactor.redact(raw_reason)
-                    if redactor is not None
-                    else Redactor().redact(raw_reason)
-                )[:256]
-            else:
-                safe_reason = "Submission rejected before deployment"
+            safe_reason = (
+                (redactor.redact(raw_reason) if redactor is not None else Redactor().redact(raw_reason))[:256]
+                if raw_reason
+                else "Submission rejected before deployment"
+            )
             with state.sessions.begin() as db:
                 row = release(db, ctx, identifier)
                 env = environment(db, ctx, row.environment_id)
                 check_owner(env, row.id)
-                fail(
-                    db,
-                    ctx,
-                    env,
-                    row,
-                    safe_reason,
-                    unsubmitted=True,
-                )
+                fail(db, ctx, env, row, safe_reason, unsubmitted=True)
             return
     else:
         found = provider.find(ctx, token)
@@ -655,6 +587,57 @@ def reconcile_release(state, ctx, identifier):
                 "build_number": ref.build_number,
             },
         }
+
+
+def reconcile_release(state, ctx, identifier):
+    proceed, initial_version, pre_check = _prepare_pre_dispatch_check(state, ctx, identifier)
+    if not proceed:
+        return
+    ok, verified_art_ref, expected_compose_sha = _verify_pre_dispatch_outside_tx(
+        state, ctx, identifier, initial_version, pre_check
+    )
+    if not ok:
+        return
+
+    # Phase 2: Re-check authorization & artifact row atomically, pin controller, and claim dispatch.
+    provider = state.deployment_provider
+    with state.sessions.begin() as db:
+        loaded = _load_release_context(db, ctx, identifier)
+        if loaded is None or loaded[3] is None:
+            return
+        row, env, run, project = loaded
+        metadata = row.health_check_json or {}
+        first = "dispatch_claimed" not in metadata
+        if first and row.status == "DEPLOYING" and "execution" not in metadata:
+            if not _claim_first_dispatch(
+                db, ctx, row, env, run, project, provider, initial_version, verified_art_ref
+            ):
+                return
+        if env.locked_until <= utcnow() + timedelta(seconds=40):
+            set_owner(env, row.id, row.id)
+        try:
+            spec = _build_release_spec(
+                db,
+                ctx,
+                row,
+                env,
+                run,
+                project,
+                first=first,
+                expected_compose_sha=expected_compose_sha,
+            )
+        except ServiceError as exc:
+            if first:
+                fail(db, ctx, env, row, exc.code, unsubmitted=True)
+                return
+            raise
+        token = row.client_run_token
+        ctrl_id = row.controller_identity_sha256
+        stored = metadata.get("execution")
+
+    _dispatch_or_observe_release(
+        state, ctx, identifier, provider, spec, token, ctrl_id, stored, first
+    )
 
 
 def reconcile_releases(state, ctx):

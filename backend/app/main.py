@@ -133,194 +133,194 @@ def _format_validation_error(
     return summary, {"errors": items}
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
-    settings = settings or Settings()
+_HTTP_ERROR_CODES = {
+    400: "INVALID_HEADER",
+    401: "UNAUTHENTICATED",
+    403: "FORBIDDEN",
+    404: "NOT_FOUND",
+    409: "CONFLICT",
+    413: "TOO_LARGE",
+    422: "VALIDATION_ERROR",
+    503: "DEPENDENCY_UNAVAILABLE",
+}
 
-    @asynccontextmanager
-    async def lifespan(app: FastAPI):
-        command.upgrade(_alembic_config(settings.database_url), "head")
-        engine = create_db_engine(settings.database_url)
-        sessions = sessionmaker(engine)
-        try:
-            master = (
-                base64.b64decode(
-                    settings.agentopsflow_master_key.get_secret_value(), validate=True
-                )
-                if settings.agentopsflow_master_key
-                else installation_secret(
-                    settings.secret_key_file, lambda: secrets.token_bytes(32)
-                )
-            )
-            signing = (
-                settings.jwt_secret_key.get_secret_value().encode()
-                if settings.jwt_secret_key
-                else installation_secret(
-                    settings.secret_key_file.parent / "jwt.key",
-                    lambda: secrets.token_bytes(32),
-                )
-            )
 
-            def lookup(wid: str, subject: str) -> tuple[str, str] | None:
-                with sessions() as db:
-                    row = db.execute(
-                        membership_query(wid).where(
-                            User.identity_provider == "local", User.subject == subject
-                        )
-                    ).one_or_none()
-                    return (
-                        (row[0].id, row[0].password_hash)
-                        if row and row[0].password_hash
-                        else None
-                    )
-
-            git_cred_kinds = tuple(
-                sorted(GIT_HTTP_CREDENTIAL_KINDS | GIT_SSH_CREDENTIAL_KINDS)
-            )
-
-            def git_credential(
-                ctx: AccessContext, identifier: str
-            ) -> SealedSecret | None:
-                with sessions() as db:
-                    row = db.execute(
-                        select(Credential.ciphertext, Credential.key_version).where(
-                            Credential.workspace_id == ctx.workspace_id,
-                            Credential.id == identifier,
-                            Credential.kind.in_(git_cred_kinds),
-                        )
-                    ).one_or_none()
-                    return SealedSecret(*row) if row else None
-
-            def git_policy(ctx: AccessContext) -> GitNetworkPolicy:
-                with sessions() as db:
-                    return load_git_network_policy(db, ctx, settings=settings)
-
-            app.state.settings = settings
-            app.state.companion_replay_cache = CompanionReplayCache()
-            app.state.development_runtime_provider = CompanionCommandRuntimeProvider(app.state)
-            app.state.identity = LocalJwtIdentityAdapter(
-                signing,
-                lookup,
-                session_ttl_minutes=settings.session_ttl_minutes,
-            )
-            app.state.throttle = LoginThrottle()
-            app.state.engine = engine
-            app.state.sessions = sessions
-            app.state.secrets = LocalEncryptedSecretAdapter(master)
-            app.state.knowledge_connectors = build_knowledge_connectors(
-                settings.local_knowledge_roots,
-                shared_control_plane_roots=settings.shared_local_knowledge_roots,
-                host_companion_reader=make_host_companion_file_reader(sessions),
-            )
-            app.state.knowledge = KnowledgeService(
-                sessions,
-                app.state.knowledge_connectors,
-                app.state.secrets,
-                redactor_factory=lambda ctx: redactor_for(app.state, ctx),
-            )
-            app.state.git = RoutingGitProvider(
-                settings.local_git_roots,
-                app.state.secrets,
-                git_credential,
-                policy_lookup=git_policy,
-                mirrors_dir=settings.git_mirrors_dir,
-                ca_bundles_dir=settings.git_ca_bundles_dir,
-            )
-            app.state.remediation_git = RemediationGitAdapter(
-                app.state.git, settings.remediation_repos_dir
-            )
-            app.state.llm = ModelProviders(
-                connect_timeout_seconds=settings.llm_connect_timeout_seconds,
-                diagnose_timeout_seconds=settings.llm_diagnose_timeout_seconds,
-                remediation_timeout_seconds=settings.llm_remediation_timeout_seconds,
-                diagnose_max_tokens=settings.llm_diagnose_max_tokens,
-            )
-            app.state.project_detector = RuleBasedProjectDetector()
-            app.state.pipeline_generator = DeclarativeJenkinsfileGenerator()
-            app.state.artifacts = LocalFsArtifactStore(settings.artifacts_dir)
-            verifier_key_path = settings.secret_key_file.parent / "eval_verifier_ed25519.key"
-            active_verifier_key_id, verifier_pub_key = load_or_bootstrap_verifier_public_key(
-                verifier_key_path
-            )
-            eval_verifier_keys = VerifierKeyRing()
-            eval_verifier_keys.register(verifier_pub_key)
-            app.state.active_verifier_key_id = active_verifier_key_id
-            app.state.eval_verifier_keys = eval_verifier_keys
-            app.state.observability = LangfuseObservabilityAdapter(
-                sessions,
-                app.state.secrets,
-                fallback=StructuredLogObservabilityAdapter(Redactor()),
-                redactor_factory=lambda ctx: redactor_for(app.state, ctx),
-            )
-            with sessions() as db:
-                app.state.bootstrap_workspace_id = bootstrap(db, settings)
-            app.state.ci = JenkinsAdapter(sessions, app.state.secrets)
-            app.state.build_manifests = BuildManifests(app.state.ci, app.state.artifacts)
-            app.state.deployment_provider = JenkinsComposeDeploymentAdapter(sessions, app.state.secrets)
-            app.state.reconcile_lock = Lock()
-            app.state.recover_journals = True
-            stopped = asyncio.Event()
-
-            async def reconcile_loop():
-                while not stopped.is_set():
-                    try:
-                        await asyncio.to_thread(reconcile_once, app)
-                    except Exception:
-                        logging.getLogger(__name__).error("Reconciliation sweep interrupted")
-                    try:
-                        await asyncio.wait_for(stopped.wait(), settings.reconcile_interval_seconds)
-                    except TimeoutError:
-                        pass
-
-            async def heartbeat_loop():
-                while not stopped.is_set():
-                    try:
-                        await asyncio.wait_for(stopped.wait(), 20)
-                    except TimeoutError:
-                        try:
-                            await asyncio.to_thread(renew_leases, app.state)
-                        except Exception:
-                            logging.getLogger(__name__).exception("Deployment lease renewal interrupted")
-
-            workers = ([asyncio.create_task(reconcile_loop()), asyncio.create_task(heartbeat_loop())]
-                       if settings.enable_background_reconciler else [])
-            try:
-                yield
-            finally:
-                stopped.set()
-                await asyncio.gather(*workers)
-        finally:
-            engine.dispose()
-
-    app = FastAPI(lifespan=lifespan)
-    app.include_router(router)
-    app.include_router(local_workspace_router)
-    app.include_router(projects_router)
-    app.include_router(snapshots_router)
-    app.include_router(runs_router)
-    app.include_router(deployments_router)
-    app.include_router(diagnostics_router)
-    app.include_router(webhooks_router)
-    app.include_router(evaluations_router)
-    app.include_router(quality_gates_router)
-    app.include_router(remediations_router)
-    app.include_router(knowledge_router)
-    app.include_router(mcp_router)
-
-    def error(request, status, code, message, details=None):
-        correlation = request.state.correlation_id
-        return JSONResponse(
-            {
-                "error": {
-                    "code": code,
-                    "message": message,
-                    "details": details if isinstance(details, dict) else {},
-                    "correlation_id": correlation,
-                }
-            },
-            status_code=status,
-            headers={"X-Correlation-Id": correlation},
+def _resolve_installation_keys(settings: Settings) -> tuple[bytes, bytes]:
+    master = (
+        base64.b64decode(
+            settings.agentopsflow_master_key.get_secret_value(), validate=True
         )
+        if settings.agentopsflow_master_key
+        else installation_secret(
+            settings.secret_key_file, lambda: secrets.token_bytes(32)
+        )
+    )
+    signing = (
+        settings.jwt_secret_key.get_secret_value().encode()
+        if settings.jwt_secret_key
+        else installation_secret(
+            settings.secret_key_file.parent / "jwt.key",
+            lambda: secrets.token_bytes(32),
+        )
+    )
+    return master, signing
 
+
+def _configure_app_state(
+    app: FastAPI, settings: Settings, engine, sessions: sessionmaker
+) -> None:
+    master, signing = _resolve_installation_keys(settings)
+
+    def lookup(wid: str, subject: str) -> tuple[str, str] | None:
+        with sessions() as db:
+            row = db.execute(
+                membership_query(wid).where(
+                    User.identity_provider == "local", User.subject == subject
+                )
+            ).one_or_none()
+            return (
+                (row[0].id, row[0].password_hash)
+                if row and row[0].password_hash
+                else None
+            )
+
+    git_cred_kinds = tuple(
+        sorted(GIT_HTTP_CREDENTIAL_KINDS | GIT_SSH_CREDENTIAL_KINDS)
+    )
+
+    def git_credential(
+        ctx: AccessContext, identifier: str
+    ) -> SealedSecret | None:
+        with sessions() as db:
+            row = db.execute(
+                select(Credential.ciphertext, Credential.key_version).where(
+                    Credential.workspace_id == ctx.workspace_id,
+                    Credential.id == identifier,
+                    Credential.kind.in_(git_cred_kinds),
+                )
+            ).one_or_none()
+            return SealedSecret(*row) if row else None
+
+    def git_policy(ctx: AccessContext) -> GitNetworkPolicy:
+        with sessions() as db:
+            return load_git_network_policy(db, ctx, settings=settings)
+
+    app.state.settings = settings
+    app.state.companion_replay_cache = CompanionReplayCache()
+    app.state.development_runtime_provider = CompanionCommandRuntimeProvider(app.state)
+    app.state.identity = LocalJwtIdentityAdapter(
+        signing,
+        lookup,
+        session_ttl_minutes=settings.session_ttl_minutes,
+    )
+    app.state.throttle = LoginThrottle()
+    app.state.engine = engine
+    app.state.sessions = sessions
+    app.state.secrets = LocalEncryptedSecretAdapter(master)
+    app.state.knowledge_connectors = build_knowledge_connectors(
+        settings.local_knowledge_roots,
+        shared_control_plane_roots=settings.shared_local_knowledge_roots,
+        host_companion_reader=make_host_companion_file_reader(sessions),
+    )
+    app.state.knowledge = KnowledgeService(
+        sessions,
+        app.state.knowledge_connectors,
+        app.state.secrets,
+        redactor_factory=lambda ctx: redactor_for(app.state, ctx),
+    )
+    app.state.git = RoutingGitProvider(
+        settings.local_git_roots,
+        app.state.secrets,
+        git_credential,
+        policy_lookup=git_policy,
+        mirrors_dir=settings.git_mirrors_dir,
+        ca_bundles_dir=settings.git_ca_bundles_dir,
+    )
+    app.state.remediation_git = RemediationGitAdapter(
+        app.state.git, settings.remediation_repos_dir
+    )
+    app.state.llm = ModelProviders(
+        connect_timeout_seconds=settings.llm_connect_timeout_seconds,
+        diagnose_timeout_seconds=settings.llm_diagnose_timeout_seconds,
+        remediation_timeout_seconds=settings.llm_remediation_timeout_seconds,
+        diagnose_max_tokens=settings.llm_diagnose_max_tokens,
+    )
+    app.state.project_detector = RuleBasedProjectDetector()
+    app.state.pipeline_generator = DeclarativeJenkinsfileGenerator()
+    app.state.artifacts = LocalFsArtifactStore(settings.artifacts_dir)
+    verifier_key_path = settings.secret_key_file.parent / "eval_verifier_ed25519.key"
+    active_verifier_key_id, verifier_pub_key = load_or_bootstrap_verifier_public_key(
+        verifier_key_path
+    )
+    eval_verifier_keys = VerifierKeyRing()
+    eval_verifier_keys.register(verifier_pub_key)
+    app.state.active_verifier_key_id = active_verifier_key_id
+    app.state.eval_verifier_keys = eval_verifier_keys
+    app.state.observability = LangfuseObservabilityAdapter(
+        sessions,
+        app.state.secrets,
+        fallback=StructuredLogObservabilityAdapter(Redactor()),
+        redactor_factory=lambda ctx: redactor_for(app.state, ctx),
+    )
+    with sessions() as db:
+        app.state.bootstrap_workspace_id = bootstrap(db, settings)
+    app.state.ci = JenkinsAdapter(sessions, app.state.secrets)
+    app.state.build_manifests = BuildManifests(app.state.ci, app.state.artifacts)
+    app.state.deployment_provider = JenkinsComposeDeploymentAdapter(sessions, app.state.secrets)
+    app.state.reconcile_lock = Lock()
+    app.state.recover_journals = True
+
+
+def _start_background_workers(
+    app: FastAPI, settings: Settings, stopped: asyncio.Event
+) -> list[asyncio.Task]:
+    if not settings.enable_background_reconciler:
+        return []
+
+    async def reconcile_loop():
+        while not stopped.is_set():
+            try:
+                await asyncio.to_thread(reconcile_once, app)
+            except Exception:
+                logging.getLogger(__name__).error("Reconciliation sweep interrupted")
+            try:
+                await asyncio.wait_for(stopped.wait(), settings.reconcile_interval_seconds)
+            except TimeoutError:
+                pass
+
+    async def heartbeat_loop():
+        while not stopped.is_set():
+            try:
+                await asyncio.wait_for(stopped.wait(), 20)
+            except TimeoutError:
+                try:
+                    await asyncio.to_thread(renew_leases, app.state)
+                except Exception:
+                    logging.getLogger(__name__).exception("Deployment lease renewal interrupted")
+
+    return [
+        asyncio.create_task(reconcile_loop()),
+        asyncio.create_task(heartbeat_loop()),
+    ]
+
+
+def _error_response(request: Request, status: int, code: str, message: str, details=None):
+    correlation = request.state.correlation_id
+    return JSONResponse(
+        {
+            "error": {
+                "code": code,
+                "message": message,
+                "details": details if isinstance(details, dict) else {},
+                "correlation_id": correlation,
+            }
+        },
+        status_code=status,
+        headers={"X-Correlation-Id": correlation},
+    )
+
+
+def _register_middleware_and_handlers(app: FastAPI) -> None:
     @app.middleware("http")
     async def correlate(request: Request, call_next):
         request.state.correlation_id = str(uuid4())
@@ -330,7 +330,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     request.headers["x-correlation-id"]
                 )
         except ServiceError as exc:
-            return error(request, exc.status, exc.code, str(exc), exc.details)
+            return _error_response(request, exc.status, exc.code, str(exc), exc.details)
         response = await call_next(request)
         response.headers["X-Correlation-Id"] = request.state.correlation_id
         ctx = getattr(request.state, "access_context", None)
@@ -354,44 +354,73 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(ServiceError)
     async def service_error(request, exc):
-        return error(request, exc.status, exc.code, str(exc), exc.details)
+        return _error_response(request, exc.status, exc.code, str(exc), exc.details)
 
     @app.exception_handler(RequestValidationError)
     async def invalid(request, exc):
         message, details = _format_validation_error(exc)
-        return error(request, 422, "VALIDATION_ERROR", message, details)
+        return _error_response(request, 422, "VALIDATION_ERROR", message, details)
 
     @app.exception_handler(StaleDataError)
     async def stale(request, exc):
-        return error(request, 409, "STALE_VERSION", "Resource changed concurrently")
+        return _error_response(request, 409, "STALE_VERSION", "Resource changed concurrently")
 
     @app.exception_handler(IntegrityError)
     async def conflict(request, exc):
-        return error(request, 409, "CONFLICT", "Constraint conflict")
+        return _error_response(request, 409, "CONFLICT", "Constraint conflict")
 
     @app.exception_handler(OperationalError)
     async def unavailable(request, exc):
-        return error(request, 503, "DEPENDENCY_UNAVAILABLE", "Database unavailable")
+        return _error_response(request, 503, "DEPENDENCY_UNAVAILABLE", "Database unavailable")
 
     @app.exception_handler(HTTPException)
     async def http_error(request, exc):
-        codes = {
-            400: "INVALID_HEADER",
-            401: "UNAUTHENTICATED",
-            403: "FORBIDDEN",
-            404: "NOT_FOUND",
-            409: "CONFLICT",
-            413: "TOO_LARGE",
-            422: "VALIDATION_ERROR",
-            503: "DEPENDENCY_UNAVAILABLE",
-        }
-        return error(
+        return _error_response(
             request,
             exc.status_code,
-            codes.get(exc.status_code, "HTTP_ERROR"),
+            _HTTP_ERROR_CODES.get(exc.status_code, "HTTP_ERROR"),
             "Request rejected",
         )
 
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or Settings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        command.upgrade(_alembic_config(settings.database_url), "head")
+        engine = create_db_engine(settings.database_url)
+        sessions = sessionmaker(engine)
+        try:
+            _configure_app_state(app, settings, engine, sessions)
+            stopped = asyncio.Event()
+            workers = _start_background_workers(app, settings, stopped)
+            try:
+                yield
+            finally:
+                stopped.set()
+                await asyncio.gather(*workers)
+        finally:
+            engine.dispose()
+
+    app = FastAPI(lifespan=lifespan)
+    for subrouter in (
+        router,
+        local_workspace_router,
+        projects_router,
+        snapshots_router,
+        runs_router,
+        deployments_router,
+        diagnostics_router,
+        webhooks_router,
+        evaluations_router,
+        quality_gates_router,
+        remediations_router,
+        knowledge_router,
+        mcp_router,
+    ):
+        app.include_router(subrouter)
+    _register_middleware_and_handlers(app)
     return app
 
 

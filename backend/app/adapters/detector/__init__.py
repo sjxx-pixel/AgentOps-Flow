@@ -129,6 +129,39 @@ def _dockerfile_ports(text: str) -> list[int]:
     return ports
 
 
+def _first_valid_port(entries: Any) -> int | None:
+    if not isinstance(entries, list):
+        return None
+    for entry in entries:
+        port = _parse_port_value(entry)
+        if port is not None:
+            return port
+    return None
+
+
+def _collect_compose_services(
+    services_map: dict[Any, Any],
+) -> tuple[list[str], dict[str, int], set[str]]:
+    services: list[str] = []
+    service_ports: dict[str, int] = {}
+    published_services: set[str] = set()
+    for raw_name, cfg in services_map.items():
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            continue
+        services.append(raw_name)
+        if not isinstance(cfg, dict):
+            continue
+        published_port = _first_valid_port(cfg.get("ports"))
+        if published_port is not None:
+            service_ports[raw_name] = published_port
+            published_services.add(raw_name)
+            continue
+        exposed_port = _first_valid_port(cfg.get("expose"))
+        if exposed_port is not None:
+            service_ports[raw_name] = exposed_port
+    return services, service_ports, published_services
+
+
 def _compose_topology(
     text: str,
 ) -> tuple[list[str], str | None, int | None]:
@@ -141,30 +174,7 @@ def _compose_topology(
     services_map = doc.get("services")
     if not isinstance(services_map, dict) or not services_map:
         return [], None, None
-    services: list[str] = []
-    service_ports: dict[str, int] = {}
-    published_services: set[str] = set()
-    for raw_name, cfg in services_map.items():
-        if not isinstance(raw_name, str) or not raw_name.strip():
-            continue
-        services.append(raw_name)
-        if not isinstance(cfg, dict):
-            continue
-        ports_list = cfg.get("ports")
-        if isinstance(ports_list, list):
-            for entry in ports_list:
-                port = _parse_port_value(entry)
-                if port is not None:
-                    service_ports.setdefault(raw_name, port)
-                    published_services.add(raw_name)
-                    break
-        expose_list = cfg.get("expose")
-        if raw_name not in service_ports and isinstance(expose_list, list):
-            for entry in expose_list:
-                port = _parse_port_value(entry)
-                if port is not None:
-                    service_ports.setdefault(raw_name, port)
-                    break
+    services, service_ports, published_services = _collect_compose_services(services_map)
     if not services:
         return [], None, None
     app_candidates = [s for s in services if s.lower() not in INFRA_SERVICES] or services
@@ -184,12 +194,10 @@ def _compose_topology(
         ),
     )
     entry = prioritized[0]
-    port = service_ports.get(entry)
-    if port is None:
-        for candidate in prioritized:
-            if candidate in service_ports:
-                port = service_ports[candidate]
-                break
+    port = service_ports.get(entry) or next(
+        (service_ports[candidate] for candidate in prioritized if candidate in service_ports),
+        None,
+    )
     return services, entry, port
 
 
@@ -313,19 +321,83 @@ def _js_source(text: str) -> set[tuple[str, str]]:
     return findings
 
 
-def _manifest(
-    path: PurePosixPath, text: str, neighbors: set[str]
-) -> set[tuple[str, str]]:
-    name = path.name
+def _parse_pyproject_manifest(
+    text: str, neighbors: set[str]
+) -> tuple[set[tuple[str, str]], set[str]]:
+    findings: set[tuple[str, str]] = {("languages", "Python")}
+    dependencies: set[str] = set()
+    doc = tomllib.loads(text)
+    project = _mapping(doc.get("project"))
+    tool = _mapping(doc.get("tool"))
+    poetry = _mapping(tool.get("poetry"))
+    if "pytest" in tool:
+        findings.add(("test_runners", "Pytest"))
+    if "poetry" in tool:
+        findings.add(("package_managers", "poetry"))
+    if "uv" in tool:
+        findings.add(("package_managers", "uv"))
+    if project and not (
+        neighbors.intersection({"uv.lock", "poetry.lock"})
+        or {"uv", "poetry"}.intersection(tool)
+    ):
+        findings.add(("package_managers", "pip"))
+    for values in (
+        project.get("dependencies"),
+        *_mapping(project.get("optional-dependencies")).values(),
+        *_mapping(doc.get("dependency-groups")).values(),
+        poetry.get("dependencies"),
+        poetry.get("dev-dependencies"),
+        *(
+            _mapping(group).get("dependencies")
+            for group in _mapping(poetry.get("group")).values()
+        ),
+        doc.get("packages"),
+        doc.get("dev-packages"),
+    ):
+        dependencies.update(_python_dependencies(values))
+    return findings, dependencies
+
+
+def _parse_package_json_manifest(text: str, neighbors: set[str]) -> set[tuple[str, str]]:
+    findings: set[tuple[str, str]] = set()
+    doc = _mapping(json.loads(text))
+    for key in (
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies",
+    ):
+        findings.update(
+            JS_TOOLS[dep] for dep in _mapping(doc.get(key)) if dep in JS_TOOLS
+        )
+    packages = set().union(
+        *(
+            _mapping(doc.get(key))
+            for key in ("dependencies", "devDependencies", "peerDependencies")
+        )
+    )
+    if packages.intersection({"dify", "dify-client", "@dify/sdk"}):
+        findings.add(("frameworks", "Dify API"))
+    package_manager = doc.get("packageManager")
+    if (
+        isinstance(package_manager, str)
+        and package_manager.partition("@")[0] in JS_LOCKS.values()
+    ):
+        findings.add(("package_managers", package_manager.partition("@")[0]))
+    elif not neighbors.intersection(JS_LOCKS):
+        findings.add(("package_managers", "npm"))
+    if "node" in _mapping(doc.get("engines")):
+        findings.add(("frameworks", "Node.js"))
+    return findings
+
+
+def _manifest_by_filename(name: str) -> set[tuple[str, str]]:
     findings: set[tuple[str, str]] = set()
     if name == "Jenkinsfile":
         findings.add(("container_manifests", "Jenkinsfile"))
     if fnmatchcase(name, "Dockerfile*"):
         findings.add(("container_manifests", "Dockerfile"))
-    if any(
-        fnmatchcase(name, pattern)
-        for pattern in ("docker-compose*.y*ml", "compose*.y*ml")
-    ):
+    if _is_compose_filename(name):
         findings.add(("container_manifests", "Docker Compose"))
     if name in PYTHON_LOCKS:
         findings.update(
@@ -337,75 +409,81 @@ def _manifest(
         findings.add(("languages", "Python"))
     if name == "pytest.ini":
         findings.add(("test_runners", "Pytest"))
+    return findings
+
+
+def _is_compose_filename(name: str) -> bool:
+    return any(
+        fnmatchcase(name, pattern)
+        for pattern in ("docker-compose*.y*ml", "compose*.y*ml")
+    )
+
+
+def _manifest(
+    path: PurePosixPath, text: str, neighbors: set[str]
+) -> set[tuple[str, str]]:
+    name = path.name
+    findings = _manifest_by_filename(name)
     dependencies: set[str] = set()
     try:
         if fnmatchcase(name, "requirements*.txt"):
             findings.update({("languages", "Python"), ("package_managers", "pip")})
             dependencies.update(_python_dependencies(text.splitlines()))
         elif name in {"pyproject.toml", "Pipfile"}:
-            findings.add(("languages", "Python"))
-            doc = tomllib.loads(text)
-            project = _mapping(doc.get("project"))
-            tool = _mapping(doc.get("tool"))
-            poetry = _mapping(tool.get("poetry"))
-            if "pytest" in tool:
-                findings.add(("test_runners", "Pytest"))
-            if "poetry" in tool:
-                findings.add(("package_managers", "poetry"))
-            if "uv" in tool:
-                findings.add(("package_managers", "uv"))
-            if project and not (
-                neighbors.intersection({"uv.lock", "poetry.lock"})
-                or {"uv", "poetry"}.intersection(tool)
-            ):
-                findings.add(("package_managers", "pip"))
-            for values in (
-                project.get("dependencies"),
-                *_mapping(project.get("optional-dependencies")).values(),
-                *_mapping(doc.get("dependency-groups")).values(),
-                poetry.get("dependencies"),
-                poetry.get("dev-dependencies"),
-                *(
-                    _mapping(group).get("dependencies")
-                    for group in _mapping(poetry.get("group")).values()
-                ),
-                doc.get("packages"),
-                doc.get("dev-packages"),
-            ):
-                dependencies.update(_python_dependencies(values))
+            py_findings, py_deps = _parse_pyproject_manifest(text, neighbors)
+            findings.update(py_findings)
+            dependencies.update(py_deps)
         elif name == "package.json":
-            doc = _mapping(json.loads(text))
-            for key in (
-                "dependencies",
-                "devDependencies",
-                "peerDependencies",
-                "optionalDependencies",
-            ):
-                findings.update(
-                    JS_TOOLS[dep] for dep in _mapping(doc.get(key)) if dep in JS_TOOLS
-                )
-            packages = set().union(
-                *(
-                    _mapping(doc.get(key))
-                    for key in ("dependencies", "devDependencies", "peerDependencies")
-                )
-            )
-            if packages.intersection({"dify", "dify-client", "@dify/sdk"}):
-                findings.add(("frameworks", "Dify API"))
-            package_manager = doc.get("packageManager")
-            if (
-                isinstance(package_manager, str)
-                and package_manager.partition("@")[0] in JS_LOCKS.values()
-            ):
-                findings.add(("package_managers", package_manager.partition("@")[0]))
-            elif not neighbors.intersection(JS_LOCKS):
-                findings.add(("package_managers", "npm"))
-            if "node" in _mapping(doc.get("engines")):
-                findings.add(("frameworks", "Node.js"))
+            findings.update(_parse_package_json_manifest(text, neighbors))
     except (ValueError, RecursionError):
         pass
     findings.update(PYTHON_TOOLS[dep] for dep in dependencies if dep in PYTHON_TOOLS)
     return findings
+
+
+def _detect_source_findings(
+    path: PurePosixPath, text: str, datasets: set[PurePosixPath]
+) -> set[tuple[str, str]]:
+    findings: set[tuple[str, str]] = set()
+    if path.suffix in SOURCE_LANGUAGES:
+        findings.add(("languages", SOURCE_LANGUAGES[path.suffix]))
+    if path.suffix == ".py":
+        source_findings, runner, has_test = _python_source(text)
+        findings.update(source_findings)
+        is_deepeval_suite = (
+            has_test
+            and ("frameworks", "DeepEval") in source_findings
+            and (
+                "tests" in path.parts
+                or "eval" in path.parts
+                or path.name.startswith("test_")
+            )
+        )
+        eval_root = next(
+            (parent for parent in path.parents if parent.name == "eval"), None
+        )
+        if is_deepeval_suite or (
+            runner
+            and eval_root
+            and any(
+                dataset.is_relative_to(eval_root)
+                or dataset.parent == eval_root.parent
+                for dataset in datasets
+            )
+        ):
+            findings.add(("frameworks", "Evaluation Script"))
+    elif path.suffix in SOURCE_LANGUAGES:
+        findings.update(_js_source(text))
+    return findings
+
+
+def _is_primary_compose(path: PurePosixPath) -> bool:
+    return path.parent == PurePosixPath(".") and path.name in {
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "compose.yaml",
+        "compose.yml",
+    }
 
 
 def _is_dataset(file: SourceFile) -> bool:
@@ -441,10 +519,7 @@ class RuleBasedProjectDetector:
                 for port in _dockerfile_ports(text):
                     if all(existing != port for existing, _ in dockerfile_ports):
                         dockerfile_ports.append((port, file.path))
-            if any(
-                fnmatchcase(path.name, pattern)
-                for pattern in ("docker-compose*.y*ml", "compose*.y*ml")
-            ):
+            if _is_compose_filename(path.name):
                 compose_files.append(file.path)
                 svcs, entry, c_port = _compose_topology(text)
                 for svc in svcs:
@@ -453,45 +528,12 @@ class RuleBasedProjectDetector:
                     evidence.append(
                         {"field": "compose_services", "value": svc, "path": file.path}
                     )
-                is_primary_compose = path.parent == PurePosixPath(".") and path.name in {
-                    "docker-compose.yml",
-                    "docker-compose.yaml",
-                    "compose.yaml",
-                    "compose.yml",
-                }
-                if entry and (compose_entry is None or is_primary_compose):
+                primary = _is_primary_compose(path)
+                if entry and (compose_entry is None or primary):
                     compose_entry = entry
-                if c_port is not None and (compose_port is None or is_primary_compose):
+                if c_port is not None and (compose_port is None or primary):
                     compose_port = (c_port, file.path)
-            if path.suffix in SOURCE_LANGUAGES:
-                findings.add(("languages", SOURCE_LANGUAGES[path.suffix]))
-            if path.suffix == ".py":
-                source_findings, runner, has_test = _python_source(text)
-                findings.update(source_findings)
-                is_deepeval_suite = (
-                    has_test
-                    and ("frameworks", "DeepEval") in source_findings
-                    and (
-                        "tests" in path.parts
-                        or "eval" in path.parts
-                        or path.name.startswith("test_")
-                    )
-                )
-                eval_root = next(
-                    (parent for parent in path.parents if parent.name == "eval"), None
-                )
-                if is_deepeval_suite or (
-                    runner
-                    and eval_root
-                    and any(
-                        dataset.is_relative_to(eval_root)
-                        or dataset.parent == eval_root.parent
-                        for dataset in datasets
-                    )
-                ):
-                    findings.add(("frameworks", "Evaluation Script"))
-            elif path.suffix in SOURCE_LANGUAGES:
-                findings.update(_js_source(text))
+            findings.update(_detect_source_findings(path, text, datasets))
 
             for field, value in sorted(findings):
                 categories[field].add(value)
