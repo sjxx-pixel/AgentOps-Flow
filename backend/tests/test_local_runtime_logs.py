@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from test_v15_p10a_schema_and_projects import _runtime
-from test_v15_p10b_local_workspace_runtime import API, DEVICE, Workspace
+from test_local_workspace_schema_and_projects import _runtime
+from test_local_workspace_runtime import API, DEVICE, Workspace
 
 from app.adapters.protocols import DevelopmentRuntimeProvider
 from app.models.base import new_id, utcnow

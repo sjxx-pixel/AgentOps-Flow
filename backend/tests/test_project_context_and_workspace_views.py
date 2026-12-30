@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from test_v15_p10a_schema_and_projects import PROFILE, _runtime
-from test_v15_p10b_local_workspace_runtime import API, Workspace
+from test_local_workspace_schema_and_projects import PROFILE, _runtime
+from test_local_workspace_runtime import API, Workspace
 
 from app.models import LocalProjectBinding
 from app.models.base import utcnow

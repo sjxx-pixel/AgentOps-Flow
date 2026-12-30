@@ -21,10 +21,10 @@ from app.domains.deployments.environments import _open_env_bundle
 from app.domains.pipelines.journal import redactor_for
 from app.models import AuditEntry, DeploymentEnvironment
 from app.models.base import new_id
-import test_phase2_eval_and_gates as phase2
-import test_phase3_delivery_and_rollback as phase3
+import test_eval_and_quality_gates as phase2
+import test_delivery_and_rollback as phase3
 
-pytest_plugins = ["test_pipeline_runs_and_jenkins", "test_phase3_delivery_and_rollback"]
+pytest_plugins = ["test_pipeline_runs_and_jenkins", "test_delivery_and_rollback"]
 api = phase2.api
 delivery = phase3.delivery
 API = "/api/v1"

@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 from app.adapters.ci import JenkinsAdapter
 from app.adapters.eval import decode as decode_eval_bundle
 from app.adapters.eval.deterministic_provider import SUTRawResponse
-from test_v14b_attested_execution import build_signed_wire_v2_report
+from test_attested_execution import build_signed_wire_v2_report
 from app.adapters.protocols import CandidateGenerationOutput
 from app.core.attestation import (
     LocalEd25519Signer,

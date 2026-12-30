@@ -8,7 +8,7 @@ import pytest
 
 from app.core.errors import ServiceError
 from app.domains.local_workspace import validate_launch_profile, validate_launch_profile_full
-from test_v15_p10b_local_workspace_runtime import API, Workspace
+from test_local_workspace_runtime import API, Workspace
 
 
 def test_validate_launch_profile_python_envs_and_package_script():
@@ -485,7 +485,7 @@ def test_migration_0010_roundtrip_and_postgres_ddl(tmp_path):
     from alembic.migration import MigrationContext
 
     from app.core.db import create_db_engine
-    from test_v13_migration import INI, seed_0001
+    from test_migration_0003_eval_cache_remediation import INI, seed_0001
 
     url = f"sqlite:///{tmp_path}/m0010.db"
     cfg = Config(str(INI))

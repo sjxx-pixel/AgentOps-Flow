@@ -32,7 +32,7 @@ from app.core.attestation import (
 )
 from app.models import PipelineBlueprint, PipelineRun, Project, QualityGatePolicy
 from app.schemas.projects import SutContract
-from test_v14b_attested_execution import build_signed_wire_v2_report
+from test_attested_execution import build_signed_wire_v2_report
 
 
 def new_id() -> str:

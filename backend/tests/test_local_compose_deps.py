@@ -7,7 +7,7 @@ from pathlib import Path
 from alembic import command
 from alembic.config import Config as AlembicConfig
 import sqlalchemy as sa
-from test_v15_p10b_local_workspace_runtime import API, Workspace
+from test_local_workspace_runtime import API, Workspace
 
 
 def test_compose_deps_config_persists_across_redetect_and_dispatches_commands(authenticated):

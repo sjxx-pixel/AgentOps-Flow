@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
-import test_phase2_eval_and_gates as phase2
+import test_eval_and_quality_gates as phase2
 
 from app.adapters.llm import ModelSuggestions
 

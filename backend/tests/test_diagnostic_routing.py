@@ -26,8 +26,8 @@ from app.models import (
     StageExecution,
     Workspace,
 )
-import test_phase4_diagnostics as phase4
-from test_phase4_diagnostics import add_evaluation, unexpected
+import test_diagnostics as phase4
+from test_diagnostics import add_evaluation, unexpected
 
 pytest_plugins = ["test_pipeline_runs_and_jenkins"]
 diagnostic_run = phase4.diagnostic_run

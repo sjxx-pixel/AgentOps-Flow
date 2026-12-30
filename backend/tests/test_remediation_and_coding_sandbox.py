@@ -27,9 +27,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 import test_domain_boundaries as domain_boundaries
-import test_v13_remediation_lifecycle as rem_lifecycle
+import test_remediation_lifecycle as rem_lifecycle
 from test_projects_and_blueprints import git, initialize, record_tree
-from test_v13_migration import INI, seed_0001
+from test_migration_0003_eval_cache_remediation import INI, seed_0001
 
 from app.adapters.coding_agent import (
     CodingAgentConfig,

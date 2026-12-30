@@ -725,7 +725,7 @@ def _run_protected_http_pipeline(
 
 def test_alembic_0016_migration_roundtrip_pg_ddl_and_legacy_digest_compat(tmp_path):
     """F09: Real 0015 -> 0016 -> 0015 -> 0016 SQLite FK-enforced migration with real relational data + PG DDL."""
-    from test_v13_migration import INI, seed_0001
+    from test_migration_0003_eval_cache_remediation import INI, seed_0001
 
     db_path = tmp_path / "mig_0016_real_data.db"
     url = f"sqlite:///{db_path}"

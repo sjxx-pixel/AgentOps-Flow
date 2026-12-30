@@ -17,7 +17,7 @@ from app.adapters.eval.deterministic_provider import (
     SUTRawResponse,
     compute_full_dataset_sha256,
 )
-from test_v14b_attested_execution import build_signed_wire_v2_report
+from test_attested_execution import build_signed_wire_v2_report
 from app.adapters.protocols import EvalBinding
 from app.core.attestation import LocalEd25519Signer, VerifierKeyRing
 from app.core.config import Settings

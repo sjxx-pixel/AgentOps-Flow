@@ -5,7 +5,7 @@ from datetime import timedelta
 
 import pytest
 from sqlalchemy import select
-from test_v15_p10a_schema_and_projects import PROFILE, _runtime
+from test_local_workspace_schema_and_projects import PROFILE, _runtime
 
 from app.adapters.local_workspace import CompanionCommandRuntimeProvider
 from app.adapters.protocols import DevelopmentRuntimeProvider, DiscoveryRequest

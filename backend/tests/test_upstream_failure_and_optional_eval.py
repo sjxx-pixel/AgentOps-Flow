@@ -26,7 +26,7 @@ from app.main import create_app
 from app.models import Artifact, Base
 from test_pipeline_runs_and_jenkins import API, MockJenkins
 from test_projects_and_blueprints import create_project, git, initialize, record_tree, stage
-from test_v13_migration import INI, seed_0001
+from test_migration_0003_eval_cache_remediation import INI, seed_0001
 
 
 class _RecordingJenkins(MockJenkins):

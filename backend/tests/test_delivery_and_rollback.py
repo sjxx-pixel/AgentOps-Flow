@@ -17,7 +17,7 @@ from app.core.context import AccessContext, Principal
 from app.core.security_guards import controller_identity
 from app.reconciliation import reconcile_once
 from app.models import Artifact, PipelineRun, QualityGateDecision, QualityGatePolicy, Workspace
-import test_phase2_eval_and_gates as phase2
+import test_eval_and_quality_gates as phase2
 
 pytest_plugins = ["test_pipeline_runs_and_jenkins"]
 api = phase2.api

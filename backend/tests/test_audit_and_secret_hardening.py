@@ -16,15 +16,15 @@ from alembic.config import Config
 import sqlalchemy as sa
 from sqlalchemy import select
 
-import test_phase2_eval_and_gates as phase2
-import test_phase3_delivery_and_rollback as phase3
-import test_phase4_diagnostics as phase4
-import test_v13_migration as migration
-import test_v13_orchestration_and_guards as jobs
-import test_v13_remediation_lifecycle as remediation
-import test_v13_statistical_eval_and_cache as stats
+import test_eval_and_quality_gates as phase2
+import test_delivery_and_rollback as phase3
+import test_diagnostics as phase4
+import test_migration_0003_eval_cache_remediation as migration
+import test_orchestration_and_guards as jobs
+import test_remediation_lifecycle as remediation
+import test_statistical_eval_and_cache as stats
 from test_projects_and_blueprints import stage
-from test_v12_multillm_and_gates import PROFILE
+from test_multillm_and_baseline_gates import PROFILE
 
 from app.adapters.ci import DispatchRejected, isolated_checkout
 from app.adapters.protocols import EvalBinding

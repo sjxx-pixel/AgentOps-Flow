@@ -12,8 +12,8 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-import test_phase2_eval_and_gates as phase2
-import test_phase3_delivery_and_rollback as phase3
+import test_eval_and_quality_gates as phase2
+import test_delivery_and_rollback as phase3
 from app.adapters.ci import CIUnavailable, JenkinsAdapter, ReportTooLarge
 from app.adapters.deploy.provenance import BuildManifests
 from app.adapters.protocols import ExecutionRef

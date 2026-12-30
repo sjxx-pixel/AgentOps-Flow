@@ -14,7 +14,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from sqlalchemy import select
-from test_phase4_diagnostics import add_evaluation, configure
+from test_diagnostics import add_evaluation, configure
 from test_projects_and_blueprints import git, initialize, record_tree
 
 from app.adapters.git import RoutingGitProvider

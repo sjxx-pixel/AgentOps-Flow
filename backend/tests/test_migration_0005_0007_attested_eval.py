@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.core.db import create_db_engine
 from app.models import EvalCallRecord
-from test_v13_migration import INI, seed_0001
+from test_migration_0003_eval_cache_remediation import INI, seed_0001
 
 
 def test_migration_0005_populated_upgrade_downgrade_guard_and_pg_ddl(tmp_path: Path):

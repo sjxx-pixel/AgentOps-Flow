@@ -10,8 +10,8 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import select
 
-import test_phase2_eval_and_gates as phase2
-from test_v12_multillm_and_gates import context, PROFILE
+import test_eval_and_quality_gates as phase2
+from test_multillm_and_baseline_gates import context, PROFILE
 from app.adapters.protocols import EvalBinding
 from app.core.errors import ServiceError
 from app.core.eval_policy import evaluation_options, compute_cache_key

@@ -35,10 +35,10 @@ from app.domains.deployments import releases
 from app.models.base import new_id
 from app.reconciliation import reconcile_once
 from app.schemas.deployments import ComposeDeploymentOptions
-import test_phase2_eval_and_gates as phase2  # type: ignore[import-not-found]
-import test_phase3_delivery_and_rollback as phase3  # type: ignore[import-not-found]
+import test_eval_and_quality_gates as phase2  # type: ignore[import-not-found]
+import test_delivery_and_rollback as phase3  # type: ignore[import-not-found]
 
-pytest_plugins = ["test_pipeline_runs_and_jenkins", "test_phase3_delivery_and_rollback"]
+pytest_plugins = ["test_pipeline_runs_and_jenkins", "test_delivery_and_rollback"]
 api = phase2.api
 delivery = phase3.delivery
 API = "/api/v1"

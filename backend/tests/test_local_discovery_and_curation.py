@@ -9,9 +9,9 @@ from alembic.migration import MigrationContext
 
 from app.core.db import create_db_engine
 from app.models import Project
-from test_v13_migration import INI, seed_0001
-from test_v15_p10a_schema_and_projects import PROFILE
-from test_v15_p10b_local_workspace_runtime import API, Workspace
+from test_migration_0003_eval_cache_remediation import INI, seed_0001
+from test_local_workspace_schema_and_projects import PROFILE
+from test_local_workspace_runtime import API, Workspace
 
 
 def test_migration_0009_round_trip(tmp_path):

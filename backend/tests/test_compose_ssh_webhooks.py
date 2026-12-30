@@ -252,6 +252,100 @@ volumes:
     )
 
 
+def _make_private_gitee_transport(sha: str, sha2: str) -> httpx.MockTransport:
+    commit_meta = {
+        "message": "feat: multi-container agent",
+        "committer": {"date": "2026-12-12T00:00:00Z"},
+    }
+
+    def mock_git(req: httpx.Request) -> httpx.Response:
+        p = req.url.path
+        if p.endswith("/oschina/private-agent"):
+            return httpx.Response(200, json={"default_branch": "main"})
+        if p.endswith("/branches/main"):
+            return httpx.Response(200, json={"name": "main", "commit": {"sha": sha}})
+        if p.endswith("/branches"):
+            return httpx.Response(200, json=[{"name": "main", "commit": {"sha": sha}}])
+        if p.endswith((f"/commits/{sha}", f"/commits/{sha2}")):
+            c_sha = sha2 if p.endswith(sha2) else sha
+            return httpx.Response(200, json={"sha": c_sha, "commit": commit_meta})
+        if p.endswith("/commits"):
+            return httpx.Response(200, json=[{"sha": sha, "commit": commit_meta}])
+        if "/git/trees/" in p:
+            return httpx.Response(200, json={"tree": [], "truncated": False})
+        raise AssertionError(f"Unhandled mock Git path: {req.method} {p}")
+
+    return httpx.MockTransport(mock_git)
+
+
+def _make_phase6_jenkins_transport(
+    synced_creds: list[tuple[str, str]], created_jobs: dict[str, str]
+) -> httpx.MockTransport:
+    queue_to_build: dict[str, tuple[str, int, str]] = {}
+    build_tokens: dict[tuple[str, int], str] = {}
+    seq = 0
+
+    def mock_jenkins(req: httpx.Request) -> httpx.Response:
+        nonlocal seq
+        p = req.url.path
+        if p in ("/crumbIssuer/api/json", "/computer/trusted-cd-1/api/json") or (
+            p.startswith("/credentials/store/system/domain/_/credential/") and p.endswith("/config.xml")
+        ) or p.endswith("/artifact/marker.txt"):
+            return httpx.Response(404)
+        if p == "/credentials/store/system/domain/_/createCredentials":
+            root = ET.fromstring(req.content)
+            synced_creds.append((root.findtext("id") or "", root.findtext("username") or ""))
+            return httpx.Response(200)
+        if p.endswith("/config.xml"):
+            name = p.split("/")[2]
+            return httpx.Response(200 if req.method != "GET" or name in created_jobs else 404)
+        if p == "/createItem":
+            xml = ET.fromstring(req.content)
+            created_jobs[req.url.params["name"]] = xml.findtext("definition/script") or ""
+            return httpx.Response(200)
+        if p.endswith("/buildWithParameters"):
+            from urllib.parse import parse_qs
+
+            job = p.split("/")[2]
+            token = parse_qs(req.content.decode())["CLIENT_RUN_TOKEN"][0]
+            seq += 1
+            qid = str(10 + seq)
+            queue_to_build[qid] = (job, seq, token)
+            build_tokens[(job, seq)] = token
+            return httpx.Response(201, headers={"Location": f"/queue/item/{qid}/"})
+        if p.startswith("/queue/item/") and p.endswith("/api/json"):
+            _, bnum, _ = queue_to_build[p.split("/")[3]]
+            return httpx.Response(200, json={"executable": {"number": bnum}})
+        if p.endswith("/api/json") and p.startswith("/job/") and p.split("/")[3].isdigit():
+            job, bnum = p.split("/")[2], int(p.split("/")[3])
+            tok = build_tokens.get((job, bnum), "")
+            return httpx.Response(
+                200,
+                json={
+                    "building": False,
+                    "result": "SUCCESS",
+                    "timestamp": 1700000000000,
+                    "duration": 1000,
+                    "actions": [{"parameters": [{"name": "CLIENT_RUN_TOKEN", "value": tok}]}],
+                },
+            )
+        if p.endswith("/wfapi/describe"):
+            stages = (
+                [{"name": "deploy", "status": "SUCCESS"}, {"name": "verify-health", "status": "SUCCESS"}]
+                if p.split("/")[2].startswith("aof-cd-")
+                else [{"name": "checkout", "status": "SUCCESS"}, {"name": "unit_tests", "status": "SUCCESS"}]
+            )
+            return httpx.Response(200, json={"stages": stages})
+        if p.endswith("/logText/progressiveText"):
+            body = b"ok\n" if int(req.url.params.get("start", "0")) == 0 else b""
+            return httpx.Response(200, content=body, headers={"X-Text-Size": "3"})
+        if p.endswith("/testReport/api/json"):
+            return httpx.Response(200, json={"passCount": 1, "failCount": 0, "skipCount": 0, "suites": []})
+        raise AssertionError(f"Unhandled mock Jenkins path: {req.method} {p}")
+
+    return httpx.MockTransport(mock_jenkins)
+
+
 def test_ac24_ac26_private_git_checkout_remote_ssh_and_signed_webhooks(
     authenticated, tmp_path, monkeypatch
 ):
@@ -297,46 +391,7 @@ def test_ac24_ac26_private_git_checkout_remote_ssh_and_signed_webhooks(
     # Mock Git provider for private Gitee repo
     sha = "d" * 40
     sha2 = "e" * 40
-
-    def mock_git(req: httpx.Request) -> httpx.Response:
-        p = req.url.path
-        if p.endswith("/oschina/private-agent"):
-            return httpx.Response(200, json={"default_branch": "main"})
-        if p.endswith("/branches/main"):
-            return httpx.Response(200, json={"name": "main", "commit": {"sha": sha}})
-        if p.endswith("/branches"):
-            return httpx.Response(200, json=[{"name": "main", "commit": {"sha": sha}}])
-        if p.endswith(f"/commits/{sha}") or p.endswith(f"/commits/{sha2}"):
-            c_sha = sha2 if p.endswith(sha2) else sha
-            return httpx.Response(
-                200,
-                json={
-                    "sha": c_sha,
-                    "commit": {
-                        "message": "feat: multi-container agent",
-                        "committer": {"date": "2026-12-12T00:00:00Z"},
-                    },
-                },
-            )
-        if p.endswith("/commits"):
-            return httpx.Response(
-                200,
-                json=[
-                    {
-                        "sha": sha,
-                        "commit": {
-                            "message": "feat: multi-container agent",
-                            "committer": {"date": "2026-12-12T00:00:00Z"},
-                        },
-                    }
-                ],
-            )
-        if "/git/trees/" in p:
-            return httpx.Response(200, json={"tree": [], "truncated": False})
-        raise AssertionError(f"Unhandled mock Git path: {req.method} {p}")
-
-    git_transport = httpx.MockTransport(mock_git)
-    app.state.git.transport = git_transport
+    app.state.git.transport = _make_private_gitee_transport(sha, sha2)
 
     proj = client.post(
         f"{API}/projects",
@@ -506,94 +561,7 @@ def test_ac24_ac26_private_git_checkout_remote_ssh_and_signed_webhooks(
     # 3. Reconcile CI + Auto-Deploy -> verify Jenkins receives private Git credential sync + SSH CD job without raw secrets in job XML!
     synced_creds: list[tuple[str, str]] = []
     created_jobs: dict[str, str] = {}
-    queue_to_build: dict[str, tuple[str, int, str]] = {}
-    build_tokens: dict[tuple[str, int], str] = {}
-    seq = 0
-
-    def mock_jenkins(req: httpx.Request) -> httpx.Response:
-        nonlocal seq
-        p = req.url.path
-        if p == "/crumbIssuer/api/json" or p == "/computer/trusted-cd-1/api/json":
-            return httpx.Response(404)
-        if p.startswith("/credentials/store/system/domain/_/credential/") and p.endswith("/config.xml"):
-            return httpx.Response(404)
-        if p == "/credentials/store/system/domain/_/createCredentials":
-            root = ET.fromstring(req.content)
-            synced_creds.append((root.findtext("id") or "", root.findtext("username") or ""))
-            return httpx.Response(200)
-        if p.endswith("/config.xml"):
-            if req.method == "GET":
-                name = p.split("/")[2]
-                return httpx.Response(200 if name in created_jobs else 404)
-            return httpx.Response(200)
-        if p == "/createItem":
-            name = req.url.params["name"]
-            xml = ET.fromstring(req.content)
-            created_jobs[name] = xml.findtext("definition/script") or ""
-            return httpx.Response(200)
-        if p.endswith("/buildWithParameters"):
-            job = p.split("/")[2]
-            from urllib.parse import parse_qs
-
-            token = parse_qs(req.content.decode())["CLIENT_RUN_TOKEN"][0]
-            seq += 1
-            qid = str(10 + seq)
-            queue_to_build[qid] = (job, seq, token)
-            build_tokens[(job, seq)] = token
-            return httpx.Response(201, headers={"Location": f"/queue/item/{qid}/"})
-        if p.startswith("/queue/item/") and p.endswith("/api/json"):
-            qid = p.split("/")[3]
-            _, bnum, _ = queue_to_build[qid]
-            return httpx.Response(200, json={"executable": {"number": bnum}})
-        if p.endswith("/api/json") and p.startswith("/job/") and p.split("/")[3].isdigit():
-            job = p.split("/")[2]
-            bnum = int(p.split("/")[3])
-            tok = build_tokens.get((job, bnum), "")
-            return httpx.Response(
-                200,
-                json={
-                    "building": False,
-                    "result": "SUCCESS",
-                    "timestamp": 1700000000000,
-                    "duration": 1000,
-                    "actions": [{"parameters": [{"name": "CLIENT_RUN_TOKEN", "value": tok}]}],
-                },
-            )
-        if p.endswith("/wfapi/describe"):
-            job = p.split("/")[2]
-            if job.startswith("aof-cd-"):
-                return httpx.Response(
-                    200,
-                    json={
-                        "stages": [
-                            {"name": "deploy", "status": "SUCCESS"},
-                            {"name": "verify-health", "status": "SUCCESS"},
-                        ]
-                    },
-                )
-            return httpx.Response(
-                200,
-                json={
-                    "stages": [
-                        {"name": "checkout", "status": "SUCCESS"},
-                        {"name": "unit_tests", "status": "SUCCESS"},
-                    ]
-                },
-            )
-        if p.endswith("/logText/progressiveText"):
-            start = int(req.url.params.get("start", "0"))
-            body = b"ok\n" if start == 0 else b""
-            return httpx.Response(200, content=body, headers={"X-Text-Size": "3"})
-        if p.endswith("/testReport/api/json"):
-            return httpx.Response(
-                200,
-                json={"passCount": 1, "failCount": 0, "skipCount": 0, "suites": []},
-            )
-        if p.endswith("/artifact/marker.txt"):
-            return httpx.Response(404)
-        raise AssertionError(f"Unhandled mock Jenkins path: {req.method} {p}")
-
-    j_transport = httpx.MockTransport(mock_jenkins)
+    j_transport = _make_phase6_jenkins_transport(synced_creds, created_jobs)
     app.state.ci.transport = j_transport
     app.state.deployment_provider = JenkinsComposeDeploymentAdapter(
         app.state.sessions, app.state.secrets, j_transport

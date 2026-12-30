@@ -40,7 +40,7 @@ from app.models import (
 from app.models.base import new_id, utcnow
 from app.schemas.projects import ProjectView
 from test_projects_and_blueprints import initialize
-from test_v13_migration import INI, seed_0001
+from test_migration_0003_eval_cache_remediation import INI, seed_0001
 
 TABLES = {
     "development_hosts",

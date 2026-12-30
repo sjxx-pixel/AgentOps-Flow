@@ -48,7 +48,7 @@ from app.schemas.evaluations import (
 )
 from app.schemas.governance import ModelProfile, ObservabilitySettings
 from app.schemas.quality_gates import PolicyInput
-from test_v13_migration import INI, seed_0001
+from test_migration_0003_eval_cache_remediation import INI, seed_0001
 
 
 def test_migration_0019_populated_sqlite_round_trip_and_pg_ddl(tmp_path: Path):

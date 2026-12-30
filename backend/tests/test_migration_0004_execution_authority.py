@@ -14,7 +14,7 @@ from app.models import DeploymentEnvironment, EvalRun, PipelineRun, Release
 from app.schemas.deployments import ReleaseView
 from app.schemas.evaluations import EvalRunView
 from app.schemas.runs import RunView
-from test_v13_migration import INI, seed_0001, snapshot
+from test_migration_0003_eval_cache_remediation import INI, seed_0001, snapshot
 
 
 @pytest.fixture

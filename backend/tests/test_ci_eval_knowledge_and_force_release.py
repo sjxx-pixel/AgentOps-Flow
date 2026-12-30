@@ -42,9 +42,9 @@ from test_projects_and_blueprints import (
     record_tree,
     stage,
 )
-import test_phase2_eval_and_gates as phase2
-from test_v12_multillm_and_gates import MODELS, PROFILE, credential
-from test_v15_p10b_local_workspace_runtime import Workspace as LocalWorkspaceFixture
+import test_eval_and_quality_gates as phase2
+from test_multillm_and_baseline_gates import MODELS, PROFILE, credential
+from test_local_workspace_runtime import Workspace as LocalWorkspaceFixture
 
 pytest_plugins = ["test_pipeline_runs_and_jenkins"]
 api = phase2.api

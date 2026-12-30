@@ -13,9 +13,9 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-import test_phase2_eval_and_gates as phase2
+import test_eval_and_quality_gates as phase2
 from test_projects_and_blueprints import stage
-from test_v12_multillm_and_gates import MODELS, PROFILE, credential
+from test_multillm_and_baseline_gates import MODELS, PROFILE, credential
 
 from app.adapters.ci import inject_eval_credentials
 from app.core.context import AccessContext, Principal

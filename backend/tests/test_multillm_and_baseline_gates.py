@@ -11,7 +11,7 @@ from xml.etree import ElementTree as ET
 import httpx
 import pytest
 from sqlalchemy import select
-import test_phase2_eval_and_gates as phase2
+import test_eval_and_quality_gates as phase2
 
 from app.adapters.eval import DeepEvalProvider, EgressDenied
 from app.adapters.llm import ModelConfig, ModelProviders
@@ -630,26 +630,74 @@ def test_audit_hardening_local_endpoint_and_scheduled_live_mode(api, tmp_path):
         assert row.failure_reason == "EVALUATOR_FAILURE"
 
 
-def test_grounded_qa_4probe_overfitting_and_missing_report_gate(api, tmp_path):
+class _SimulatedDeploymentTarget:
+    def __init__(self):
+        self.executions = {}
+
+    def start(self, ctx, spec, token):
+        from app.adapters.protocols import ExecutionRef
+
+        self.executions[token] = spec
+        return ExecutionRef("sim-target", token, None, 1)
+
+    def find(self, ctx, token):
+        from app.adapters.protocols import ExecutionRef, LookupResult
+
+        return LookupResult("FOUND", ExecutionRef("sim-target", token, None, 1))
+
+    def observe(self, ctx, ref):
+        from app.adapters.protocols import DeploymentSnapshot
+
+        return DeploymentSnapshot("HEALTHY", {"passed": True}, {"passed": True})
+
+
+def _run_grounded_demo_suite(
+    demo_dir: Path, tmp_path: Path, dataset_version_id: str, profile_name: str, run_id: str
+) -> dict:
     import os
     import subprocess
     import sys
-    from app.adapters.protocols import DeploymentSnapshot, ExecutionRef, LookupResult
+
+    sub_env = {
+        **os.environ,
+        "PYTHONPATH": str(demo_dir),
+        "AGENT_PROFILE": profile_name,
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    # Unit tests stay 10/10 green on BOTH healthy and overfitted candidates!
+    unit = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q"],
+        cwd=demo_dir,
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "10 passed" in unit.stdout
+    out_path = tmp_path / f"grounded_{profile_name}_{run_id}.json"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "eval.run_eval",
+            "--dataset",
+            "eval/dataset_v1.jsonl",
+            "--output",
+            str(out_path),
+            "--pipeline-run-id",
+            run_id,
+            "--dataset-version-id",
+            dataset_version_id,
+        ],
+        cwd=demo_dir,
+        env=sub_env,
+        check=True,
+    )
+    return json.loads(out_path.read_text(encoding="utf-8"))
+
+
+def test_grounded_qa_4probe_overfitting_and_missing_report_gate(api, tmp_path):
     from app.models import Artifact
-
-    class SimulatedTarget:
-        def __init__(self):
-            self.executions = {}
-
-        def start(self, ctx, spec, token):
-            self.executions[token] = spec
-            return ExecutionRef("sim-target", token, None, 1)
-
-        def find(self, ctx, token):
-            return LookupResult("FOUND", ExecutionRef("sim-target", token, None, 1))
-
-        def observe(self, ctx, ref):
-            return DeploymentSnapshot("HEALTHY", {"passed": True}, {"passed": True})
 
     app, request, original, *_ = api
     jenkins = api[5]
@@ -716,7 +764,7 @@ def test_grounded_qa_4probe_overfitting_and_missing_report_gate(api, tmp_path):
         201,
         json={"name": "Staging", "require_manual_approval": False},
     ).json()
-    target = SimulatedTarget()
+    target = _SimulatedDeploymentTarget()
     app.state.deployment_provider = target
 
     stages_with_eval = [
@@ -736,42 +784,7 @@ def test_grounded_qa_4probe_overfitting_and_missing_report_gate(api, tmp_path):
     ).json()
 
     def run_demo_suite(profile_name: str, run_id: str) -> dict:
-        sub_env = {
-            **os.environ,
-            "PYTHONPATH": str(demo_dir),
-            "AGENT_PROFILE": profile_name,
-            "PYTHONDONTWRITEBYTECODE": "1",
-        }
-        # Unit tests stay 10/10 green on BOTH healthy and overfitted candidates!
-        unit = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q"],
-            cwd=demo_dir,
-            env=sub_env,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        assert "10 passed" in unit.stdout
-        out_path = tmp_path / f"grounded_{profile_name}_{run_id}.json"
-        subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "eval.run_eval",
-                "--dataset",
-                "eval/dataset_v1.jsonl",
-                "--output",
-                str(out_path),
-                "--pipeline-run-id",
-                run_id,
-                "--dataset-version-id",
-                dsv["id"],
-            ],
-            cwd=demo_dir,
-            env=sub_env,
-            check=True,
-        )
-        return json.loads(out_path.read_text(encoding="utf-8"))
+        return _run_grounded_demo_suite(demo_dir, tmp_path, dsv["id"], profile_name, run_id)
 
     active_report: dict | None = None
 
