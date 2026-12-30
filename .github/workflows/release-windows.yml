@@ -1,0 +1,282 @@
+name: Release Windows Desktop Installer
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]*"
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release-windows:
+    name: Build Unified Sidecar (backend + hostd + mcp), Installers & SLSA Provenance
+    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout tagged commit with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tag originates from protected main branch
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tagName = $env:GITHUB_REF_NAME
+          if ($tagName -notmatch '^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$') {
+            throw "Invalid release tag format '$tagName'. Expected SemVer tag vX.Y.Z."
+          }
+          $releaseVer = $Matches[1]
+
+          git fetch --no-tags "https://github.com/$($env:GITHUB_REPOSITORY).git" "+refs/heads/main:refs/remotes/origin/main"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to fetch origin/main from $($env:GITHUB_REPOSITORY)."
+          }
+
+          git merge-base --is-ancestor "$($env:GITHUB_SHA)" refs/remotes/origin/main
+          if ($LASTEXITCODE -ne 0) {
+            throw "SECURITY GATE BLOCKED: Tag '$tagName' ($($env:GITHUB_SHA)) is NOT an ancestor of origin/main."
+          }
+
+          $isProtected = (gh api "repos/$($env:GITHUB_REPOSITORY)/branches/main" --jq .protected).Trim()
+          if ($LASTEXITCODE -ne 0 -or $isProtected -ne 'true') {
+            throw "SECURITY GATE BLOCKED: Branch 'main' on $($env:GITHUB_REPOSITORY) is not protected (protected=$isProtected)."
+          }
+
+          "RELEASE_VERSION=$releaseVer" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Verified tag $tagName ($($env:GITHUB_SHA)) is on protected branch main (version=$releaseVer)."
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify workspace manifest version parity and code-health guard
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import tomllib
+
+          expected = os.environ["RELEASE_VERSION"].strip()
+          manifests = {
+              "backend/pyproject.toml": tomllib.loads(Path("backend/pyproject.toml").read_text("utf-8"))["project"]["version"],
+              "hostd/pyproject.toml": tomllib.loads(Path("hostd/pyproject.toml").read_text("utf-8"))["project"]["version"],
+              "frontend/package.json": json.loads(Path("frontend/package.json").read_text("utf-8"))["version"],
+              "desktop/package.json": json.loads(Path("desktop/package.json").read_text("utf-8"))["version"],
+              "desktop/src-tauri/Cargo.toml": tomllib.loads(Path("desktop/src-tauri/Cargo.toml").read_text("utf-8"))["package"]["version"],
+              "desktop/src-tauri/tauri.conf.json": json.loads(Path("desktop/src-tauri/tauri.conf.json").read_text("utf-8"))["version"],
+          }
+          proto_txt = Path("backend/app/mcp/protocol.py").read_text("utf-8")
+          m = re.search(r'_SERVER_INFO\s*=\s*\{[^}]*"version"\s*:\s*"([^"]+)"', proto_txt)
+          manifests["backend/app/mcp/protocol.py"] = m.group(1) if m else "<missing>"
+
+          mismatches = {k: v for k, v in manifests.items() if v != expected}
+          if mismatches:
+              raise SystemExit(f"Tag/manifest version mismatch for {expected!r}: {mismatches!r}")
+          print(f"All 7 workspace manifests match tag version {expected}.")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "Manifest version parity check failed." }
+
+          python scripts/check_code_health.py
+          if ($LASTEXITCODE -ne 0) { throw "Code health check failed." }
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            desktop/package-lock.json
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "desktop/src-tauri -> target"
+
+      - name: Install Python unified sidecar (backend + aof-hostd + mcp) and Node dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m venv backend/.venv
+          if ($LASTEXITCODE -ne 0) { throw "Failed to create backend/.venv" }
+
+          .\backend\.venv\Scripts\python.exe -m pip install --upgrade pip pyinstaller certifi ./backend ./hostd
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install backend + aof-hostd + PyInstaller into backend/.venv" }
+
+          npm --prefix frontend ci
+          if ($LASTEXITCODE -ne 0) { throw "frontend npm ci failed" }
+
+          npm --prefix desktop ci
+          if ($LASTEXITCODE -ne 0) { throw "desktop npm ci failed" }
+
+      - name: Build and smoke-test unified sidecar (backend + aof-hostd + mcp + ci-stack)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm --prefix desktop run build:sidecar
+          if ($LASTEXITCODE -ne 0) { throw "Unified sidecar build failed" }
+
+          $sidecarExe = "desktop/src-tauri/sidecar/aof-sidecar.exe"
+          if (-not (Test-Path $sidecarExe)) {
+            throw "Expected sidecar executable missing at $sidecarExe"
+          }
+          foreach ($role in @("backend", "hostd", "mcp")) {
+            & $sidecarExe $role --help | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+              throw "Frozen sidecar smoke test failed for role '$role'"
+            }
+          }
+          foreach ($requiredPath in @(
+            "desktop/src-tauri/ci-stack/jenkins/common/aof_snapshot_fetch.py",
+            "desktop/src-tauri/ci-stack/jenkins/agent-untrusted/aof_eval_runner.py",
+            "desktop/src-tauri/ci-stack/jenkins/agent-untrusted/aof_eval/sut_http_mapping.py"
+          )) {
+            if (-not (Test-Path $requiredPath)) {
+              throw "Expected staged CI stack file missing: $requiredPath"
+            }
+          }
+
+      - name: Build Tauri Windows installers (NSIS .exe and WiX .msi) and run Rust tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm --prefix desktop run build
+          if ($LASTEXITCODE -ne 0) { throw "Tauri installer build failed" }
+
+          cargo test --manifest-path desktop/src-tauri/Cargo.toml --lib
+          if ($LASTEXITCODE -ne 0) { throw "Desktop Rust unit tests failed" }
+
+      - name: Stage release artifacts and generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:RELEASE_VERSION
+          $exeName = "AgentOpsFlow_${ver}_x64-setup.exe"
+          $msiName = "AgentOpsFlow_${ver}_x64_en-US.msi"
+          $exeSrc = "desktop/src-tauri/target/release/bundle/nsis/$exeName"
+          $msiSrc = "desktop/src-tauri/target/release/bundle/msi/$msiName"
+
+          foreach ($f in @($exeSrc, $msiSrc)) {
+            if (-not (Test-Path $f)) {
+              throw "Expected installer artifact not found: $f"
+            }
+            $sizeMb = [Math]::Round(((Get-Item $f).Length / 1MB), 2)
+            if ($sizeMb -lt 20) {
+              throw "Installer $f is unexpectedly small (${sizeMb} MB); unified Python/hostd sidecar may be missing."
+            }
+            Write-Host "Verified $f (${sizeMb} MB)"
+          }
+
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          Copy-Item -Path $exeSrc -Destination "dist-release/$exeName" -Force
+          Copy-Item -Path $msiSrc -Destination "dist-release/$msiName" -Force
+
+          $exeSha = (Get-FileHash -Algorithm SHA256 "dist-release/$exeName").Hash.ToLowerInvariant()
+          $msiSha = (Get-FileHash -Algorithm SHA256 "dist-release/$msiName").Hash.ToLowerInvariant()
+          $sumsContent = "${exeSha}  ${exeName}`n${msiSha}  ${msiName}`n"
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path dist-release).Path "SHA256SUMS.txt"), $sumsContent, [System.Text.UTF8Encoding]::new($false))
+
+          "EXE_NAME=$exeName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MSI_NAME=$msiName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "EXE_SHA256=$exeSha" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MSI_SHA256=$msiSha" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Generated SHA256SUMS.txt:`n$sumsContent"
+
+      - name: Generate SLSA build provenance attestations
+        id: attest
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: "dist-release/*"
+
+      - name: Publish GitHub Release with installers, SHA256SUMS.txt, and verification notes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTESTATION_URL: ${{ steps.attest.outputs.attestation-url }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $ver = $env:RELEASE_VERSION
+          $repo = $env:GITHUB_REPOSITORY
+          $sha = $env:GITHUB_SHA
+          $runUrl = "$($env:GITHUB_SERVER_URL)/$repo/actions/runs/$($env:GITHUB_RUN_ID)"
+
+          $notes = @"
+          ## AgentOpsFlow ``$tag`` — Pre-1.0 Developer Edition (Cloud-Built Windows Installers)
+
+          Built automatically on an ephemeral GitHub-hosted ``windows-latest`` runner from protected ``main`` commit ``$sha`` ([Workflow Run]($runUrl)), bundling the Tauri 2 zero-port desktop shell, unified Python sidecar (``backend`` + ``aof-hostd`` + ``mcp``), and self-contained Docker CI/Eval templates.
+
+          ### SHA-256 Checksums (``SHA256SUMS.txt``)
+
+          | Artifact | Format | SHA-256 |
+          | --- | --- | --- |
+          | ``$($env:EXE_NAME)`` | NSIS Per-User Installer (Recommended) | ``$($env:EXE_SHA256)`` |
+          | ``$($env:MSI_NAME)`` | Windows MSI Package | ``$($env:MSI_SHA256)`` |
+
+          ### Verify SLSA Build Provenance & Checksum
+
+          ```powershell
+          # 1. Cryptographically verify GitHub Actions SLSA build provenance (requires GitHub CLI)
+          gh attestation verify $($env:EXE_NAME) -R $repo
+          gh attestation verify $($env:MSI_NAME) -R $repo
+
+          # 2. Verify SHA-256 checksum in PowerShell
+          (Get-FileHash -Algorithm SHA256 .\$($env:EXE_NAME)).Hash.ToLower()
+          ```
+
+          > **Important Security Note — SLSA Build Provenance ≠ Authenticode Code Signing:**
+          > ``actions/attest-build-provenance`` cryptographically proves that these binaries were compiled in an uncompromised GitHub Actions environment directly from commit ``$sha`` on ``$repo`` (Attestation: $($env:ATTESTATION_URL)).
+          > However, build provenance **does NOT remove Windows SmartScreen's "Unknown Publisher" ("未知发布者") prompt**, which requires a commercial or foundation Authenticode code-signing certificate (e.g., SignPath Foundation or Azure Trusted Signing). Verify provenance with ``gh attestation verify`` above before clicking *More info → Run anyway* on Windows.
+
+          Full technical changelog: [``CHANGELOG.md``](https://github.com/$repo/blob/$tag/CHANGELOG.md)
+          "@
+
+          $notesLines = ($notes -split "`r?`n") | ForEach-Object { $_ -replace '^          ', '' }
+          $notesPath = Join-Path $PWD "release-notes.md"
+          [System.IO.File]::WriteAllText($notesPath, ($notesLines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+
+          $isPrerelease = $ver.Contains('-')
+          gh release view $tag --repo $repo *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "dist-release/$($env:EXE_NAME)" "dist-release/$($env:MSI_NAME)" "dist-release/SHA256SUMS.txt" --clobber --repo $repo
+            if ($LASTEXITCODE -ne 0) { throw "Failed to upload release assets to existing release $tag" }
+            $editArgs = @("release", "edit", $tag, "--title", "AgentOpsFlow $tag (Pre-1.0 Developer Edition)", "--notes-file", $notesPath, "--repo", $repo)
+            if ($isPrerelease) { $editArgs += "--prerelease" } else { $editArgs += "--latest" }
+            & gh @editArgs
+            if ($LASTEXITCODE -ne 0) { throw "Failed to update release metadata for $tag" }
+          } else {
+            $createArgs = @(
+              "release", "create", $tag,
+              "dist-release/$($env:EXE_NAME)",
+              "dist-release/$($env:MSI_NAME)",
+              "dist-release/SHA256SUMS.txt",
+              "--verify-tag",
+              "--title", "AgentOpsFlow $tag (Pre-1.0 Developer Edition)",
+              "--notes-file", $notesPath,
+              "--repo", $repo
+            )
+            if ($isPrerelease) { $createArgs += "--prerelease" } else { $createArgs += "--latest" }
+            & gh @createArgs
+            if ($LASTEXITCODE -ne 0) { throw "Failed to create GitHub Release $tag" }
+          }
