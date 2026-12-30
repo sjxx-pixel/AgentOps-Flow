@@ -20,11 +20,34 @@ STACK_FIELDS = (
 )
 PYTHON_TOOLS = {
     "fastapi": ("frameworks", "FastAPI"),
+    "flask": ("frameworks", "Flask"),
+    "litestar": ("frameworks", "Litestar"),
+    "streamlit": ("frameworks", "Streamlit"),
+    "gradio": ("frameworks", "Gradio"),
+    "chainlit": ("frameworks", "Chainlit"),
     "langchain": ("frameworks", "LangChain"),
     "langchain-core": ("frameworks", "LangChain"),
     "langgraph": ("frameworks", "LangGraph"),
     "llama-index": ("frameworks", "LlamaIndex"),
     "llama-index-core": ("frameworks", "LlamaIndex"),
+    "pydantic-ai": ("frameworks", "PydanticAI"),
+    "pydantic-ai-slim": ("frameworks", "PydanticAI"),
+    "openai-agents": ("frameworks", "OpenAI Agents"),
+    "crewai": ("frameworks", "CrewAI"),
+    "autogen": ("frameworks", "AutoGen"),
+    "autogen-agentchat": ("frameworks", "AutoGen"),
+    "autogen-core": ("frameworks", "AutoGen"),
+    "pyautogen": ("frameworks", "AutoGen"),
+    "dspy": ("frameworks", "DSPy"),
+    "dspy-ai": ("frameworks", "DSPy"),
+    "agno": ("frameworks", "Agno"),
+    "smolagents": ("frameworks", "Smolagents"),
+    "haystack-ai": ("frameworks", "Haystack"),
+    "semantic-kernel": ("frameworks", "Semantic Kernel"),
+    "mcp": ("frameworks", "MCP"),
+    "fastmcp": ("frameworks", "MCP"),
+    "mem0ai": ("frameworks", "Mem0"),
+    "litellm": ("frameworks", "LiteLLM"),
     "dify": ("frameworks", "Dify API"),
     "dify-client": ("frameworks", "Dify API"),
     "deepeval": ("frameworks", "DeepEval"),
@@ -33,14 +56,30 @@ PYTHON_TOOLS = {
 JS_TOOLS = {
     "vue": ("frameworks", "Vue"),
     "react": ("frameworks", "React"),
+    "next": ("frameworks", "Next.js"),
+    "nuxt": ("frameworks", "Nuxt"),
+    "hono": ("frameworks", "Hono"),
+    "@nestjs/core": ("frameworks", "NestJS"),
+    "ai": ("frameworks", "Vercel AI SDK"),
+    "@langchain/core": ("frameworks", "LangChain.js"),
+    "@langchain/langgraph": ("frameworks", "LangGraph.js"),
+    "@mastra/core": ("frameworks", "Mastra"),
+    "@modelcontextprotocol/sdk": ("frameworks", "MCP"),
+    "llamaindex": ("frameworks", "LlamaIndex.TS"),
     "vitest": ("test_runners", "Vitest"),
+    "jest": ("test_runners", "Jest"),
+    "@playwright/test": ("test_runners", "Playwright"),
+    "mocha": ("test_runners", "Mocha"),
     "typescript": ("languages", "TypeScript"),
     "@types/node": ("frameworks", "Node.js"),
     "express": ("frameworks", "Node.js"),
     "fastify": ("frameworks", "Node.js"),
 }
 PYTHON_IMPORTS = {
-    name.replace("-", "_"): finding for name, finding in PYTHON_TOOLS.items()
+    **{name.replace("-", "_"): finding for name, finding in PYTHON_TOOLS.items()},
+    "agents": ("frameworks", "OpenAI Agents"),
+    "haystack": ("frameworks", "Haystack"),
+    "mem0": ("frameworks", "Mem0"),
 }
 SOURCE_LANGUAGES = {
     ".py": "Python",
@@ -49,8 +88,25 @@ SOURCE_LANGUAGES = {
     ".js": "JavaScript",
     ".jsx": "JavaScript",
 }
-PYTHON_LOCKS = {"Pipfile": "pip", "poetry.lock": "poetry", "uv.lock": "uv"}
-JS_LOCKS = {"package-lock.json": "npm", "pnpm-lock.yaml": "pnpm", "yarn.lock": "yarn"}
+PYTHON_LOCKS = {
+    "Pipfile": "pip",
+    "Pipfile.lock": "pip",
+    "poetry.lock": "poetry",
+    "uv.lock": "uv",
+    "pdm.lock": "pdm",
+}
+CONDA_MANIFESTS = frozenset(
+    {"environment.yml", "environment.yaml", "conda.yml", "conda.yaml"}
+)
+JS_LOCKS = {
+    "package-lock.json": "npm",
+    "pnpm-lock.yaml": "pnpm",
+    "pnpm-workspace.yaml": "pnpm",
+    "yarn.lock": "yarn",
+    "bun.lock": "bun",
+    "bun.lockb": "bun",
+}
+KNOWN_JS_PACKAGE_MANAGERS = frozenset({"npm", "pnpm", "yarn", "bun"})
 DIFY_ROUTES = ("/v1/chat-messages", "/v1/workflows/run")
 AGENT_ROUTE = re.compile(r"/(?:chat|invoke|agent)(?:/|$)")
 JS_IMPORT = re.compile(
@@ -336,15 +392,19 @@ def _parse_pyproject_manifest(
         findings.add(("package_managers", "poetry"))
     if "uv" in tool:
         findings.add(("package_managers", "uv"))
+    if "pdm" in tool:
+        findings.add(("package_managers", "pdm"))
     if project and not (
-        neighbors.intersection({"uv.lock", "poetry.lock"})
-        or {"uv", "poetry"}.intersection(tool)
+        neighbors.intersection({"uv.lock", "poetry.lock", "pdm.lock"})
+        or {"uv", "poetry", "pdm"}.intersection(tool)
     ):
         findings.add(("package_managers", "pip"))
+    pdm_dev = _mapping(_mapping(tool.get("pdm")).get("dev-dependencies"))
     for values in (
         project.get("dependencies"),
         *_mapping(project.get("optional-dependencies")).values(),
         *_mapping(doc.get("dependency-groups")).values(),
+        *pdm_dev.values(),
         poetry.get("dependencies"),
         poetry.get("dev-dependencies"),
         *(
@@ -356,6 +416,20 @@ def _parse_pyproject_manifest(
     ):
         dependencies.update(_python_dependencies(values))
     return findings, dependencies
+
+
+def _detect_js_test_script(test_script: str) -> str | None:
+    if "vitest" in test_script:
+        return "Vitest"
+    if "jest" in test_script:
+        return "Jest"
+    if "playwright" in test_script:
+        return "Playwright"
+    if "mocha" in test_script:
+        return "Mocha"
+    if "bun test" in test_script or "--test" in test_script:
+        return "Node Test"
+    return None
 
 
 def _parse_package_json_manifest(text: str, neighbors: set[str]) -> set[tuple[str, str]]:
@@ -379,23 +453,36 @@ def _parse_package_json_manifest(text: str, neighbors: set[str]) -> set[tuple[st
     if packages.intersection({"dify", "dify-client", "@dify/sdk"}):
         findings.add(("frameworks", "Dify API"))
     package_manager = doc.get("packageManager")
-    if (
-        isinstance(package_manager, str)
-        and package_manager.partition("@")[0] in JS_LOCKS.values()
-    ):
-        findings.add(("package_managers", package_manager.partition("@")[0]))
+    pm_head = (
+        package_manager.partition("@")[0].strip()
+        if isinstance(package_manager, str)
+        else ""
+    )
+    if pm_head in KNOWN_JS_PACKAGE_MANAGERS:
+        findings.add(("package_managers", pm_head))
     elif not neighbors.intersection(JS_LOCKS):
         findings.add(("package_managers", "npm"))
+    runner = _detect_js_test_script(
+        str(_mapping(doc.get("scripts")).get("test") or "").lower()
+    )
+    if runner:
+        findings.add(("test_runners", runner))
     if "node" in _mapping(doc.get("engines")):
         findings.add(("frameworks", "Node.js"))
     return findings
 
 
+def _is_dockerfile_name(name: str) -> bool:
+    low = name.lower()
+    return fnmatchcase(name, "Dockerfile*") or fnmatchcase(low, "*.dockerfile")
+
+
 def _manifest_by_filename(name: str) -> set[tuple[str, str]]:
     findings: set[tuple[str, str]] = set()
+    low = name.lower()
     if name == "Jenkinsfile":
         findings.add(("container_manifests", "Jenkinsfile"))
-    if fnmatchcase(name, "Dockerfile*"):
+    if _is_dockerfile_name(name):
         findings.add(("container_manifests", "Dockerfile"))
     if _is_compose_filename(name):
         findings.add(("container_manifests", "Docker Compose"))
@@ -403,12 +490,23 @@ def _manifest_by_filename(name: str) -> set[tuple[str, str]]:
         findings.update(
             {("languages", "Python"), ("package_managers", PYTHON_LOCKS[name])}
         )
+    if low in CONDA_MANIFESTS:
+        findings.update({("languages", "Python"), ("package_managers", "conda")})
+    if name in {"setup.py", "setup.cfg"}:
+        findings.update({("languages", "Python"), ("package_managers", "pip")})
     if name in JS_LOCKS:
         findings.add(("package_managers", JS_LOCKS[name]))
     if name == ".python-version":
         findings.add(("languages", "Python"))
-    if name == "pytest.ini":
+    if name in {"pytest.ini", "tox.ini"}:
         findings.add(("test_runners", "Pytest"))
+    for pattern, runner in (
+        ("vitest.config.*", "Vitest"),
+        ("jest.config.*", "Jest"),
+        ("playwright.config.*", "Playwright"),
+    ):
+        if fnmatchcase(low, pattern):
+            findings.add(("test_runners", runner))
     return findings
 
 
@@ -417,6 +515,19 @@ def _is_compose_filename(name: str) -> bool:
         fnmatchcase(name, pattern)
         for pattern in ("docker-compose*.y*ml", "compose*.y*ml")
     )
+
+
+def _conda_dependencies(text: str) -> set[str]:
+    doc = yaml.safe_load(text)
+    if not isinstance(doc, dict) or not isinstance(doc.get("dependencies"), list):
+        return set()
+    flat_deps: list[str] = []
+    for entry in doc["dependencies"]:
+        if isinstance(entry, str):
+            flat_deps.append(entry)
+        elif isinstance(entry, dict) and isinstance(entry.get("pip"), list):
+            flat_deps.extend(x for x in entry["pip"] if isinstance(x, str))
+    return _python_dependencies(flat_deps)
 
 
 def _manifest(
@@ -433,9 +544,16 @@ def _manifest(
             py_findings, py_deps = _parse_pyproject_manifest(text, neighbors)
             findings.update(py_findings)
             dependencies.update(py_deps)
+        elif name in {"setup.py", "setup.cfg"}:
+            quoted_reqs = re.findall(
+                r"""['"]([A-Za-z0-9][A-Za-z0-9_.-]*\s*(?:[<>=~!][^'"]*)?)['"]""", text
+            )
+            dependencies.update(_python_dependencies(quoted_reqs))
+        elif name.lower() in CONDA_MANIFESTS:
+            dependencies.update(_conda_dependencies(text))
         elif name == "package.json":
             findings.update(_parse_package_json_manifest(text, neighbors))
-    except (ValueError, RecursionError):
+    except (ValueError, RecursionError, yaml.YAMLError):
         pass
     findings.update(PYTHON_TOOLS[dep] for dep in dependencies if dep in PYTHON_TOOLS)
     return findings
@@ -515,7 +633,7 @@ class RuleBasedProjectDetector:
             path = PurePosixPath(file.path)
             text = file.content.decode("utf-8-sig", errors="replace")
             findings = _manifest(path, text, neighbors[path.parent])
-            if fnmatchcase(path.name, "Dockerfile*"):
+            if _is_dockerfile_name(path.name):
                 for port in _dockerfile_ports(text):
                     if all(existing != port for existing, _ in dockerfile_ports):
                         dockerfile_ports.append((port, file.path))

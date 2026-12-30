@@ -276,13 +276,33 @@ def _extract_detected_dockerfiles(detected_paths: tuple[str, ...]) -> list[str]:
         if not safe or safe == ".":
             continue
         p = PurePosixPath(safe)
-        if not fnmatchcase(p.name, "Dockerfile*"):
+        if not (fnmatchcase(p.name, "Dockerfile*") or fnmatchcase(p.name.lower(), "*.dockerfile")):
             continue
         if safe not in seen:
             seen.add(safe)
             found.append(safe)
     found.sort(key=lambda f: (0 if f == "Dockerfile" else 1, f.count("/"), f))
     return found
+
+
+def _extract_detected_python_dirs(detected_paths: tuple[str, ...]) -> list[str]:
+    dirs: list[str] = []
+    seen: set[str] = set()
+    for raw in detected_paths:
+        safe = _safe_rel_path(raw)
+        if not safe or safe == ".":
+            continue
+        p = PurePosixPath(safe)
+        if p.name not in {"pyproject.toml", "Pipfile", "setup.py", "setup.cfg"} and not fnmatchcase(
+            p.name, "requirements*.txt"
+        ):
+            continue
+        parent = "." if p.parent == PurePosixPath(".") else p.parent.as_posix()
+        if parent not in seen:
+            seen.add(parent)
+            dirs.append(parent)
+    dirs.sort(key=lambda d: (0 if d == "." else 1, d.count("/"), d))
+    return dirs
 
 
 def _extract_detected_req_files(detected_paths: tuple[str, ...]) -> list[str]:
@@ -302,11 +322,30 @@ def _extract_detected_req_files(detected_paths: tuple[str, ...]) -> list[str]:
     return found
 
 
+def _python_locate_snippet(detected_py_dirs: list[str]) -> str:
+    if not detected_py_dirs or detected_py_dirs[0] == ".":
+        return ""
+    lines = ['PY_DIR="."', 'if [ ! -f pyproject.toml ] && [ ! -f setup.py ] && [ ! -f requirements.txt ]; then']
+    for d in detected_py_dirs:
+        if d == ".":
+            continue
+        q = shlex.quote(d)
+        lines.append(
+            f'  if [ "$PY_DIR" = "." ] && ( [ -f {q}/pyproject.toml ] || [ -f {q}/setup.py ] || [ -f {q}/requirements.txt ] ); then PY_DIR={q}; fi'
+        )
+    lines.append("fi")
+    return "\n".join(lines)
+
+
 def _python_dependency_setup(
-    managers: list[str], detected_req_files: list[str]
+    managers: list[str], detected_req_files: list[str], detected_py_dirs: list[str] = ()
 ) -> list[str]:
+    locate = _python_locate_snippet(detected_py_dirs)
+    cd_open = f'{locate}\n(cd "$PY_DIR"\n' if locate else ""
+    cd_close = "\n)" if locate else ""
     if "uv" in managers:
         uv_sync = (
+            f"{cd_open}"
             'UV_FLAGS=""\n'
             "if [ -f pyproject.toml ]; then\n"
             '  UV_FLAGS="$(python3 -c '
@@ -319,11 +358,14 @@ def _python_dependency_setup(
             "' 2>/dev/null || true)\"\n"
             "fi\n"
             "# shellcheck disable=SC2086\n"
-            "uv sync --locked $UV_FLAGS"
+            "if [ -f uv.lock ]; then uv sync --locked $UV_FLAGS; else uv sync $UV_FLAGS; fi"
+            f"{cd_close}"
         )
         return [uv_sync]
     if "poetry" in managers:
-        return ["POETRY_VIRTUALENVS_IN_PROJECT=true poetry install --no-interaction"]
+        return [f"{cd_open}POETRY_VIRTUALENVS_IN_PROJECT=true poetry install --no-interaction{cd_close}"]
+    if "pdm" in managers:
+        return [f"{cd_open}pdm install --no-self{cd_close}"]
     extra_req_files = [
         f
         for f in detected_req_files
@@ -526,25 +568,44 @@ def _defaults(
     python = (
         "Python" in stack["languages"]
         or "Pytest" in stack["test_runners"]
-        or bool({"pip", "poetry", "uv"}.intersection(managers))
+        or bool({"pip", "poetry", "uv", "pdm", "conda"}.intersection(managers))
     )
     node = bool(
         {"JavaScript", "TypeScript"}.intersection(stack["languages"])
-        or {"Node.js", "Vue", "React"}.intersection(stack["frameworks"])
-        or "Vitest" in stack["test_runners"]
+        or {"Node.js", "Vue", "React", "Next.js", "Nuxt", "Hono", "NestJS"}.intersection(
+            stack["frameworks"]
+        )
+        or bool({"Vitest", "Jest", "Playwright", "Mocha", "Node Test"}.intersection(stack["test_runners"]))
         or {"npm", "yarn", "pnpm", "bun"}.intersection(managers)
     )
     dependency_setup: list[str] = []
     lint: list[str] = []
     unit: list[str] = []
     integration: list[str] = []
-    interpreter = "if [ -x .venv/bin/python ]; then PY=.venv/bin/python; else PY=/opt/aof-pybase/bin/python; fi"
+    py_dirs = _extract_detected_python_dirs(detected_paths)
+    py_locate = _python_locate_snippet(py_dirs)
+    interpreter = (
+        f'{py_locate}\nif [ -x "$PY_DIR/.venv/bin/python" ]; then PY="$(cd "$PY_DIR" && pwd)/.venv/bin/python"; '
+        "elif [ -x .venv/bin/python ]; then PY=.venv/bin/python; else PY=/opt/aof-pybase/bin/python; fi"
+        if py_locate
+        else "if [ -x .venv/bin/python ]; then PY=.venv/bin/python; else PY=/opt/aof-pybase/bin/python; fi"
+    )
     if python:
         dependency_setup.extend(
-            _python_dependency_setup(managers, _extract_detected_req_files(detected_paths))
+            _python_dependency_setup(
+                managers, _extract_detected_req_files(detected_paths), py_dirs
+            )
         )
         lint.extend((interpreter, '"$PY" -m compileall -q -x "/[.][^/]+" .'))
-        unit.extend((interpreter, '"$PY" -m pytest --junitxml=junit-unit.xml'))
+        if py_locate:
+            unit.extend(
+                (
+                    interpreter,
+                    'ROOT_DIR="$(pwd)"\n(cd "$PY_DIR" && "$PY" -m pytest --junitxml="$ROOT_DIR/junit-unit.xml")',
+                )
+            )
+        else:
+            unit.extend((interpreter, '"$PY" -m pytest --junitxml=junit-unit.xml'))
         integration.extend(_python_integration_command(interpreter))
     if node:
         n_dep, n_lint, n_unit, n_int = _node_stage_commands(

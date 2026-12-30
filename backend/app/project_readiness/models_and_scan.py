@@ -275,6 +275,11 @@ def _scan_snapshot_archive(
     dotenv_example = _decode_bounded(extras.get(".env.example"))
     if dotenv_example is None:
         dotenv_example = _decode_bounded(extras.get(".env.sample"))
+    if dotenv_example is None and compose_path and "/" in compose_path:
+        c_dir = compose_path.rsplit("/", 1)[0]
+        dotenv_example = files.get(f"{c_dir}/.env.example") or files.get(
+            f"{c_dir}/.env.sample"
+        )
     return _RepoSnapshot(
         status="SNAPSHOT_SCANNED",
         commit_sha=content_sha256,
@@ -337,6 +342,11 @@ def _scan_repository(
     dotenv_example = _safe_read_text(state.git, ctx, repo, sha, ".env.example")
     if dotenv_example is None:
         dotenv_example = _safe_read_text(state.git, ctx, repo, sha, ".env.sample")
+    if dotenv_example is None and compose_path and "/" in compose_path:
+        c_dir = compose_path.rsplit("/", 1)[0]
+        dotenv_example = _safe_read_text(
+            state.git, ctx, repo, sha, f"{c_dir}/.env.example"
+        ) or _safe_read_text(state.git, ctx, repo, sha, f"{c_dir}/.env.sample")
     # Existence check only for `.env` — content is immediately discarded, never inspected or returned.
     tracked_dotenv = _safe_read_text(state.git, ctx, repo, sha, ".env") is not None
 
@@ -354,21 +364,37 @@ def _scan_repository(
     )
 
 
+def _is_explicit_placeholder_value(val: str) -> bool:
+    if not val:
+        return False
+    if val in _PLACEHOLDER_VALUES or val.startswith("<") or "your_" in val or "your-" in val:
+        return True
+    return bool(re.fullmatch(r"sk-[x*_-]{3,}", val))
+
+
 def _extract_required_env_keys(
     compose_text: str | None, dotenv_example_text: str | None
 ) -> tuple[list[str], list[str]]:
     """Return (required_keys, optional_defaulted_keys) declared in Compose or .env.example."""
-    required: set[str] = set()
-    optional: set[str] = set()
+    compose_strict_req: set[str] = set()
+    compose_bare: set[str] = set()
+    compose_optional: set[str] = set()
     if compose_text:
         for match in _COMPOSE_VAR_RE.finditer(compose_text):
-            var_name, op, default_val = match.group(1), match.group(2), match.group(3)
+            var_name, op = match.group(1), match.group(2)
             if var_name.upper() in _IGNORED_ENV_VARS:
                 continue
-            if op in (":-", "-") and default_val is not None and default_val.strip():
-                optional.add(var_name)
+            if op in (":-", "-"):
+                compose_optional.add(var_name)
+            elif op in (":?", "?"):
+                compose_strict_req.add(var_name)
             else:
-                required.add(var_name)
+                compose_bare.add(var_name)
+    compose_bare -= compose_strict_req | compose_optional
+
+    dotenv_placeholder: set[str] = set()
+    dotenv_empty: set[str] = set()
+    dotenv_concrete: set[str] = set()
     if dotenv_example_text:
         for raw_line in dotenv_example_text.splitlines():
             line = raw_line.strip()
@@ -378,21 +404,22 @@ def _extract_required_env_keys(
             if not m:
                 continue
             var_name = m.group(1)
-            val = m.group(2).strip().strip("'\"").lower()
-            upper_name = var_name.upper()
-            if upper_name in _IGNORED_ENV_VARS:
+            if var_name.upper() in _IGNORED_ENV_VARS:
                 continue
-            looks_sensitive_key = any(h in upper_name for h in _SENSITIVE_KEY_HINTS)
-            if (
-                val in _PLACEHOLDER_VALUES
-                or val.startswith("<")
-                or "your_" in val
-                or looks_sensitive_key
-            ):
-                required.add(var_name)
+            val = m.group(2).strip().strip("'\"").lower()
+            if not val:
+                dotenv_empty.add(var_name)
+            elif _is_explicit_placeholder_value(val):
+                dotenv_placeholder.add(var_name)
             else:
-                optional.add(var_name)
-    optional -= required
+                dotenv_concrete.add(var_name)
+
+    required: set[str] = set(compose_strict_req)
+    # Explicit placeholder values in .env.example require user replacement unless Compose already provides a fallback default.
+    required |= dotenv_placeholder - compose_optional
+    # Bare ${VAR} in Compose without a :- default is required unless .env.example explicitly documents VAR= (empty optional pass-through).
+    required |= compose_bare - dotenv_empty
+    optional = (compose_optional | dotenv_empty | dotenv_concrete) - required
     return sorted(required), sorted(optional)
 
 

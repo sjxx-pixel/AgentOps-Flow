@@ -275,8 +275,20 @@ def format_dotenv(env_vars: dict[str, str]) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
+def _compose_dir_depth(compose_relpath: str | None) -> int:
+    if not compose_relpath:
+        return 0
+    cleaned = validate_compose_relpath(compose_relpath)
+    parent_parts = [p for p in PurePosixPath(cleaned).parent.parts if p not in {"", "."}]
+    return len(parent_parts)
+
+
 def _check_volume_source(
-    source: str, declared_volumes: set[str], allowed_prefixes: list[PurePosixPath]
+    source: str,
+    declared_volumes: set[str],
+    allowed_prefixes: list[PurePosixPath],
+    *,
+    base_depth: int = 0,
 ) -> None:
     src = source.strip().replace("\\", "/")
     if not src:
@@ -309,7 +321,7 @@ def _check_volume_source(
         return
     # Relative path inside checked-out project directory
     parts = [p for p in src.split("/") if p not in {"", "."}]
-    depth = 0
+    depth = base_depth
     for part in parts:
         if part == "..":
             depth -= 1
@@ -325,6 +337,8 @@ def _validate_top_level_volumes(
     raw_volumes: Any,
     declared_volumes: set[str],
     normalized_prefixes: list[PurePosixPath],
+    *,
+    base_depth: int = 0,
 ) -> None:
     if not isinstance(raw_volumes, dict):
         return
@@ -334,7 +348,10 @@ def _validate_top_level_volumes(
         driver_opts = vcfg.get("driver_opts")
         if isinstance(driver_opts, dict) and "device" in driver_opts:
             _check_volume_source(
-                str(driver_opts["device"]), declared_volumes, normalized_prefixes
+                str(driver_opts["device"]),
+                declared_volumes,
+                normalized_prefixes,
+                base_depth=base_depth,
             )
 
 
@@ -384,6 +401,8 @@ def _validate_service_volumes(
     cfg: dict[str, Any],
     declared_volumes: set[str],
     normalized_prefixes: list[PurePosixPath],
+    *,
+    base_depth: int = 0,
 ) -> None:
     volumes = cfg.get("volumes") or []
     if not isinstance(volumes, list):
@@ -392,12 +411,16 @@ def _validate_service_volumes(
         if isinstance(vol, str):
             parts = vol.split(":")
             if len(parts) >= 2:
-                _check_volume_source(parts[0], declared_volumes, normalized_prefixes)
+                _check_volume_source(
+                    parts[0], declared_volumes, normalized_prefixes, base_depth=base_depth
+                )
         elif isinstance(vol, dict):
             vtype = str(vol.get("type") or "volume").lower()
             src = str(vol.get("source") or "")
             if vtype == "bind" or "/" in src or src.startswith("."):
-                _check_volume_source(src, declared_volumes, normalized_prefixes)
+                _check_volume_source(
+                    src, declared_volumes, normalized_prefixes, base_depth=base_depth
+                )
         else:
             raise ValueError(f"Unsupported volume entry in service '{svc_name}'")
 
@@ -409,8 +432,10 @@ def validate_repo_compose(
     *,
     require_digest_locked: bool = False,
     image_overrides: dict[str, str] | None = None,
+    compose_relpath: str | None = None,
 ) -> dict[str, Any]:
     """Validate a repository Docker Compose YAML manifest against platform security boundaries."""
+    base_depth = _compose_dir_depth(compose_relpath)
     if image_overrides:
         yaml_text, _ = prepare_overridden_compose(
             yaml_text, image_overrides, require_digest=require_digest_locked
@@ -435,7 +460,9 @@ def validate_repo_compose(
         )
     raw_volumes = doc.get("volumes")
     declared_volumes = set(raw_volumes.keys()) if isinstance(raw_volumes, dict) else set()
-    _validate_top_level_volumes(raw_volumes, declared_volumes, normalized_prefixes)
+    _validate_top_level_volumes(
+        raw_volumes, declared_volumes, normalized_prefixes, base_depth=base_depth
+    )
 
     for svc_name, cfg in services.items():
         validate_service_name(str(svc_name))
@@ -445,7 +472,11 @@ def validate_repo_compose(
             str(svc_name), cfg, require_digest_locked=require_digest_locked
         )
         _validate_service_volumes(
-            str(svc_name), cfg, declared_volumes, normalized_prefixes
+            str(svc_name),
+            cfg,
+            declared_volumes,
+            normalized_prefixes,
+            base_depth=base_depth,
         )
     return doc
 

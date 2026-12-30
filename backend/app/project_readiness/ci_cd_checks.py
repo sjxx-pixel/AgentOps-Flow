@@ -180,7 +180,23 @@ def _check_ci_basics(
 
     # Dependency manifest check
     has_dep = bool(effective_stack.get("package_managers")) or any(
-        p.endswith(("pyproject.toml", "package.json", "Pipfile")) or "requirements" in p
+        p.endswith(
+            (
+                "pyproject.toml",
+                "package.json",
+                "Pipfile",
+                "setup.py",
+                "setup.cfg",
+                "pdm.lock",
+                "bun.lock",
+                "bun.lockb",
+                "environment.yml",
+                "environment.yaml",
+                "conda.yml",
+                "conda.yaml",
+            )
+        )
+        or "requirements" in p
         for p in repo.files
     )
     if scanned or has_dep:
@@ -500,6 +516,26 @@ def _find_dockerignore_markdown_hazards(
     return hazards
 
 
+def _compose_is_prebuilt_images_only(compose_text: str | None) -> bool:
+    if not compose_text:
+        return False
+    try:
+        import yaml as _yaml
+
+        doc = _yaml.safe_load(compose_text)
+    except Exception:
+        return False
+    if not isinstance(doc, dict):
+        return False
+    svcs = doc.get("services")
+    if not isinstance(svcs, dict) or not svcs:
+        return False
+    return all(
+        isinstance(cfg, dict) and cfg.get("build") is None and bool(str(cfg.get("image") or "").strip())
+        for cfg in svcs.values()
+    )
+
+
 def _check_cd_packaging(
     *,
     project: Project,
@@ -516,20 +552,28 @@ def _check_cd_packaging(
     Returns (missing_dockerfile, missing_dockerignore, missing_compose).
     """
     has_dockerfile = any(
-        p.rsplit("/", 1)[-1].startswith("Dockerfile") for p in repo.files
+        p.rsplit("/", 1)[-1].lower().startswith("dockerfile")
+        or p.rsplit("/", 1)[-1].lower().endswith(".dockerfile")
+        for p in repo.files
     ) or any("Dockerfile" in m for m in effective_stack.get("container_manifests", []))
-    missing_df = not has_dockerfile
+    image_only_compose = not has_dockerfile and _compose_is_prebuilt_images_only(repo.compose_text)
+    df_ok = has_dockerfile or image_only_compose
+    missing_df = not df_ok
     checks.append(
         ReadinessCheckItem(
             id="dockerfile",
             category="cd",
             title="Dockerfile Packaging",
-            status="PASS" if has_dockerfile else "BLOCKED",
-            action_owner="NONE" if has_dockerfile else "AGENT_AUTO_FIX",
+            status="PASS" if df_ok else "BLOCKED",
+            action_owner="NONE" if df_ok else "AGENT_AUTO_FIX",
             summary=(
                 "Dockerfile detected in repository."
                 if has_dockerfile
-                else "No Dockerfile detected. Add a minimal non-root Dockerfile with EXPOSE <port>."
+                else (
+                    "Compose uses prebuilt container image(s); no local Dockerfile build required."
+                    if image_only_compose
+                    else "No Dockerfile detected. Add a minimal non-root Dockerfile with EXPOSE <port>."
+                )
             ),
         )
     )
@@ -613,6 +657,7 @@ def _check_cd_packaging(
                     entry,
                     prefixes,
                     require_digest_locked=require_digest_locked,
+                    compose_relpath=repo.compose_path,
                 )
                 checks.append(
                     ReadinessCheckItem(

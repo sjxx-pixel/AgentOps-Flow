@@ -666,6 +666,7 @@ def _validate_and_cache_compose(
             allowed_prefixes,
             require_digest_locked=(protection_level == "PROTECTED"),
             image_overrides=image_overrides,
+            compose_relpath=compose_file,
         )
     except (UnicodeDecodeError, ValueError) as exc:
         raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None
@@ -755,6 +756,7 @@ def _resolve_compose_release_target(
                 list(env.allowed_bind_prefixes_json or []),
                 require_digest_locked=(env.protection_level == "PROTECTED"),
                 image_overrides=live_overrides,
+                compose_relpath=env.compose_file,
             )
         except (UnicodeDecodeError, ValueError) as exc:
             raise ServiceError(422, "VALIDATION_ERROR", str(exc)) from None

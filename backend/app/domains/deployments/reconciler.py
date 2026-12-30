@@ -227,6 +227,7 @@ def _verify_compose_outside_tx(state, ctx, pre_check) -> tuple[str | None, str |
             prefixes,
             require_digest_locked=(protection == "PROTECTED"),
             image_overrides=image_overrides or None,
+            compose_relpath=compose_file,
         )
     except (UnicodeDecodeError, ValueError):
         return "AUTHORIZATION_DRIFT", None, False

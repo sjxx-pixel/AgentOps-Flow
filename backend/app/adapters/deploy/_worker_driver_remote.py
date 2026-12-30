@@ -292,6 +292,7 @@ def remote_ssh_deploy(
                     str(entry_for_guard),
                     cfg.get("allowed_bind_prefixes") or (),
                     require_digest_locked=bool(cfg.get("no_build")),
+                    compose_relpath=cfg.get("compose_file"),
                 )
                 if entry_for_guard
                 else (parsed_raw if isinstance(parsed_raw, dict) else {})
@@ -646,6 +647,7 @@ def main() -> None:
                 cfg["entry_service"],
                 cfg["allowed_bind_prefixes"],
                 require_digest_locked=bool(cfg.get("no_build")),
+                compose_relpath=cfg.get("compose_file"),
             )
             if cfg["target_type"] == "LOCAL_COMPOSE":
                 rel_binds = compose_guard.find_relative_bind_mounts(effective_yaml)

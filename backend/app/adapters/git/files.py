@@ -25,30 +25,62 @@ MANIFESTS = (
     "pyproject.toml",
     "requirements*.txt",
     "Pipfile",
+    "Pipfile.lock",
     "poetry.lock",
     "uv.lock",
+    "pdm.lock",
+    "setup.py",
+    "setup.cfg",
+    "environment.y*ml",
+    "conda.y*ml",
     "package.json",
     "package-lock.json",
     "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
     "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "turbo.json",
+    "nx.json",
+    "lerna.json",
     "Dockerfile*",
+    "*.dockerfile",
     "docker-compose*.y*ml",
     "compose*.y*ml",
     "Jenkinsfile",
     "pytest.ini",
+    "tox.ini",
     "vitest.config.*",
+    "jest.config.*",
+    "playwright.config.*",
     "vite.config.*",
 )
 NAME_ONLY_MANIFESTS = frozenset(
-    {"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "poetry.lock", "uv.lock"}
+    {
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "bun.lock",
+        "bun.lockb",
+        "poetry.lock",
+        "uv.lock",
+        "pdm.lock",
+        "Pipfile.lock",
+    }
 )
 SOURCE_DIRS = {
     "app",
+    "apps",
     "api",
     "src",
     "backend",
     "server",
     "services",
+    "packages",
+    "agents",
+    "libs",
+    "modules",
+    "workers",
     "routers",
     "routes",
     "web",
@@ -59,6 +91,8 @@ SOURCE_DIRS = {
     "test",
     "eval",
     "deploy",
+    "docker",
+    "containers",
     "cmd",
     "pkg",
 }
@@ -312,6 +346,14 @@ def discover_source_dirs(blobs: Iterable[Blob]) -> set[str]:
     return discovered
 
 
+def _matches_manifest(filename: str) -> bool:
+    low = filename.lower()
+    return any(
+        fnmatchcase(filename, pattern) or fnmatchcase(low, pattern.lower())
+        for pattern in MANIFESTS
+    )
+
+
 def is_candidate(
     path: str, extra_source_dirs: set[str] | frozenset[str] | None = None
 ) -> bool:
@@ -320,9 +362,7 @@ def is_candidate(
     parts = path.split("/")
     if _has_invalid_segment(parts):
         return False
-    if len(parts) <= 3 and any(
-        fnmatchcase(parts[-1], pattern) for pattern in MANIFESTS
-    ):
+    if len(parts) <= 4 and _matches_manifest(parts[-1]):
         return True
     suffix = PurePosixPath(path).suffix
     if len(parts) == 1:
@@ -342,9 +382,7 @@ def _is_priority_manifest(path: str) -> bool:
     if path == ".python-version":
         return True
     parts = path.split("/")
-    return len(parts) <= 3 and any(
-        fnmatchcase(parts[-1], pattern) for pattern in MANIFESTS
-    )
+    return len(parts) <= 4 and _matches_manifest(parts[-1])
 
 
 def _is_test_source(path: str) -> bool:
@@ -415,7 +453,7 @@ def order_scan_candidates(blobs: Iterable[Blob]) -> list[Blob]:
         else:
             general_pool.append(blob)
 
-    tier0.sort(key=lambda b: b.path)
+    tier0.sort(key=lambda b: (b.path.count("/"), b.path))
     tier1.sort(key=lambda b: (b.path.count("/"), b.path))
     test_pool.sort(key=lambda b: (b.path.count("/"), b.path))
     eval_pool.sort(key=lambda b: (b.path.count("/"), b.path))

@@ -849,9 +849,13 @@ def _inspect_depth2_python_subdirs(
     state: dict[str, Any],
     external_venv_paths: list[Path] | tuple[Path, ...],
 ) -> None:
-    """Structurally inspect depth-2 Python packages (<dir>/<pkg>/<entry>.py)."""
+    """Structurally inspect depth-2 workspace packages (<dir>/<pkg>/...)."""
     if "package.json" in sub_markers["files"] and not sub_has_py:
         return
+    # Do not split internal submodules of a single Python package (e.g. litellm/<subpkg>/main.py).
+    if "__init__.py" in sub_markers["files"] and dname.casefold() != "src":
+        return
+    is_ws_group = dname.casefold() in {"apps", "packages", "services", "agents", "servers", "python"}
     scanned = 0
     for child_name in sorted(sub_markers["dirs"], key=str.casefold):
         if scanned >= 16 or len(state["hashes"]) >= PER_PROJECT_MAX_FILES:
@@ -876,6 +880,18 @@ def _inspect_depth2_python_subdirs(
         nested_markers = _scan_dir_markers(nested_path)
         if nested_markers["has_git"]:
             continue
+        if is_ws_group:
+            _scan_manifests_into(
+                root, full_rel, f"{nested_sub}/", nested_markers["files"], state, include_compose=False
+            )
+            if "package.json" in nested_markers["files"]:
+                _merge_js_into(
+                    _inspect_js_dir(root, project_rel, nested_sub, nested_markers, state["hashes"]),
+                    state,
+                )
+        nested_has_py = sub_has_py or bool(
+            {"pyproject.toml", "requirements.txt"} & nested_markers["files"]
+        )
         nested_py = _inspect_python_dir(
             root,
             project_rel,
@@ -883,11 +899,11 @@ def _inspect_depth2_python_subdirs(
             root_markers,
             nested_markers,
             state["package_managers"],
-            sub_has_py,
+            nested_has_py,
             state["hashes"],
             external_venv_paths=external_venv_paths,
-            parent_rel=dname,
-            parent_markers=sub_markers,
+            parent_rel=dname if not bool({"pyproject.toml", "requirements.txt"} & nested_markers["files"]) else None,
+            parent_markers=sub_markers if not bool({"pyproject.toml", "requirements.txt"} & nested_markers["files"]) else None,
         )
         if nested_py:
             state["languages"].add("Python")
@@ -916,7 +932,14 @@ def _inspect_service_subdir(
         return
     for vdir in sub_markers["venv_dirs"]:
         state["subdir_venvs"].append(f"{dname}/{vdir}")
-    _scan_manifests_into(root, sub_rel, f"{dname}/", sub_markers["files"], state, include_compose=False)
+    _scan_manifests_into(
+        root,
+        sub_rel,
+        f"{dname}/",
+        sub_markers["files"],
+        state,
+        include_compose=(dname.casefold() in {"docker", "containers"}),
+    )
     if "package.json" in sub_markers["files"]:
         _merge_js_into(_inspect_js_dir(root, project_rel, dname, sub_markers, state["hashes"]), state)
     sub_has_py = has_root_py_deps or bool({"pyproject.toml", "requirements.txt"} & sub_markers["files"])
