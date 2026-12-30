@@ -31,7 +31,7 @@ In the bundled [`order-support-agent`](examples/order-support-agent/README.md) d
 | `main` (healthy Agent) | **10/10 passed** | **19/19 passed** (0 critical failed) | `TaskCompletionRate = 1.000000`<br>`CriticalCasePassRate = 1.000000`<br>`Recall@3 = 1.000000` · `MultiTurnConsistency = 1.000000` | **`PASS`** → **`SUCCEEDED`** |
 | `regressed-ai` (regressed Agent) | **10/10 passed** *(CI stays green)* | **14/19 passed** (**5/9 critical failed**) | `TaskCompletionRate = 0.736842`<br>`CriticalCasePassRate = 0.444444`<br>`Recall@3 = 0.772727` · `MultiTurnConsistency = 0.666667`<br>`ToolArgumentAccuracy = 0.875000` | **`FAIL`** → **`GATE_BLOCKED`** *(blocks downstream release)* |
 
-*(A second bundled example, [`grounded-qa-agent`](examples/grounded-qa-agent/README.md), demonstrates the same pattern for keyword overfitting: 10/10 unit tests pass while paraphrase and entity-substitution probes fail 2/4.)*
+*(A second bundled example, [`grounded-qa-agent`](examples/grounded-qa-agent/README.md), demonstrates the same pattern for keyword overfitting: 10/10 unit tests pass while paraphrase and entity-substitution probes fail 2/4. For a full end-to-end production dogfooding report on an external **2,784-star FastAPI + LangGraph + PostgreSQL/pgvector + Valkey** open-source repository using live LLM tool-calling, DeepEval semantic rubrics, and volume-preserving Compose rollback, see **[Third-Party OSS LangGraph Agent Case Study](docs/case-studies/fastapi-langgraph-agent-dogfooding.md)**.)*
 
 ---
 
@@ -58,7 +58,7 @@ Enabled only when needed — zero mandatory external databases, queues, or extra
 
 ## Engineering Highlights & 3-Minute Architecture Tour
 
-For engineers and reviewers evaluating the codebase directly, see **[Architecture & Trade-Offs Tour](docs/architecture/architecture-tour.md)** and the **[18 ADRs](docs/decisions/)**:
+For engineers and reviewers evaluating the codebase directly, see **[Architecture & Trade-Offs Tour](docs/architecture/architecture-tour.md)**, **[Third-Party OSS LangGraph Agent Case Study](docs/case-studies/fastapi-langgraph-agent-dogfooding.md)**, and the **[18 ADRs](docs/decisions/)**:
 
 - **AST-Enforced Modular Monolith:** [`test_domain_boundaries.py`](backend/tests/test_domain_boundaries.py) enforces strictly acyclic domain imports, zero private cross-domain calls, and single aggregate write ownership—without Redis or Celery.
 - **Zero Complexity Exemptions:** Ruff enforces `C901 <= 15` across 100% of `backend/app/` and `backend/tests/` with **zero per-file waivers**.
@@ -175,6 +175,7 @@ No. Langfuse is completely optional and disabled by default (pure HTTP to your e
 
 ## Documentation
 
+- **[Third-Party OSS LangGraph Agent Case Study](docs/case-studies/fastapi-langgraph-agent-dogfooding.md)** — end-to-end 2,784-star repo onboarding, catching regressions where `pytest` passes 12/12, and volume-preserving Compose rollback
 - **[3-Minute Architecture & Trade-Offs Tour](docs/architecture/architecture-tour.md)** — key design decisions and code reading map
 - [System Design](docs/architecture/system-design.md) — Control Plane, Execution Plane, and adapter seams
 - [Security Boundaries](docs/architecture/security-boundaries.md) — credential encryption, egress controls, redaction, and trust zones

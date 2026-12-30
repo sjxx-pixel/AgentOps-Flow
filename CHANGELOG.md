@@ -30,6 +30,17 @@ All notable user-facing changes to **AgentOpsFlow (Developer Edition)** are docu
   - Updated `Pipeline.vue`, `QualityGates.vue`, `EvaluationDetail.vue`, `contracts.ts`, and `i18n.ts` with SUT protocol & SSE mapping editors, binary rubric checklists, agent trajectory summaries, multi-turn transcript drawers, and run token/latency/cost cards.
 - Updated workspace packages and Windows installers to `1.9.6`.
 
+### Third-Party OSS LangGraph Dogfooding & Onboarding Hardening
+
+- **End-to-End Third-Party OSS Agent Dogfooding Fixes:**
+  - Rolled up standard Python package entrypoints (`app/main.py` and `src/<pkg>/main.py`) onto the parent `pyproject.toml`/`requirements.txt` project root in `hostd/aof_hostd/discovery.py` (`-m uvicorn app.main:app`) while suppressing non-manifest child packages from generating broken standalone service entries.
+  - Updated `uv` Jenkinsfile dependency setup (`backend/app/adapters/generator/__init__.py`) to detect and include PEP 735 `[dependency-groups]` (`--group`) and `[project.optional-dependencies]` (`--extra`) test/dev dependencies instead of bare `uv sync --locked`.
+  - Fixed false-positive `heavy_asset_mount_strategy` readiness warnings on SQLModel/SQLAlchemy ORM packages (`app/models/*.py`) in `backend/app/domains/deployments/state_profile.py`, distinguished full-path `${ENV_FILE:-.env}` from partial `.env.${APP_ENV:-development}` Compose `env_file` interpolations, and added `.dockerignore` hazard detection when blanket `*.md` rules strip `pyproject.toml` `README.md` or runtime prompt `.md` templates under `app/`, `src/`, or `prompts/` (`backend/app/project_readiness.py`).
+  - Added opt-in `trajectory_policy.allow_extra_tools` (`backend/app/schemas/evaluations.py`, `deterministic_provider.py`, `aof_eval_runner.py`) for ReAct agents performing supplemental read-only lookups within `max_steps`.
+  - Preserved `evidence_json["aof_actual_output"]` and multi-trial `Trial.actual_output` across `aof_eval_runner.py` and `backend/app/adapters/eval/ingestor.py` for server-side `$aof_assertions` recomputation, and wired `AOF_EVAL_CONCURRENCY` thread-pool parallelism across HTTP SUT sampling and DeepEval case execution.
+- **Reproducible Case Study & Architecture Trade-Offs Tour:**
+  - Added bilingual reproducible third-party OSS dogfooding case study (`docs/case-studies/fastapi-langgraph-agent-dogfooding.md` / `.zh-CN.md`) and 3-minute engineering trade-offs tour (`docs/architecture/architecture-tour.md` / `.zh-CN.md`).
+
 ---
 
 ## 1.9.5

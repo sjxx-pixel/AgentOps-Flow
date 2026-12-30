@@ -31,7 +31,7 @@
 | `main`（正常 Agent） | **10/10 通过** | **19/19 通过**（0 条关键失败） | `TaskCompletionRate = 1.000000`<br>`CriticalCasePassRate = 1.000000`<br>`Recall@3 = 1.000000` · `MultiTurnConsistency = 1.000000` | **`PASS`** → **`SUCCEEDED`** |
 | `regressed-ai`（退化 Agent） | **10/10 通过** *（传统 CI 全绿）* | **14/19 通过**（**5/9 条关键失败**） | `TaskCompletionRate = 0.736842`<br>`CriticalCasePassRate = 0.444444`<br>`Recall@3 = 0.772727` · `MultiTurnConsistency = 0.666667`<br>`ToolArgumentAccuracy = 0.875000` | **`FAIL`** → **`GATE_BLOCKED`** *（阻断下游发布）* |
 
-*（仓库另附防过拟合示例 [`grounded-qa-agent`](examples/grounded-qa-agent/README.md)：同样 10/10 单元测试全过，但在同义改写与实体替换探针上仅通过 2/4，被质量门禁直接阻断。）*
+*（仓库另附防过拟合示例 [`grounded-qa-agent`](examples/grounded-qa-agent/README.md)：同样 10/10 单元测试全过，但在同义改写与实体替换探针上仅通过 2/4，被质量门禁直接阻断。如需查看基于外部 **2,784-Star 开源 FastAPI + LangGraph + PostgreSQL/pgvector + Valkey** 项目的完整实盘接入、真实大模型工具调用、确定性+DeepEval 双层门禁拦截与多轮保卷回滚实录，请参阅 **[第三方开源 LangGraph Agent 真实接入实战报告（Case Study）](docs/case-studies/fastapi-langgraph-agent-dogfooding.zh-CN.md)**。）*
 
 ---
 
@@ -58,7 +58,7 @@ AgentOpsFlow 聚焦于内网、离线与私有化场景下最核心的三项工�
 
 ## 工程亮点与 3 分钟架构导览
 
-如需快速评估代码质量与核心架构取舍，建议直接阅读 **[3 分钟架构与工程权衡导览（Architecture Tour）](docs/architecture/architecture-tour.md)** 与 **[18 篇 ADR](docs/decisions/)**：
+如需快速评估代码质量与核心架构取舍，建议直接阅读 **[3 分钟架构与工程权衡导览（中文）](docs/architecture/architecture-tour.zh-CN.md)**、**[第三方开源 LangGraph Agent 实战报告](docs/case-studies/fastapi-langgraph-agent-dogfooding.zh-CN.md)** 与 **[18 篇 ADR](docs/decisions/)**：
 
 - **AST 强制约束的模块化单体：** [`test_domain_boundaries.py`](backend/tests/test_domain_boundaries.py) 用 Python 标准库 AST 强制校验单向无环域依赖、零跨领域私有导入、单聚合写归属，无 Redis/Celery 过度设计。
 - **全仓圈复杂度零豁免：** Ruff 在 `backend/app/` 与 `backend/tests/` 全范围严格执行 `C901 <= 15`，**零 per-file 豁免项**。
@@ -175,7 +175,8 @@ flowchart LR
 
 ## 文档导航
 
-- **[3 分钟架构与工程权衡导览（Architecture Tour）](docs/architecture/architecture-tour.md)** — 核心架构取舍与代码速读指南
+- **[第三方开源 LangGraph Agent 真实接入实战报告（Case Study）](docs/case-studies/fastapi-langgraph-agent-dogfooding.zh-CN.md)** — 2,784-Star 外部开源项目双层评估、单测全绿退化拦截与保卷回滚实录
+- **[3 分钟架构与工程权衡导览（Architecture Tour）](docs/architecture/architecture-tour.zh-CN.md)** — 核心架构取舍与代码速读指南
 - [系统设计](docs/architecture/system-design.md) — 控制面、执行面与适配器边界
 - [安全边界](docs/architecture/security-boundaries.md) — 凭据加密、数据出境控制、日志脱敏与信任域
 - [架构决策记录（ADR）](docs/decisions/) — 18 篇关键架构取舍记录

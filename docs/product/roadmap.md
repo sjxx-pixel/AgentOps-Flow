@@ -2,7 +2,7 @@
 
 Each milestone exits on reproducible evidence tied to a Git revision. Only capabilities backed by recorded automated and runtime evidence in [`CHANGELOG.md`](../../CHANGELOG.md) are marked **Delivered & Verified**; all later milestones are **Planned** and must not be represented as delivered prior to verification.
 
-> For the detailed historical delivery ledger (`v1.0 – v1.8`, `AC01–AC102`, and `ADR-0016` realignment history), see [`roadmap-archive.md`](roadmap-archive.md).
+> For the detailed historical delivery ledger (`v1.0 – v1.8`, `AC01–AC102`, and `ADR-0016` realignment history), see [`roadmap-archive.md`](roadmap-archive.md). For a concise walkthrough of architectural trade-offs and external real-world validation, see [`architecture-tour.md`](../architecture/architecture-tour.md) and [`fastapi-langgraph-agent-dogfooding.md`](../case-studies/fastapi-langgraph-agent-dogfooding.md).
 
 ---
 
