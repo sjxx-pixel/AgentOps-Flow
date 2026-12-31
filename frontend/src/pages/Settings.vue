@@ -539,7 +539,7 @@ function saveCredential() {
     <section v-show="section === 'jenkins'" class="panel jenkins" v-loading="jenkinsLoad.busy.value && !jenkins">
       <div class="section-head">
         <h2>{{ t('Jenkins Execution Engine') }}</h2>
-        <div class="toolbar"><Status v-if="dependencyRows?.find(item => item.name.toLowerCase() === 'jenkins')" :value="dependencyRows.find(item => item.name.toLowerCase() === 'jenkins')!.status" /><el-button size="small" :loading="dependency.busy.value" @click="dependencies"><RefreshCw v-if="!dependency.busy.value" :size="14" />{{ t('Refresh') }}</el-button></div>
+        <div class="toolbar"><Status v-if="dependencyRows?.find(item => item.name.toLowerCase() === 'jenkins')" :value="dependencyRows.find(item => item.name.toLowerCase() === 'jenkins')!.status" /><el-button :loading="dependency.busy.value" @click="dependencies"><RefreshCw v-if="!dependency.busy.value" :size="15" />{{ t('Refresh') }}</el-button></div>
       </div>
       <Failure :error="jenkinsLoad.error.value || jenkinsSave.error.value" /><Failure :error="dependency.error.value" />
       <form v-if="jenkins" class="form-stack" @submit.prevent="saveJenkins" @input="jenkinsSaved = false">
@@ -553,8 +553,8 @@ function saveCredential() {
     <section v-show="section === 'git'" class="panel git-network" data-testid="git-network-settings" v-loading="gitLoad.busy.value && !gitLoaded">
       <div class="section-head">
         <h2>{{ t('Git & Network Policy') }}</h2>
-        <el-button size="small" :loading="gitLoad.busy.value" @click="loadGitSettings">
-          <RefreshCw v-if="!gitLoad.busy.value" :size="14" />{{ t('Refresh') }}
+        <el-button :loading="gitLoad.busy.value" @click="loadGitSettings">
+          <RefreshCw v-if="!gitLoad.busy.value" :size="15" />{{ t('Refresh') }}
         </el-button>
       </div>
       <el-alert
@@ -789,7 +789,7 @@ function saveCredential() {
           <el-tag v-if="obsTestResult" :type="obsTestResult.connected ? 'success' : 'danger'" effect="plain" data-testid="obs-test-status">
             {{ t(obsTestResult.connected ? 'Connected' : 'Disconnected') }}
           </el-tag>
-          <el-button size="small" :loading="obsTest.busy.value" :disabled="!obs || obs.provider === 'none' || !obs.enabled" data-testid="obs-test-btn" @click="testObservability">
+          <el-button :loading="obsTest.busy.value" :disabled="!obs || obs.provider === 'none' || !obs.enabled" data-testid="obs-test-btn" @click="testObservability">
             {{ t('Test Connection') }}
           </el-button>
         </div>
@@ -805,7 +805,9 @@ function saveCredential() {
               <el-option value="langfuse" :label="t('Langfuse (External)')" />
             </el-select>
           </label>
-          <el-switch v-model="obs.enabled" :active-text="t('Enabled')" :disabled="obs.provider === 'none' || obsSave.busy.value" />
+          <div class="profile-options">
+            <el-switch v-model="obs.enabled" :active-text="t('Enabled')" :disabled="obs.provider === 'none' || obsSave.busy.value" />
+          </div>
         </div>
         <template v-if="obs.provider === 'langfuse'">
           <label>{{ t('Langfuse Base URL') }}

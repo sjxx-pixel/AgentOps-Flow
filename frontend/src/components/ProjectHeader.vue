@@ -70,7 +70,7 @@ function onSwitch(nextId: string) {
         <div class="project-identity">
           <h1>{{ title }}</h1>
           <el-tag v-if="isArchivedCurrent" size="small" type="info">{{ t('ARCHIVED') }}</el-tag>
-          <el-select v-if="showSwitcher && !isArchivedCurrent && (switcherItems.length > 0 || !projectId)" :model-value="projectId" size="small"
+          <el-select v-if="showSwitcher && !isArchivedCurrent && (switcherItems.length > 0 || !projectId)" :model-value="projectId"
             filterable class="project-switcher" :disabled="disabled" :placeholder="t('Select a Project')"
             :aria-label="t('Project')" @update:model-value="onSwitch">
             <el-option v-for="item in switcherItems" :key="item.id"

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef } from 'vue'
 import {
-  BookOpen, Camera, CheckCircle2, Edit3, Eye, Plus, Power, RefreshCw, ShieldAlert, Sparkles, Trash2,
+  Camera, CheckCircle2, Edit3, Eye, Plus, Power, RefreshCw, Sparkles, Trash2,
 } from 'lucide-vue-next'
 import { useRouter } from 'vue-router'
 import { ApiError, useApi } from '../api'
@@ -498,16 +498,16 @@ onBeforeUnmount(() => {
   <section class="page" data-testid="knowledge-page">
     <div class="page-head">
       <div>
-        <h1><BookOpen :size="20" /> {{ t('Knowledge') }}</h1>
+        <h1>{{ t('Knowledge') }}</h1>
         <p class="meta">{{ t('Read-only external knowledge sources, immutable snapshots, and T1–T5 authority verification.') }}</p>
       </div>
       <div class="toolbar">
-        <el-select v-model="projectFilter" clearable size="small" :placeholder="t('All Projects')" style="width: 200px" @change="loadAll">
+        <el-select v-model="projectFilter" clearable :placeholder="t('All Projects')" style="width: 200px" @change="loadAll">
           <el-option v-for="p in activeProjects" :key="p.id" :label="p.name" :value="p.id" />
         </el-select>
         <el-button :loading="loadingBusy" @click="loadAll"><RefreshCw v-if="!loadingBusy" :size="15" />{{ t('Refresh') }}</el-button>
         <el-button type="primary" data-testid="add-knowledge-source-btn" @click="openCreateDialog">
-          <Plus :size="16" />{{ t('Add Knowledge Source') }}
+          <Plus :size="15" />{{ t('Add Knowledge Source') }}
         </el-button>
       </div>
     </div>
@@ -617,16 +617,16 @@ onBeforeUnmount(() => {
 
     <section v-if="snapshots.length >= 2" class="panel">
       <div class="section-head">
-        <h2><ShieldAlert :size="16" /> {{ t('Authority Conflict Check') }}</h2>
+        <h2>{{ t('Authority Conflict Check') }}</h2>
       </div>
       <div class="toolbar">
-        <el-select v-model="conflictRefId" class="conflict-select" size="small" :placeholder="t('Reference (T1/T2)')">
+        <el-select v-model="conflictRefId" class="conflict-select" :placeholder="t('Reference (T1/T2)')">
           <el-option v-for="s in referenceSnapshots" :key="s.id" :value="s.id" :label="`${s.authority_tier} · ${s.content_sha256.slice(0, 10)}`" />
         </el-select>
-        <el-select v-model="conflictCmpId" class="conflict-select" size="small" :placeholder="t('Comparison (T2/T3/T4/T5)')">
+        <el-select v-model="conflictCmpId" class="conflict-select" :placeholder="t('Comparison (T2/T3/T4/T5)')">
           <el-option v-for="s in snapshots" :key="s.id" :value="s.id" :label="`${s.authority_tier} · ${s.content_sha256.slice(0, 10)}`" />
         </el-select>
-        <el-button size="small" type="primary" :loading="checking.busy.value" :disabled="!conflictRefId || !conflictCmpId" @click="runConflictCheck">
+        <el-button type="primary" :loading="checking.busy.value" :disabled="!conflictRefId || !conflictCmpId" @click="runConflictCheck">
           {{ t('Run Conflict Check') }}
         </el-button>
       </div>

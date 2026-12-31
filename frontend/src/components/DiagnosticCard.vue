@@ -64,6 +64,9 @@ function format(value: unknown) {
 </template>
 
 <style scoped>
+.diagnostic-report > .grid > .panel { display: flex; flex-direction: column; }
+.diagnostic-report > .grid > .panel:last-child:nth-child(odd) { grid-column: 1 / -1; }
+.diagnostic-report > .grid > .panel > .code-block { flex: 1; }
 .facts { border-top: 3px solid var(--el-color-success); }
 .hypotheses { border-top: 3px solid var(--el-color-warning); }
 .meta + .code-block { margin-top: 10px; }

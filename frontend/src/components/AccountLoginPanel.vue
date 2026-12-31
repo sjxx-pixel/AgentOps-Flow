@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { reactive, ref } from 'vue'
-import { KeyRound, ShieldCheck } from 'lucide-vue-next'
+import { KeyRound } from 'lucide-vue-next'
 import { ApiError, useApi } from '../api'
 import { useAction } from '../async'
 import {
@@ -94,7 +94,7 @@ function submitPassword() {
 <template>
   <section class="panel account-security">
     <div class="section-head">
-      <h2><ShieldCheck :size="18" /> {{ t('Account & Login') }}</h2>
+      <h2>{{ t('Account & Login') }}</h2>
     </div>
 
     <div v-if="inDesktop" class="pref-card section-gap" data-testid="desktop-auto-login-setting">

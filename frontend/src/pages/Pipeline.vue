@@ -877,16 +877,16 @@ function download() {
                   :title="t('This Eval Dataset disallows external model calls. Disable external LLM engines or choose a local model profile.')" />
                 </template>
 
-                <div class="grid">
+                <div class="grid eval-tuning">
                   <label>{{ t('Evaluation Concurrency') }}
-                    <el-input-number :model-value="evalConcurrency" :min="1" :max="16" :precision="0" size="small"
+                    <el-input-number :model-value="evalConcurrency" :min="1" :max="16" :precision="0"
                       @change="setEvalOption('eval_concurrency', $event)" />
                   </label>
                   <label>{{ t('Statistical Trials') }}
-                    <el-input-number :model-value="totalTrials" :min="1" :max="5" :precision="0" size="small"
+                    <el-input-number :model-value="totalTrials" :min="1" :max="5" :precision="0"
                       @change="setEvalOption('total_trials', $event)" />
                   </label>
-                  <el-checkbox data-testid="eval-allow-cache" :model-value="evalParameters.allow_cache === true"
+                  <el-checkbox class="eval-cache-check" data-testid="eval-allow-cache" :model-value="evalParameters.allow_cache === true"
                     @change="setEvalOption('allow_cache', $event === true)">{{ t('Enable Safe Evaluation Cache') }}</el-checkbox>
                 </div>
               </template>
@@ -923,14 +923,15 @@ function download() {
 </template>
 
 <style scoped>
-.designer { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); align-items: start; }
+.designer { display: grid; gap: 20px; grid-template-columns: minmax(0, 1fr); align-items: stretch; }
 .snapshot-picker-row { display: grid; gap: 10px; }
 .snapshot-inline-actions { justify-content: flex-start; }
 .stage-list { container-type: inline-size; }
 .stage-list :deep(input) { scroll-margin-block: 100px; }
 .save-bar .failure { flex-basis: 100%; margin: 0; }
 @media (width >= 1260px) {
-  .schedule { grid-template-columns: minmax(270px, 1.1fr) repeat(2, minmax(0, 1fr)); }
+  .schedule { grid-template-columns: minmax(270px, 1.1fr) minmax(0, 1fr); }
+  .schedule:has(> :nth-child(3)) { grid-template-columns: minmax(270px, 1.1fr) repeat(2, minmax(0, 1fr)); }
 }
 
 .stage-list .section-head { margin-bottom: 10px; }
@@ -946,12 +947,14 @@ function download() {
   margin: 8px 0 10px;
   animation: appear .16s var(--ease);
 }
+.stage-fields > .el-alert { grid-column: 1 / -1; }
 
 .parameters { grid-column-end: -1; }
 .parameters:nth-child(2) { grid-column: 2 / -1; }
 .parameters:only-child { grid-column: 1 / -1; }
 .parameters :deep(input) { font-family: var(--mono); font-size: 13px; }
 .eval-settings { grid-column: 1 / -1; }
+.eval-cache-check { grid-column: 1 / -1; }
 .engine-cards { display: grid; gap: 10px; }
 .engine-card {
   padding: 12px 14px;
@@ -990,7 +993,7 @@ function download() {
 
 @media (width >= 1310px) {
   .designer { grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); }
-  .preview { position: sticky; top: 80px; }
+  .preview { position: sticky; top: 80px; align-self: start; }
   .preview .code-block { max-height: max(220px, calc(100dvh - 320px)); }
 }
 

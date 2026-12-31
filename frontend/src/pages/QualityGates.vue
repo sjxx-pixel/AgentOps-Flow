@@ -287,13 +287,11 @@ function persistBaseline() {
   margin: 0;
 }
 .rule-row legend { color: var(--muted); font-size: 13px; padding: 0 7px; }
-.rule-row > .el-button { color: var(--danger); min-height: 36px; padding: 8px; }
+.rule-row > .el-button { color: var(--danger); width: var(--el-component-size); height: var(--el-component-size); padding: 0; align-self: end; }
 .baseline-select { width: min(460px, 100%); }
-@container (width >= 1020px) {
+@container (width >= 1060px) {
   .rule-row { grid-template-columns: 1.1fr 1fr 1.6fr .82fr .82fr .9fr auto; }
-}
-@container (width >= 1140px) {
-  .rule-row:has(.delta-mode) { grid-template-columns: 1.1fr 1fr 1fr 1.5fr .82fr .86fr .9fr auto; }
+  .rule-row:has(.delta-mode) { grid-template-columns: 1.05fr 1fr .95fr 1.45fr .8fr .82fr .85fr auto; }
 }
 
 .rule-row label { display: grid; gap: 4px; }

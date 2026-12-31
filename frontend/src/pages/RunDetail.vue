@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { Archive, ArrowLeft, GitBranch, RefreshCw, RotateCcw, Terminal } from 'lucide-vue-next'
+import { Archive, ArrowLeft, GitBranch, RefreshCw, RotateCcw } from 'lucide-vue-next'
 import { useRouter } from 'vue-router'
 import { ApiError, useApi } from '../api'
 import { useAction } from '../async'
@@ -359,7 +359,7 @@ onBeforeUnmount(() => {
         </el-button>
         <el-button v-if="allowedCancel" :loading="command.busy.value" @click="mutate('cancel')">{{ t('Cancel Run') }}</el-button>
         <el-button v-if="allowedRetry" type="primary" :loading="command.busy.value" @click="mutate('retry')">
-          <RotateCcw v-if="!command.busy.value" :size="16" />{{ t('Retry Run') }}
+          <RotateCcw v-if="!command.busy.value" :size="15" />{{ t('Retry Run') }}
         </el-button>
       </div>
     </div>
@@ -407,7 +407,7 @@ onBeforeUnmount(() => {
         <el-empty v-else-if="run" :description="t('No Stage Executions yet')" :image-size="48" />
       </section>
       <section class="panel">
-        <div class="section-head"><h2><Terminal :size="18" /> {{ t('Live Console') }}</h2><div class="toolbar">
+        <div class="section-head"><h2>{{ t('Live Console') }}</h2><div class="toolbar">
           <el-tag effect="plain">{{ t(streamStatus) }}</el-tag>
           <el-checkbox v-model="follow" @change="scroll">{{ t('Follow output') }}</el-checkbox>
           <el-button v-if="streamStatus === 'Disconnected'" size="small" @click="connect">{{ t('Reconnect') }}</el-button>
@@ -533,7 +533,7 @@ h1 code { font-weight: 500; color: var(--muted); font-size: .8em; }
 .run-meta a { font-size: 13px; font-weight: 550; }
 .run-failure-alert { margin-block: 4px; }
 .run-failure-text { margin: 0; font-size: 13px; line-height: 1.5; word-break: break-word; }
-.execution { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
+.execution { display: grid; gap: 20px; grid-template-columns: minmax(0, 1fr); }
 .execution h2 { display: inline-flex; align-items: center; gap: 8px; }
 .timeline { list-style: none; padding: 0; margin: 0; max-height: 45vh; overflow-y: auto; scrollbar-width: thin; font-variant-numeric: tabular-nums; }
 .timeline li {

@@ -33,7 +33,7 @@ onMounted(() => void load(false))
 
     <section class="panel">
       <div class="section-head">
-        <div class="filters">
+        <div class="filters jump-filters">
           <el-select
             class="project-jump-select"
             :model-value="''"
@@ -69,5 +69,6 @@ onMounted(() => void load(false))
 </template>
 
 <style scoped>
-.project-jump-select { width: min(260px, 100%); }
+.jump-filters { flex: 1 1 320px; }
+.project-jump-select { width: 260px; max-width: 100%; flex: none; }
 </style>

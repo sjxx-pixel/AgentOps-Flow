@@ -153,8 +153,8 @@ onBeforeUnmount(() => {
       <div class="toolbar">
         <el-button :loading="refreshing" @click="refresh(true)"><RefreshCw v-if="!refreshing" :size="15" />{{ t('Refresh') }}</el-button>
         <template v-if="projects?.length !== 0">
-          <el-button :disabled="busy" type="primary" @click="dialog = true"><Plus :size="17" />{{ t('New Project') }}</el-button>
-          <el-button :disabled="busy" @click="discoveryOpen = true"><FolderSearch :size="16" />{{ t('Discover Local Projects') }}</el-button>
+          <el-button :disabled="busy" type="primary" @click="dialog = true"><Plus :size="15" />{{ t('New Project') }}</el-button>
+          <el-button :disabled="busy" @click="discoveryOpen = true"><FolderSearch :size="15" />{{ t('Discover Local Projects') }}</el-button>
         </template>
       </div>
     </div>
@@ -191,27 +191,34 @@ onBeforeUnmount(() => {
               <strong :title="project.name">{{ project.name }}</strong>
               <span
                 v-if="isLocalOnlyProject(project)"
+                class="shortcut-meta"
                 :title="t('Local Project') + (localSummaries[project.id] ? ` · ${localSummaries[project.id].running_services}/${localSummaries[project.id].total_services} ${t('Services running')}` : '')"
               >
-                <Laptop :size="13" /> {{ t('Local Project') }}
-                <template v-if="localSummaries[project.id]">
-                  · {{ localSummaries[project.id].running_services }}/{{ localSummaries[project.id].total_services }} {{ t('Services running') }}
-                </template>
+                <Laptop :size="13" />
+                <span class="shortcut-meta-text">
+                  {{ t('Local Project') }}
+                  <template v-if="localSummaries[project.id]">
+                    · {{ localSummaries[project.id].running_services }}/{{ localSummaries[project.id].total_services }} {{ t('Services running') }}
+                  </template>
+                </span>
               </span>
-              <span v-else :title="project.default_branch ?? ''"><GitBranch :size="13" /> {{ project.default_branch }}</span>
+              <span v-else class="shortcut-meta" :title="project.default_branch ?? ''">
+                <GitBranch :size="13" />
+                <span class="shortcut-meta-text">{{ project.default_branch }}</span>
+              </span>
             </div>
             <Status v-if="localSummaries[project.id]" :value="localSummaries[project.id].overall_status" />
             <ChevronRight :size="16" />
           </RouterLink>
           <div class="shortcut-links">
             <RouterLink v-if="isLocalOnlyProject(project)" :to="projectPath(project.id)" :aria-label="t('Open Local Workbench') + ' · ' + project.name">
-              <Laptop :size="15" /><span>{{ t('Open Local Workbench') }}</span><small>{{ t('Local') }}</small>
+              <Laptop :size="14" /><span>{{ t('Open Local Workbench') }}</span><small>{{ t('Local') }}</small>
             </RouterLink>
             <RouterLink :to="projectPath(project.id) + '/runs'" :aria-label="t('Pipeline Runs') + ' · ' + project.name">
-              <ListChecks :size="15" /><span>{{ t('Pipeline Runs') }}</span><small>{{ t('Runs') }}</small>
+              <ListChecks :size="14" /><span>{{ t('Pipeline Runs') }}</span><small>{{ t('Runs') }}</small>
             </RouterLink>
             <RouterLink :to="projectPath(project.id) + '/pipeline'" :aria-label="t('Pipeline Designer') + ' · ' + project.name">
-              <Workflow :size="15" /><span>{{ t('Pipeline Designer') }}</span><small>{{ t('Design') }}</small>
+              <Workflow :size="14" /><span>{{ t('Pipeline Designer') }}</span><small>{{ t('Design') }}</small>
             </RouterLink>
           </div>
         </article>
@@ -248,8 +255,8 @@ onBeforeUnmount(() => {
         <RouterLink v-for="run in visible" :key="run.id" class="run-row" :to="runPath(run.id)">
           <div class="run-ident">
             <strong>{{ byId.get(run.project_id)?.name ?? run.project_id }}</strong>
-            <span v-if="isSnapshotRun(run)"><Archive :size="13" /> {{ t('Snapshot') }} · {{ (run.commit_sha ?? run.source_snapshot_id ?? '').slice(0, 12) }}</span>
-            <span v-else><GitBranch :size="13" /> {{ run.branch }}</span>
+            <span v-if="isSnapshotRun(run)" class="run-meta"><Archive :size="13" /><span class="run-meta-text">{{ t('Snapshot') }} · {{ (run.commit_sha ?? run.source_snapshot_id ?? '').slice(0, 12) }}</span></span>
+            <span v-else class="run-meta"><GitBranch :size="13" /><span class="run-meta-text">{{ run.branch }}</span></span>
           </div>
           <code class="sha" :title="run.commit_sha ?? ''">{{ run.commit_sha?.slice(0, 9) ?? '—' }}</code>
           <Status :value="run.status" />
@@ -262,7 +269,7 @@ onBeforeUnmount(() => {
         <RunDistribution v-if="recent?.length" v-model="status" :runs="recent" />
         <section v-if="localCockpit.hasLocalData" class="panel local-cockpit" data-testid="local-cockpit-summary">
           <div class="section-head">
-            <h2><Laptop :size="16" /> {{ t('Local Dev Status') }}</h2>
+            <h2>{{ t('Local Dev Status') }}</h2>
           </div>
           <div class="dependency">
             <Server :size="16" /><span class="dep-label">{{ t('Online Hosts') }}</span>
@@ -277,7 +284,7 @@ onBeforeUnmount(() => {
             <Status value="WARNING" />
           </div>
           <div v-for="h in localHosts.slice(0, 3)" :key="h.id" class="dependency">
-            <Laptop :size="15" /><span class="dep-label" :title="h.name">{{ h.name }}</span>
+            <Laptop :size="16" /><span class="dep-label" :title="h.name">{{ h.name }}</span>
             <Status :value="h.status" />
           </div>
         </section>
@@ -308,55 +315,153 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.overview { gap: 24px; }
-.project-strip .section-head { margin-bottom: 13px; }
-.strip-heading { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
-.local-cockpit h2 { display: inline-flex; align-items: center; gap: 7px; }
+.overview { gap: 20px; }
+.project-strip .section-head { margin-bottom: 12px; align-items: center; }
+.strip-heading { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.strip-heading h2 { display: inline-flex; align-items: center; gap: 8px; }
 .cockpit-val { margin-left: auto; font-weight: 650; font-variant-numeric: tabular-nums; color: var(--ink); white-space: nowrap; flex-shrink: 0; }
 .count {
-  display: inline-block;
-  padding: 1px 7px;
-  margin-left: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 7px;
   font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
   border-radius: 6px;
   background: var(--el-color-primary-light-8);
   color: var(--accent);
-  vertical-align: 2px;
+  font-variant-numeric: tabular-nums;
 }
 
-.shortcuts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 305px), 1fr)); gap: 16px; }
-.shortcut { padding: 16px 16px 14px; transition: border-color .18s var(--ease), box-shadow .18s var(--ease), transform .18s var(--ease); }
+.shortcuts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  gap: 20px;
+  align-items: stretch;
+}
+.shortcut {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 20px 16px;
+  transition: border-color .18s var(--ease), box-shadow .18s var(--ease), transform .18s var(--ease);
+}
 .shortcut:focus-within, .shortcut:hover { border-color: var(--el-color-primary-light-5); box-shadow: 0 4px 13px rgb(38 75 180 / 7%); transform: translateY(-1px); }
 .shortcut-title, .shortcut-links, .shortcut-links a, .dependency { display: flex; align-items: center; gap: 10px; }
 .shortcut-title { color: var(--ink); }
 .shortcut-title > div { flex: 1; min-width: 0; }
 .run-ident { min-width: 0; }
-.shortcut-title strong, .run-ident strong, .shortcut-title :where(div) span, .run-ident span {
+.shortcut-title strong, .run-ident strong, .shortcut-meta-text, .run-meta-text {
   display: block;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+  min-width: 0;
 }
 
-.shortcut-title strong { font-size: 15px; }
-.shortcut-title :where(div) span, .run-ident span { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.shortcut-title strong { font-size: 15px; line-height: 1.35; }
+.shortcut-meta, .run-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+  margin-top: 3px;
+  min-width: 0;
+}
 .shortcut-title > svg { flex: none; margin-left: 0; color: var(--muted); transition: transform .16s var(--ease), color .16s; }
 .shortcut-title:hover > svg { transform: translateX(2px); color: var(--accent); }
-.shortcut-links { border-top: 1px solid var(--border); margin-top: 14px; padding-top: 12px; gap: 18px; flex-wrap: wrap; }
-.shortcut-links a { color: var(--text); font-weight: 500; font-size: 13px; gap: 7px; white-space: nowrap; }
+.shortcut-links {
+  border-top: 1px solid var(--border);
+  margin-top: auto;
+  padding-top: 12px;
+  gap: 8px 16px;
+  flex-wrap: wrap;
+}
+.shortcut-links a {
+  color: var(--text);
+  font-weight: 500;
+  font-size: 13px;
+  line-height: 1.4;
+  gap: 6px;
+  white-space: nowrap;
+}
 .shortcut-title:hover, .shortcut-links a:hover { text-decoration: none; color: var(--accent); }
 .shortcut-links svg { color: var(--accent); }
 .shortcut-links small { display: none; }
-.overview-grid { display: grid; grid-template-columns: minmax(0, 1fr) clamp(317px, 27vw, 373px); gap: 20px; align-items: start; }
+
+@container (width < 360px) {
+  .shortcut-links { gap: 6px 8px; }
+  .shortcut-links a { font-size: 12px; gap: 3px; }
+  .shortcut-links svg { width: 13px; height: 13px; }
+}
+
+.overview-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 20px;
+  align-items: stretch;
+}
+.overview-grid > .recent-panel,
+.overview-grid > .welcome {
+  grid-column: span 2;
+}
+.overview-grid > .summary {
+  grid-column: span 1;
+  align-self: start;
+}
 .summary { display: grid; gap: 20px; }
-.dependency { padding-block: 10px; border-bottom: 1px solid var(--border); color: var(--text); font-size: 13px; min-width: 0; }
+.local-cockpit .section-head,
+.system-status .section-head {
+  margin-bottom: 10px;
+  align-items: center;
+}
+.system-status .section-head .icon-button {
+  width: 28px;
+  height: 28px;
+  margin: -3px -4px -3px 0;
+}
+.dependency {
+  min-height: 44px;
+  padding-block: 8px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+  font-size: 13px;
+  min-width: 0;
+}
+.local-cockpit .dependency:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+  min-height: 36px;
+}
 .dependency svg { color: var(--muted); flex: none; }
 .dep-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dependency .status { margin-left: auto; }
-.system-status .section-head { margin: -5px -6px 5px 0; }
-.system-status .meta { margin-top: 15px; font-size: 12px; }
-.recent-panel { container-type: inline-size; min-height: 210px; padding-bottom: 10px; }
-.more-runs { display: block; text-align: center; border-top: 1px solid var(--border); padding: 13px 0 5px; font-size: 13px; }
+.system-status .meta { margin-top: 12px; font-size: 12px; }
+.recent-panel {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  min-height: 210px;
+}
+.recent-panel .section-head { align-items: flex-start; margin-bottom: 14px; }
+.more-runs {
+  margin-top: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  width: 100%;
+  border-top: 1px solid var(--border);
+  padding: 13px 0 0;
+  font-size: 13px;
+  font-weight: 550;
+}
 .recent-panel .el-select { width: 150px; }
 .recent-panel .meta { margin-top: 4px; font-size: 12px; }
 .run-row {
@@ -377,7 +482,17 @@ onBeforeUnmount(() => {
 .run-row .sha { justify-self: start; white-space: nowrap; }
 .run-row:hover { background: var(--canvas); text-decoration: none; color: var(--accent); }
 .run-row:hover > svg { transform: translateX(2px); color: var(--accent); }
-.no-runs, .welcome { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px; justify-content: center; min-height: 235px; }
+.no-runs, .welcome {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  justify-content: center;
+  min-height: 220px;
+}
+.no-runs { flex: 1; padding-bottom: 12px; }
+.no-runs a { display: inline-flex; align-items: center; gap: 5px; font-weight: 550; }
 .welcome { align-self: stretch; padding-block: 46px; }
 .welcome p, .no-runs p { max-width: 380px; }
 .welcome-actions { margin-top: 10px; justify-content: center; flex-wrap: wrap; }
@@ -395,15 +510,18 @@ onBeforeUnmount(() => {
 
 @media (width <= 1160px) {
   .overview-grid { grid-template-columns: minmax(0, 1fr); }
-  .summary:has(> :nth-child(2)) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .overview-grid > .recent-panel,
+  .overview-grid > .welcome,
+  .overview-grid > .summary { grid-column: auto; }
+  .summary:has(> :nth-child(2)) { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch; }
 }
 
 @media (width <= 700px) {
   .summary:has(> :nth-child(2)) { grid-template-columns: minmax(0, 1fr); }
-  .overview { gap: 18px; }
-  .shortcuts { gap: 10px; }
-  .shortcut { padding: 14px; }
-  .shortcut-links { margin-top: 10px; padding-top: 10px; }
+  .overview { gap: 16px; }
+  .shortcuts { gap: 12px; }
+  .shortcut { padding: 14px 16px; gap: 10px; }
+  .shortcut-links { padding-top: 10px; }
   .run-row { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; }
   .run-row time { grid-column: 1 / -1; }
   .run-row > svg { display: none; }
@@ -412,9 +530,10 @@ onBeforeUnmount(() => {
 @media (width <= 560px) {
   .shortcuts { grid-template-columns: minmax(0, 1fr); gap: 8px; }
   .shortcut {
-    padding: 9px 10px 9px 14px;
+    padding: 10px 10px 10px 14px;
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
     gap: 8px;
   }
 

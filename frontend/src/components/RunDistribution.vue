@@ -48,7 +48,7 @@ const slices = computed(() => {
 </template>
 
 <style scoped>
-.distribution { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; margin-top: 22px; }
+.distribution { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; margin-top: 14px; }
 .ring { position: relative; display: grid; place-items: center; width: 108px; height: 108px; margin: 0 auto; }
 .ring svg { position: absolute; inset: 0; transform: rotate(-90deg); }
 .ring circle { transition: opacity .18s; }

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { Check, Copy, FolderOpen, FolderPlus, Laptop, RefreshCw, Search, ShieldOff } from 'lucide-vue-next'
+import { Check, Copy, FolderOpen, FolderPlus, RefreshCw, Search, ShieldOff } from 'lucide-vue-next'
 import { useApi } from '../api'
 import { useAction } from '../async'
 import type { AuthorizedRoot, DevelopmentHost, HostOS, PairingTokenView } from '../contracts'
@@ -237,13 +237,13 @@ function openDiscovery() {
 <template>
   <section class="panel local-hosts" v-loading="loading.busy.value && !hosts.length">
     <div class="section-head">
-      <h2><Laptop :size="18" /> {{ t('Local Hosts') }}</h2>
+      <h2>{{ t('Local Hosts') }}</h2>
       <div class="toolbar">
-        <el-button size="small" type="primary" plain @click="openDiscovery">
-          <Search :size="14" />{{ t('Discover Local Projects') }}
+        <el-button type="primary" plain @click="openDiscovery">
+          <Search :size="15" />{{ t('Discover Local Projects') }}
         </el-button>
-        <el-button size="small" :loading="loading.busy.value" @click="load">
-          <RefreshCw v-if="!loading.busy.value" :size="14" />{{ t('Refresh') }}
+        <el-button :loading="loading.busy.value" @click="load">
+          <RefreshCw v-if="!loading.busy.value" :size="15" />{{ t('Refresh') }}
         </el-button>
       </div>
     </div>

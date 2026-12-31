@@ -438,20 +438,18 @@ function saveWebhookSettings() {
         <el-button
           v-if="project?.status === 'ARCHIVED'"
           type="primary"
-          size="small"
           :loading="restoreAction.busy.value"
           @click="restoreArchivedProject"
         >
-          <ArchiveRestore v-if="!restoreAction.busy.value" :size="14" />{{ t('Restore Project') }}
+          <ArchiveRestore v-if="!restoreAction.busy.value" :size="15" />{{ t('Restore Project') }}
         </el-button>
         <el-button
           v-if="project"
           type="danger"
           plain
-          size="small"
           @click="deleteOpen = true"
         >
-          <Trash2 :size="14" />{{ t('Delete Project') }}
+          <Trash2 :size="15" />{{ t('Delete Project') }}
         </el-button>
       </template>
     </ProjectHeader>
@@ -484,22 +482,20 @@ function saveWebhookSettings() {
       <div class="section-head">
         <h2>{{ t(localOnly ? 'Source & Snapshots' : 'Repository') }}</h2>
         <div class="toolbar">
-          <el-button v-if="!showLocalWorkspace" size="small" @click="contextDrawerOpen = true">
+          <el-button v-if="!showLocalWorkspace" @click="contextDrawerOpen = true">
             <FileCode2 :size="15" />{{ t('Project Context') }}
           </el-button>
           <el-button
             v-if="localOnly && inDesktop && !desktopCiRunning && project?.status === 'ACTIVE'"
-            size="small"
             type="warning"
             plain
             data-testid="start-builtin-ci-engine-btn"
             @click="openDesktopCiEngine"
           >
-            <Container :size="14" />{{ t('Start Built-in CI Engine') }}
+            <Container :size="15" />{{ t('Start Built-in CI Engine') }}
           </el-button>
           <el-button
             v-if="localOnly"
-            size="small"
             plain
             data-testid="attach-git-btn"
             :disabled="!project || project.status === 'ARCHIVED'"
@@ -513,7 +509,7 @@ function saveWebhookSettings() {
             :loading="connection.busy.value"
             @click="testConnection"
           >
-            <PlugZap v-if="!connection.busy.value" :size="16" />{{ t('Test Connection') }}
+            <PlugZap v-if="!connection.busy.value" :size="15" />{{ t('Test Connection') }}
           </el-button>
         </div>
       </div>
@@ -578,13 +574,13 @@ function saveWebhookSettings() {
             <RouterLink
               v-if="latestSnapshot && !blueprints.length"
               :to="path + '/pipeline'"
-              class="nav-btn nav-btn--subtle nav-btn--sm"
+              class="nav-btn nav-btn--subtle"
               data-testid="snapshot-configure-pipeline-link"
             >
-              <Workflow :size="14" />{{ t('Pipeline Designer') }}
+              <Workflow :size="15" />{{ t('Pipeline Designer') }}
             </RouterLink>
-            <el-button size="small" text :loading="snapshotList.busy.value" @click="loadSnapshots">
-              <RefreshCw v-if="!snapshotList.busy.value" :size="14" />{{ t('Refresh') }}
+            <el-button text :loading="snapshotList.busy.value" @click="loadSnapshots">
+              <RefreshCw v-if="!snapshotList.busy.value" :size="15" />{{ t('Refresh') }}
             </el-button>
           </div>
 

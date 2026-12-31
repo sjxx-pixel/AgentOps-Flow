@@ -1407,7 +1407,10 @@ onUnmounted(() => clearInterval(poll))
 .env-key-row { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px 3px 4px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); }
 .env-key-row.is-removed { border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); opacity: 0.78; }
 .env-key-row.is-removed :deep(.el-tag) { text-decoration: line-through; }
-.approval-field { display: flex; flex-direction: column; justify-content: center; gap: 4px; padding-top: 18px; }
+.approval-field { display: flex; flex-direction: column; justify-content: center; gap: 4px; padding-top: 27px; min-height: calc(27px + var(--el-component-size)); }
+@media (width <= 900px) {
+  .approval-field { padding-top: 0; min-height: 0; }
+}
 .persistence-box { display: grid; gap: 10px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--subtle); }
 .compose-options-box { display: grid; gap: 10px; padding: 10px 12px; border-radius: 8px; border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border)); background: var(--subtle); }
 .compose-options-box p.meta { margin: 0; }

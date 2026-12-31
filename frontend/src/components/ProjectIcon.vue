@@ -27,14 +27,14 @@ const iconComponent = computed(() => {
 
 <template>
   <span class="provider-icon" :class="provider ?? 'local-only'" aria-hidden="true">
-    <component :is="iconComponent" :size="19" />
+    <component :is="iconComponent" :size="18" />
   </span>
 </template>
 
 <style scoped>
 .provider-icon {
-  width: 37px;
-  height: 37px;
+  width: 38px;
+  height: 38px;
   border-radius: 10px;
   background: var(--active);
   color: var(--accent);

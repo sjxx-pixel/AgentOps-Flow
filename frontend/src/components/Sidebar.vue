@@ -59,7 +59,7 @@ function openGuide() {
         <RouterLink v-for="link in group.links" :key="link.path" :to="link.path"
           :class="{ selected: activeWorkspace === link.path }" :title="t(link.title)" :aria-label="t(link.title)"
           @click="$emit('navigate')">
-          <component :is="link.icon" :size="18" /><span>{{ t(link.title) }}</span>
+          <component :is="link.icon" :size="17" /><span>{{ t(link.title) }}</span>
         </RouterLink>
       </div>
 
@@ -93,33 +93,40 @@ function openGuide() {
         <RouterLink v-for="link in bottomGroup.links" :key="link.path" :to="link.path"
           :class="{ selected: activeWorkspace === link.path }" :title="t(link.title)" :aria-label="t(link.title)"
           @click="$emit('navigate')">
-          <component :is="link.icon" :size="18" /><span>{{ t(link.title) }}</span>
+          <component :is="link.icon" :size="17" /><span>{{ t(link.title) }}</span>
         </RouterLink>
       </div>
     </nav>
-    <button
-      class="sidebar-guide"
-      type="button"
-      data-testid="sidebar-user-guide-btn"
-      :title="t('User Guide')"
-      :aria-label="t('User Guide')"
-      @click="openGuide"
-    >
-      <BookOpen :size="18" /><span>{{ t('User Guide') }}</span>
-    </button>
-    <button class="signout" type="button" :title="t('Sign Out')" :aria-label="t('Sign Out')" @click="$emit('signOut')">
-      <LogOut :size="18" /><span>{{ t('Sign Out') }}</span>
-    </button>
+    <div class="sidebar-footer">
+      <button
+        class="sidebar-guide"
+        type="button"
+        data-testid="sidebar-user-guide-btn"
+        :title="t('User Guide')"
+        :aria-label="t('User Guide')"
+        @click="openGuide"
+      >
+        <BookOpen :size="17" /><span>{{ t('User Guide') }}</span>
+      </button>
+      <button class="signout" type="button" :title="t('Sign Out')" :aria-label="t('Sign Out')" @click="$emit('signOut')">
+        <LogOut :size="17" /><span>{{ t('Sign Out') }}</span>
+      </button>
+    </div>
   </div>
 </template>
 
 <style scoped>
+.sidebar-footer {
+  display: grid;
+  gap: 2px;
+}
+
 .sidebar-guide {
   display: flex;
   align-items: center;
-  gap: 11px;
+  gap: 10px;
   padding: 0 12px;
-  min-height: 36px;
+  min-height: 34px;
   border: 0;
   border-radius: 9px;
   color: var(--text);

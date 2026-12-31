@@ -162,8 +162,8 @@ function openArchivedPage() {
       </div>
       <div class="toolbar">
         <template v-if="!isArchivedView">
-          <el-button type="primary" :disabled="listing.busy.value" @click="dialog = true"><Plus :size="17" />{{ t('New Project') }}</el-button>
-          <el-button :disabled="listing.busy.value" @click="discoveryOpen = true"><FolderSearch :size="16" />{{ t('Discover Local Projects') }}</el-button>
+          <el-button type="primary" :disabled="listing.busy.value" @click="dialog = true"><Plus :size="15" />{{ t('New Project') }}</el-button>
+          <el-button :disabled="listing.busy.value" @click="discoveryOpen = true"><FolderSearch :size="15" />{{ t('Discover Local Projects') }}</el-button>
         </template>
         <RouterLink v-else to="/projects" class="nav-btn nav-btn--subtle">{{ t('Active Projects') }}</RouterLink>
       </div>
@@ -179,10 +179,9 @@ function openArchivedPage() {
           <el-button
             v-if="!isArchivedView && projectContext.archivedProjects.length"
             text
-            size="small"
             @click="openArchivedPage"
           >
-            <Archive :size="14" />{{ t('Archived Projects') }} ({{ projectContext.archivedProjects.length }})
+            <Archive :size="15" />{{ t('Archived Projects') }} ({{ projectContext.archivedProjects.length }})
           </el-button>
           <el-button :loading="listing.busy.value" :disabled="update.busy.value" @click="load(true)">
             <RefreshCw v-if="!listing.busy.value" :size="15" />{{ t('Refresh') }}
@@ -337,6 +336,8 @@ function openArchivedPage() {
 .repo svg { color: var(--muted); flex: none; }
 .local-pill-row { margin-top: 4px; }
 .actions { display: flex; gap: 6px; align-items: center; justify-content: flex-end; flex-shrink: 0; flex-wrap: wrap; }
+.actions .icon-button { width: var(--el-component-size-small); height: var(--el-component-size-small); }
+.actions .icon-button > svg { width: 16px; height: 16px; }
 .danger-icon { color: var(--el-color-danger); }
 .danger-icon:hover { background: var(--el-color-danger-light-9); color: var(--el-color-danger); }
 .empty { display: grid; place-content: center; gap: 10px; min-height: 180px; color: var(--muted); text-align: center; }

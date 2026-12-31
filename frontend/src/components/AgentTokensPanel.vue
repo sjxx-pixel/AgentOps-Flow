@@ -178,11 +178,11 @@ function tokenStatus(item: AgentApiToken): string {
         </p>
       </div>
       <div class="toolbar">
-        <el-button size="small" :loading="loading.busy.value" @click="load">
-          <RefreshCw v-if="!loading.busy.value" :size="14" />{{ t('Refresh') }}
+        <el-button :loading="loading.busy.value" @click="load">
+          <RefreshCw v-if="!loading.busy.value" :size="15" />{{ t('Refresh') }}
         </el-button>
-        <el-button type="primary" size="small" @click="openCreate">
-          <Plus :size="14" />{{ t('New Agent Token') }}
+        <el-button type="primary" @click="openCreate">
+          <Plus :size="15" />{{ t('New Agent Token') }}
         </el-button>
       </div>
     </div>

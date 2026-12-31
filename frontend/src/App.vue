@@ -133,57 +133,59 @@ onBeforeUnmount(() => {
       <ErrorTroubleshootDialog />
       <div class="shell-body">
         <header class="topbar">
-          <span v-if="isLogin" class="brand"><img src="/mark.svg" alt="" width="34" height="34">AgentOpsFlow</span>
-          <template v-else>
-            <button type="button" class="icon-button desktop-toggle" :title="t(collapsed ? 'Expand sidebar' : 'Collapse sidebar')"
-              :aria-label="t(collapsed ? 'Expand sidebar' : 'Collapse sidebar')" @click="collapsed = !collapsed"><PanelLeft /></button>
-            <button type="button" class="icon-button mobile-toggle" :aria-label="t('Navigation')" @click="menuOpen = true"><Menu /></button>
-            <span class="workspace" :title="session.workspace">
-              <Boxes :size="17" />{{ t('Workspace') }}<span class="workspace-id">{{ session.workspace }}</span>
-            </span>
-          </template>
-          <div class="preferences">
-            <template v-if="inDesktop && !isLogin">
-              <span
-                class="desktop-pill"
-                data-testid="desktop-zero-port-badge"
-                :title="t('0-Port Desktop') + (desktopStatus?.pipe_path ? ' · ' + desktopStatus.pipe_path : '')"
-              >
-                <ShieldCheck :size="14" /><span>{{ t('0-Port Desktop') }}</span>
+          <div class="topbar-inner">
+            <span v-if="isLogin" class="brand"><img src="/mark.svg" alt="" width="34" height="34">AgentOpsFlow</span>
+            <template v-else>
+              <button type="button" class="icon-button desktop-toggle" :title="t(collapsed ? 'Expand sidebar' : 'Collapse sidebar')"
+                :aria-label="t(collapsed ? 'Expand sidebar' : 'Collapse sidebar')" @click="collapsed = !collapsed"><PanelLeft /></button>
+              <button type="button" class="icon-button mobile-toggle" :aria-label="t('Navigation')" @click="menuOpen = true"><Menu /></button>
+              <span class="workspace" :title="session.workspace">
+                <Boxes :size="16" />{{ t('Workspace') }}<span class="workspace-id">{{ session.workspace }}</span>
               </span>
-              <button
-                type="button"
-                class="desktop-ci-toggle"
-                data-testid="desktop-ci-toggle"
-                @click="ciDialogOpen = true"
-              >
-                <Container :size="15" />
-                <span>{{ t(desktopStatus?.ci_stack_running ? 'CI Engine: Running' : 'Start CI Engine') }}</span>
-              </button>
             </template>
-            <button v-if="!isLogin" class="quick-trigger" type="button" :aria-label="t('Find pages or projects')"
-              aria-keyshortcuts="Control+k Meta+k" @click="jumpOpen = true">
-              <Search :size="16" /><span>{{ t('Find pages or projects') }}</span><kbd>{{ shortcut }}</kbd>
-            </button>
-            <button
-              v-if="!isLogin"
-              type="button"
-              class="guide-trigger"
-              data-testid="topbar-user-guide-btn"
-              :title="t('User Guide')"
-              :aria-label="t('User Guide')"
-              @click="openUserGuide()"
-            >
-              <BookOpen :size="15" />
-              <span>{{ t('User Guide') }}</span>
-            </button>
-            <div class="languages" role="group" :aria-label="t('Language')">
-              <button type="button" lang="zh-CN" :aria-pressed="locale === 'zh-CN'" @click="locale = 'zh-CN'">中文</button>
-              <button type="button" lang="en-US" :aria-pressed="locale === 'en-US'" @click="locale = 'en-US'">English</button>
+            <div class="preferences">
+              <template v-if="inDesktop && !isLogin">
+                <span
+                  class="desktop-pill"
+                  data-testid="desktop-zero-port-badge"
+                  :title="t('0-Port Desktop') + (desktopStatus?.pipe_path ? ' · ' + desktopStatus.pipe_path : '')"
+                >
+                  <ShieldCheck :size="15" /><span>{{ t('0-Port Desktop') }}</span>
+                </span>
+                <button
+                  type="button"
+                  class="desktop-ci-toggle"
+                  data-testid="desktop-ci-toggle"
+                  @click="ciDialogOpen = true"
+                >
+                  <Container :size="15" />
+                  <span>{{ t(desktopStatus?.ci_stack_running ? 'CI Engine: Running' : 'Start CI Engine') }}</span>
+                </button>
+              </template>
+              <button v-if="!isLogin" class="quick-trigger" type="button" :aria-label="t('Find pages or projects')"
+                aria-keyshortcuts="Control+k Meta+k" @click="jumpOpen = true">
+                <Search :size="15" /><span>{{ t('Find pages or projects') }}</span><kbd>{{ shortcut }}</kbd>
+              </button>
+              <button
+                v-if="!isLogin"
+                type="button"
+                class="guide-trigger"
+                data-testid="topbar-user-guide-btn"
+                :title="t('User Guide')"
+                :aria-label="t('User Guide')"
+                @click="openUserGuide()"
+              >
+                <BookOpen :size="15" />
+                <span>{{ t('User Guide') }}</span>
+              </button>
+              <div class="languages" role="group" :aria-label="t('Language')">
+                <button type="button" lang="zh-CN" :aria-pressed="locale === 'zh-CN'" @click="locale = 'zh-CN'">中文</button>
+                <button type="button" lang="en-US" :aria-pressed="locale === 'en-US'" @click="locale = 'en-US'">English</button>
+              </div>
+              <button type="button" class="icon-button theme-toggle" :title="t(dark ? 'Light' : 'Dark')" @click="dark = !dark">
+                <component :is="dark ? Sun : Moon" /><span class="visually-hidden">{{ t(dark ? 'Light' : 'Dark') }}</span>
+              </button>
             </div>
-            <button type="button" class="icon-button theme-toggle" :title="t(dark ? 'Light' : 'Dark')" @click="dark = !dark">
-              <component :is="dark ? Sun : Moon" /><span class="visually-hidden">{{ t(dark ? 'Light' : 'Dark') }}</span>
-            </button>
           </div>
         </header>
         <main id="main" class="content" tabindex="-1"><RouterView :key="route.path" /></main>
@@ -197,12 +199,13 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 33px;
+  height: 34px;
   padding: 0 11px;
   color: var(--text);
   background: var(--canvas);
   font-size: 12.5px;
   font-weight: 550;
+  line-height: 1;
   border: 1px solid var(--border);
   border-radius: 9px;
   white-space: nowrap;

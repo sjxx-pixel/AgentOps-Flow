@@ -313,7 +313,7 @@ function openCi() {
 .quickstart-head {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
 }
@@ -352,7 +352,7 @@ function openCi() {
 .mental-model {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
+  gap: 14px;
 }
 
 .model-pill {
