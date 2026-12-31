@@ -5,14 +5,14 @@
 [English](README.md) · **简体中文**
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.9.1-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.9.2-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20Desktop%20%7C%20Docker-informational.svg)](#快速开始)
 
 **开源、本地优先的 AI Agent 回归质量门禁、确定性评估与受控交付工作台。**
 无需 GPU 或付费大模型 API 即可本地离线运行，提供零端口 **Windows 桌面端安装包** 与 **Docker Compose** 两种形态。
 
-> **[前往 GitHub Releases 下载 Windows 桌面端（`v0.9.1`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
-> 提供由 GitHub Actions 官方云端构建并附带 SLSA 构建溯源签名与 `SHA256SUMS.txt` 的 NSIS（`AgentOpsFlow_0.9.1_x64-setup.exe`）与 MSI 安装包。安装后**零本地 TCP 端口暴露**即可直接管理本地服务，需要隔离 CI/评估时界面内一键按需拉起 Docker 引擎。
+> **[前往 GitHub Releases 下载 Windows 桌面端（`v0.9.2`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
+> 提供由 GitHub Actions 官方云端构建并附带 SLSA 构建溯源签名与 `SHA256SUMS.txt` 的 NSIS（`AgentOpsFlow_0.9.2_x64-setup.exe`）与 MSI 安装包。安装后**零本地 TCP 端口暴露**即可直接管理本地服务，需要隔离 CI/评估时界面内一键按需拉起 Docker 引擎。
 
 </div>
 
@@ -87,10 +87,10 @@ AgentOpsFlow 聚焦于内网、离线与私有化场景下最核心的三项工�
 
 ### 方式一：Windows 桌面端（零端口安装包，推荐）
 
-1. **下载安装包：** 前往 **[GitHub Releases（`v0.9.1`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)** 下载 `AgentOpsFlow_0.9.1_x64-setup.exe`（NSIS，推荐）或 `AgentOpsFlow_0.9.1_x64_en-US.msi` 及同目录 `SHA256SUMS.txt`。
+1. **下载安装包：** 前往 **[GitHub Releases（`v0.9.2`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)** 下载 `AgentOpsFlow_0.9.2_x64-setup.exe`（NSIS，推荐）或 `AgentOpsFlow_0.9.2_x64_en-US.msi` 及同目录 `SHA256SUMS.txt`。
 2. **校验云端构建溯源与 SHA-256（可选）：** 所有桌面安装包均仅由受保护 `main` 分支上的版本 Tag 触发 GitHub 官方干净云端环境自动构建（同一流水线完整打包 Tauri 外壳与包含 `backend` + `aof-hostd` + `mcp` 的统一伴随进程），并生成 SLSA 构建溯源证明：
    ```powershell
-   gh attestation verify AgentOpsFlow_0.9.1_x64-setup.exe -R sjxx-pixel/AgentOps-Flow
+   gh attestation verify AgentOpsFlow_0.9.2_x64-setup.exe -R sjxx-pixel/AgentOps-Flow
    ```
    *（安全说明：SLSA 构建溯源证明可密码学验证该二进制确实由 GitHub Actions 从公开源码某个精确 Commit 编译生成，但它**不等于 Windows Authenticode 代码签名证书**——在接入 SignPath 或 Azure Trusted Signing 证书前，首次运行仍会出现 Windows SmartScreen 的“未知发布者”提示，建议先执行 `gh attestation verify` 校验无误后再运行。）*
 3. **安装并启动：** 打开 **AgentOpsFlow**，通过当前用户独占的本机 Named Pipe 通信（**零本地 TCP 端口暴露**），支持最小化至系统托盘。
@@ -152,7 +152,9 @@ flowchart LR
 
 ---
 
-## 最新版本亮点（`v0.9.1` · Pre-1.0 开发者版）
+## 最新版本亮点（`v0.9.2` · Pre-1.0 开发者版）
+
+- **全站控制台与桌面端布局对齐打磨（`v0.9.2`）：** 统一顶栏 6 个控件高度（`34px`）与宽屏内容区对齐、贯通 `64px` 侧边栏/顶栏分割线与默认 `1360×860` 窗口完整展示，重排工作区概览 3 列 Bento 网格使上下列缝与卡片底边严格齐平，并一次性统一项目列表、全局运行、外部知识源、本地开发工作台、流水线设计器、质量门、运行详情、部署、诊断报告及设置全 9 个 Tab 的控件高度与网格基准。
 
 - **28 个公开开源 Agent 骨架回归库与误判 `BLOCKED` 消除（`v0.9.1`）：** 基于 GitHub 上 **28 个真实公开开源 Agent 仓库**（`Dify`、`RAGFlow`、`LiteLLM`、`AutoGen`、`OpenHands`、`LobeChat`、`Flowise`、`AnythingLLM`、`PydanticAI`、`OpenAI Agents`、`DSPy`、`Agno`、`Mastra`、`Smolagents`、`Haystack`、`Chainlit` 等）建立纯静态回归测试集，消除大型 Monorepo 顶层清单被深层子包挤出、`pdm`/`bun`/`conda`/`setup.py` 探测盲区、子目录 Compose 挂载相对路径误判越界，以及可选空环境变量与纯预构建镜像栈被误标 `BLOCKED` 的卡点。
 - **零改代码 HTTP SUT 请求/响应映射逃生舱（`sut_http`）：** 内置 OpenAI `/v1/chat/completions`、LangServe `/invoke`、Dify `/v1/chat-messages` 预设及自定义 `POST`/`PUT` 模板（支持 `AOF_SUT_*` 鉴权头安全注入、多轮 `conversation_id`/`thread_id` 会话接力、OpenAI `function.arguments` 与 LangGraph `args` 工具调用自动归一化），让第三方现成 Agent 接口**一行代码不改**即可接入确定性、DeepEval 与 Promptfoo 门禁。
@@ -174,7 +176,7 @@ flowchart LR
 不需要。Langfuse 默认关闭且为纯 HTTP 对接已有服务，开发者版零 Redis、零 Celery、零额外监控容器。
 
 **4. 团队版（`v2.0`）和企业版（`v3.0`）目前可用吗？**
-当前 `v0.9.1` 交付的是开源 **开发者版**（Pre-1.0 基线）。**团队版（`v2.0`）**（PostgreSQL、Redis、S3/MinIO、多用户 RBAC）与 **企业版（`v3.0`）**（OIDC/SAML、Vault/KMS、Kubernetes 临时执行器、高可用）处于**路线图规划阶段**，尚未实现。详见 [版本形态说明](docs/product/deployment-editions.md) 与 [工程路线图](docs/product/roadmap.md)。
+当前 `v0.9.2` 交付的是开源 **开发者版**（Pre-1.0 基线）。**团队版（`v2.0`）**（PostgreSQL、Redis、S3/MinIO、多用户 RBAC）与 **企业版（`v3.0`）**（OIDC/SAML、Vault/KMS、Kubernetes 临时执行器、高可用）处于**路线图规划阶段**，尚未实现。详见 [版本形态说明](docs/product/deployment-editions.md) 与 [工程路线图](docs/product/roadmap.md)。
 
 ---
 

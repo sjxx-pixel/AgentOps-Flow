@@ -1,6 +1,6 @@
 [project]
 name = "agentopsflow"
-version = "0.9.1"
+version = "0.9.2"
 requires-python = ">=3.12"
 dependencies = ["fastapi", "pydantic-settings", "SQLAlchemy>=2", "alembic", "cryptography", "bcrypt", "PyJWT", "httpx", "uvicorn", "Jinja2", "python-multipart", "PyYAML>=6.0", "PyMySQL>=1.1.0,<2.0"]
 

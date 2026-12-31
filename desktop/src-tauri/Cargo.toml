@@ -1,6 +1,6 @@
 [package]
 name = "agentopsflow-desktop"
-version = "0.9.1"
+version = "0.9.2"
 description = "AgentOpsFlow Zero-Port Desktop Control Plane"
 authors = ["AgentOpsFlow Contributors"]
 edition = "2021"

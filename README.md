@@ -5,14 +5,14 @@
 **English** · [简体中文](README.zh-CN.md)
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.9.1-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.9.2-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20Desktop%20%7C%20Docker-informational.svg)](#quick-start)
 
 **Local-first AI Agent regression gate, deterministic evaluation, and controlled delivery workbench.**
 Runs offline with zero GPU and zero paid LLM APIs — available as a zero-port **Windows Desktop App** or **Docker Compose**.
 
-> **[Download AgentOpsFlow `v0.9.1` for Windows (GitHub Releases)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
-> Install the cloud-built NSIS (`AgentOpsFlow_0.9.1_x64-setup.exe`) or MSI package (attested with SLSA Build Provenance & `SHA256SUMS.txt`). Manage local services immediately with **zero TCP ports exposed**, and toggle the isolated Docker CI/Eval engine on demand.
+> **[Download AgentOpsFlow `v0.9.2` for Windows (GitHub Releases)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
+> Install the cloud-built NSIS (`AgentOpsFlow_0.9.2_x64-setup.exe`) or MSI package (attested with SLSA Build Provenance & `SHA256SUMS.txt`). Manage local services immediately with **zero TCP ports exposed**, and toggle the isolated Docker CI/Eval engine on demand.
 
 </div>
 
@@ -87,10 +87,10 @@ For engineers and reviewers evaluating the codebase directly, see **[Architectur
 
 ### Option A: Windows Desktop App (Zero-Port Installer)
 
-1. **Download:** Grab `AgentOpsFlow_0.9.1_x64-setup.exe` (NSIS, recommended) or `AgentOpsFlow_0.9.1_x64_en-US.msi` alongside `SHA256SUMS.txt` from **[GitHub Releases (`v0.9.1`)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**.
+1. **Download:** Grab `AgentOpsFlow_0.9.2_x64-setup.exe` (NSIS, recommended) or `AgentOpsFlow_0.9.2_x64_en-US.msi` alongside `SHA256SUMS.txt` from **[GitHub Releases (`v0.9.2`)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**.
 2. **Verify Build Provenance & Checksum (Optional):** Every Windows installer is built on an ephemeral GitHub-hosted runner from a tag on the protected `main` branch (bundling the Tauri shell + unified `aof-sidecar` for `backend`, `aof-hostd`, and `mcp`) and signed with GitHub SLSA Build Provenance:
    ```powershell
-   gh attestation verify AgentOpsFlow_0.9.1_x64-setup.exe -R sjxx-pixel/AgentOps-Flow
+   gh attestation verify AgentOpsFlow_0.9.2_x64-setup.exe -R sjxx-pixel/AgentOps-Flow
    ```
    *(Note: SLSA build provenance cryptographically proves clean GitHub Actions origin from an exact commit, but it is **not** an Authenticode code-signing certificate — Windows SmartScreen will still display an "Unknown Publisher" prompt until Authenticode signing via SignPath or Azure Trusted Signing is attached.)*
 3. **Launch:** Open **AgentOpsFlow** (communicates over a private owner-only Named Pipe with **zero TCP ports exposed**).
@@ -152,7 +152,9 @@ flowchart LR
 
 ---
 
-## Latest Release (`v0.9.1` — Pre-1.0 Developer Edition)
+## Latest Release (`v0.9.2` — Pre-1.0 Developer Edition)
+
+- **Console & Desktop Shell Alignment Polish (`v0.9.2`):** Unified topbar control heights (`34px`), wide-screen topbar-to-content alignment, continuous `64px` sidebar/topbar header chrome, 3-column Dashboard bento grid with aligned gutters and equalized bottom edges, single-row `1360px` project shortcut actions, and consistent `36px`/`30px` control heights and form grids across Projects, Global Runs, Knowledge, Project Detail, Local Dev Workspace, Pipeline Designer, Quality Gates, Run Detail, Deployments, Diagnostics, and Settings.
 
 - **28-Repo Public OSS Agent Skeleton Regression Corpus & Zero-False-Blocked Onboarding (`v0.9.1`):** Added a static regression corpus built from **28 public GitHub open-source Agent repositories** (`Dify`, `RAGFlow`, `LiteLLM`, `AutoGen`, `OpenHands`, `LobeChat`, `Flowise`, `AnythingLLM`, `PydanticAI`, `OpenAI Agents`, `DSPy`, `Agno`, `Mastra`, `Smolagents`, `Haystack`, `Chainlit`, etc.), eliminating monorepo shallow-manifest eviction, `pdm`/`bun`/`conda`/`setup.py` detection blind spots, subdirectory `compose_guard` path false blocks, and false-positive `env_bundle` / prebuilt-image `Dockerfile` `BLOCKED` checks.
 - **Zero-Code HTTP SUT Request/Response Mapping Escape Hatch (`sut_http`):** Connect existing third-party Agent APIs (`openai_chat`, `langserve_invoke`, `dify_chat`, or `custom` `POST`/`PUT` templates with `AOF_SUT_*` auth header injection, multi-turn `conversation_id`/`thread_id` chaining, and OpenAI `function.arguments` / LangGraph `args` tool-call normalization) to Deterministic, DeepEval, and Promptfoo quality gates with **zero code changes** to the target Agent.
@@ -174,7 +176,7 @@ No. Run full CI/CD and evaluation using **1-click Local Source Snapshots** (auto
 No. Langfuse is completely optional and disabled by default (pure HTTP to your existing server), and Developer Edition uses zero Redis or Celery containers.
 
 **4. What is the status of Team (`v2.0`) and Enterprise (`v3.0`) editions?**
-`v0.9.1` delivers the open-source **Developer Edition** (pre-1.0 baseline). **Team Edition (`v2.0`)** (PostgreSQL, Redis, S3/MinIO, multi-user RBAC) and **Enterprise Edition (`v3.0`)** (OIDC/SAML, Vault/KMS, Kubernetes ephemeral workers, HA) are **planned on the roadmap** and not yet implemented. See [Deployment Editions](docs/product/deployment-editions.md) and [Roadmap](docs/product/roadmap.md).
+`v0.9.2` delivers the open-source **Developer Edition** (pre-1.0 baseline). **Team Edition (`v2.0`)** (PostgreSQL, Redis, S3/MinIO, multi-user RBAC) and **Enterprise Edition (`v3.0`)** (OIDC/SAML, Vault/KMS, Kubernetes ephemeral workers, HA) are **planned on the roadmap** and not yet implemented. See [Deployment Editions](docs/product/deployment-editions.md) and [Roadmap](docs/product/roadmap.md).
 
 ---
 

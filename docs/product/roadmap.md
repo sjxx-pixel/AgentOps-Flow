@@ -6,7 +6,7 @@ Each milestone exits on reproducible evidence tied to a Git revision. Only capab
 
 ---
 
-## 1. Delivered Developer Edition Baseline (`v0.9.1` Pre-1.0 Baseline, `Alembic 0001–0023`)
+## 1. Delivered Developer Edition Baseline (`v0.9.2` Pre-1.0 Baseline, `Alembic 0001–0023`)
 
 > **Versioning Note:** Earlier internal/public Developer Edition iterations used `1.0–1.9.6` labels; in `v0.9.0`, package and release numbering stepped back to `0.x` to reflect pre-1.0 maturity honestly while broader external project dogfooding and sealed external QA remain in progress.
 

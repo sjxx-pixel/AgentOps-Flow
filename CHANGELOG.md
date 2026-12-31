@@ -2,6 +2,20 @@
 
 All notable user-facing changes to **AgentOpsFlow (Developer Edition)** are documented in this file.
 
+## 0.9.2
+
+### Console & Desktop Shell Alignment Polish
+
+- **Unified Shell, Topbar & Sidebar Grid (`frontend/src/App.vue`, `frontend/src/components/Sidebar.vue`, `frontend/src/shell.css`, `frontend/src/style.css`):**
+  - Standardized all topbar controls (`0-Port Desktop` pill, CI Engine toggle, Quick Jump bar, User Guide button, language switch, theme toggle) to a uniform `34px` height and added a `max-width: 1536px` `.topbar-inner` container so wide-screen topbar edges align pixel-for-pixel with the main page content rails.
+  - Aligned the sidebar brand header height (`64px`) and bottom border continuously with the topbar, unified sidebar icon sizes (`17px`) and left alignment rails, flushed the project switcher with active nav pills, and tuned vertical rhythm so Sign Out stays visible without clipping at the default `1360×860` Desktop window height.
+  - Standardized `.panel` padding (`20px`), `.nav-btn` (`36px`) / `.nav-btn--sm` (`30px`) heights, full-width form `.el-input-number` controls, `36px` `.el-radio-button__inner`, and context-aware `.filters` alignment across all pages.
+- **Dashboard Bento Grid & Cross-Page Alignment (`Dashboard.vue`, `Projects.vue`, `WorkspaceRuns.vue`, `Knowledge.vue`, `ProjectDetail.vue`, `Pipeline.vue`, `QualityGates.vue`, `RunDetail.vue`, `Deployments.vue`, `Settings.vue`, and embedded panels):**
+  - Realigned the Dashboard upper 3-project shortcut strip and lower `Recent Pipeline Runs` / `Local Dev Status` / `System status` sections onto one shared 3-column (`20px`-gutter) grid with equalized bottom edges, consistent `20px` inner rails, single-row compact project quick links at `1360px`, and uniform status-panel headers and rows.
+  - Fixed page-specific control height mismatches, wrapped filter rows, `LOCAL_ONLY` 2-column Pipeline schedule grids, full-width `build_image` alerts, bottom-aligned side-by-side Local Dev service cards, uniform Quality Gate rule breakpoints, centered Observability switches, Settings tab header consistency, Deployment dialog approval alignment, and odd-count Diagnostic report card spans.
+
+---
+
 ## 0.9.1
 
 ### 28-Repo Public OSS Agent Skeleton Regression Corpus & Onboarding Blind-Spot Fixes

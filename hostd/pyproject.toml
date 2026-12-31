@@ -1,6 +1,6 @@
 [project]
 name = "aof-hostd"
-version = "0.9.1"
+version = "0.9.2"
 requires-python = ">=3.12"
 dependencies = []
 
