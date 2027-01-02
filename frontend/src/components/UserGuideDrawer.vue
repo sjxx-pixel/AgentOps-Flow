@@ -285,7 +285,8 @@ function reopenQuickStartOnDashboard() {
                   <li>{{ t('Compose up to three unified engines per pipeline: Built-in Deterministic (zero-LLM offline default), DeepEval (RAG & agent trajectory metrics), and Promptfoo (black-box HTTP E2E & AI red-team security).') }}</li>
                   <li>{{ t('Each engine runs with a pinned worker version by default or an explicit X.Y.Z override; resolved engine versions are recorded for strict baseline comparability.') }}</li>
                   <li>{{ t('Each Eval Dataset carries a sensitivity level (PUBLIC / INTERNAL / RESTRICTED) and an Allow External LLM switch; external model calls and external Langfuse score export are blocked when disabled.') }}</li>
-                  <li>{{ t('Capture immutable read-only Knowledge Snapshots (local files, HTTP API, MySQL views, Milvus REST) tagged with Authority Tiers T1–T5, and review Playbook or optional Langfuse trace candidates before publishing a Dataset Version.') }}</li>
+                  <li>{{ t('Capture immutable read-only Knowledge Snapshots (local files, HTTP API, MySQL views, Milvus REST) tagged with Authority Tiers T1–T5, and review Playbook, vendor-neutral OTLP/OpenInference/JSONL failure log, or optional Langfuse trace candidates before publishing a Dataset Version.') }}</li>
+                  <li>{{ t('Iterate locally in sub-seconds via zero-dependency Python/TypeScript Eval SDKs (aof eval) and import online OTLP/OpenInference/JSONL failure logs (Datasets -> Import Failure Logs or aof import-failures). Local SDK runs stay strictly SELF_REPORTED (zero Baseline/Release authority), and imported failure logs isolate T4/T5 observations until a human anchors an Oracle or expectation.') }}</li>
                 </ul>
               </section>
 
@@ -309,7 +310,7 @@ function reopenQuickStartOnDashboard() {
               <section class="info-card">
                 <h3><CheckCircle2 :size="16" /> {{ t('Baseline Comparability, Waivers & Human Review') }}</h3>
                 <ul class="guide-list">
-                  <li>{{ t('Baseline deltas are computed only when comparability is DIRECT (matching Dataset Version content hash and evaluator config); mismatches are flagged LIMITED or INCOMPATIBLE.') }}</li>
+                  <li>{{ t('Baseline deltas are computed only when comparability is DIRECT (matching Dataset Version content hash and evaluator config); mismatches are flagged LIMITED or INCOMPATIBLE. Use Comparison -> Case-by-Case Diff Workbench to inspect status flips, multiline output diffs, Binary Rubric flips, tool trajectories, and deterministic Gate-Rule Attribution.') }}</li>
                   <li>{{ t('Authorized operators can record an audited Gate Waiver for FAIL or WARNING verdicts, while ERROR always requires corrected evidence in a new Pipeline Run.') }}</li>
                 </ul>
               </section>

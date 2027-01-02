@@ -2,7 +2,7 @@
 
 [English](architecture-tour.md) · **简体中文**
 
-本文面向直接审阅代码库与系统设计的工程师，浓缩 AgentOpsFlow 最核心的 **5 项架构取舍**，并给出对应的源码与自动化守卫文件。完整规范请参阅 [系统设计](system-design.md)、[安全边界](security-boundaries.md)、[全部 18 篇 ADR](../decisions/) 以及 **[第三方开源 LangGraph Agent 真实接入实战报告](../case-studies/fastapi-langgraph-agent-dogfooding.zh-CN.md)**。
+本文面向直接审阅代码库与系统设计的工程师，浓缩 AgentOpsFlow 最核心的 **5 项架构取舍**，并给出对应的源码与自动化守卫文件。完整规范请参阅 [系统设计](system-design.md)、[安全边界](security-boundaries.md)、[全部 20 篇 ADR](../decisions/) 以及 **[第三方开源 LangGraph Agent 真实接入实战报告](../case-studies/fastapi-langgraph-agent-dogfooding.zh-CN.md)**。
 
 ---
 
@@ -34,7 +34,8 @@
 
 - **组合式开源评估引擎与指标所有权隔离：** 内置零 LLM `deterministic` 结构化断言（`$aof_assertions`）与柔性 Agent 轨迹指标（`ToolSelectionAccuracy`、`ToolArgumentAccuracy`、`TrajectoryEfficiency`、`ToolRecoveryRate`，支持 ReAct 补充检索 `allow_extra_tools`），按需组合锁版或精确 `X.Y.Z` 覆盖的 **DeepEval**（`BinaryRubricPassRate`、`Faithfulness`、`MultiTurnConsistency` 等）与 **Promptfoo**（红队与黑盒套件）；[`metric_registry.py`](../../backend/app/domains/evaluations/metric_registry.py) 强制各引擎指标归属互不重叠，杜绝把确定性校验修正伪装成模型裁判能力。
 - **Worker 原生 W3C SSE 流式 SUT 适配：** [`aof_eval_runner.py`](../../infrastructure/jenkins/agent-untrusted/aof_eval_runner.py) 直接在单次有界流中解析 `text/event-stream`，采集真实首字延迟 `ttft_ms`、Token 与工具轨迹，并支持按 `AOF_EVAL_CONCURRENCY` 并发采样与评估，无需额外部署流式代理服务。
-- **零额外容器的可选可观测性：** 外部 Langfuse 追踪关联与失败轨迹导入采用纯 `httpx` 客户端实现，默认关闭，不增加任何默认容器。
+- **零额外容器的可选可观测性与通用失败日志飞轮（[`ADR-0020`](../decisions/0020-vendor-neutral-failure-trace-flywheel.md)）：** 内置 [`trace_import.py`](../../backend/app/adapters/observability/trace_import.py) 与 [`failure_flywheel.py`](../../backend/app/domains/evaluations/failure_flywheel.py) 无需 ClickHouse/Kafka/Langfuse 即可直接将 OTLP JSON（`ExportTraceServiceRequest`）、OpenInference Span 与 JSONL 失败日志归一化并脱敏暂存为 `DRAFT` 候选，严格将线上输出隔离为 `T4/T5` 观测证据并在人工完成 Oracle 真值锚定前拦截盲目审批（`422 ORACLE_ANCHOR_REQUIRED`）；外部 Langfuse 保持纯 `httpx` 且默认关闭。
+- **轻量本地内循环与严格信任隔离（[`ADR-0019`](../decisions/0019-local-eval-sdk-and-self-reported-inner-loop.md)）：** 零依赖 Python（`sdk/python`）与 TypeScript（`sdk/typescript`）本地 Eval SDK 通过 `POST /api/v1/projects/{id}/local-eval-runs` 秒级推送结果直达逐条并排 Diff 工作台（[`case_diff.py`](../../backend/app/domains/quality_gates/case_diff.py)），同时由服务端强制赋予 `origin = "LOCAL_SDK"` / `trust_level = "SELF_REPORTED"`，无条件禁止钉选受保护基线、污染 CI 缓存或授权发版。
 
 ---
 
@@ -50,7 +51,7 @@
 
 - **五层解耦的反作弊评估纪律（`ADR-0011`）：** 严格区分（1）确定性证据真实性校验、（2）结构化事实与业务断言、（3）基于独立证据与二元 Rubric 的自然语言语义判断、（4）版本化项目专属配置、（5）证据或能力不足时的 `UNKNOWN` 显式输出（受保护门禁对缺失/不可核验证据保持 Fail-Closed）。严禁在通用 `EvalProvider` 或 `EvalReportIngestor` 中硬编码样本 ID、项目特例或堆砌关键词/正则启发式“刷高准确率”。
 - **最小必要防御与停止/验收严格分离（`ADR-0015`）：** 明确分离“开发任务停止、功能实现完成、工程验收通过、具备生产发版资格、外部独立盲测通过”五种状态；新增防御代码必须同时满足明确威胁、可达触发路径、授权范围内、现有机制不足、复杂度与收益成比例、无更简方案 6 项准入条件，拒绝为假想需求堆叠冗余状态与配置；对尚未具备外部密封语料的 `Wave Q3` 盲测诚实标记 `BLOCKED`，绝不用合成单测伪造验收结论。
-- **首日即验证的 PostgreSQL 可移植性（`ADR-0003`）：** 全核心表强制携带非空 `workspace_id`、`(workspace_id, id)` 复合索引、UTC `DateTime(timezone=True)`、精确 `Numeric(12, 6)`（零 `Float` 浮点误差）与 `version_no` 乐观锁；公开 GitHub Actions CI 在每次推送时同时在 **SQLite 与真实 PostgreSQL 16 容器**上执行 `Alembic 0001 → 0023` 升降级回环与 ORM `compare_metadata` 零漂移校验。
+- **首日即验证的 PostgreSQL 可移植性（`ADR-0003`）：** 全核心表强制携带非空 `workspace_id`、`(workspace_id, id)` 复合索引、UTC `DateTime(timezone=True)`、精确 `Numeric(12, 6)`（零 `Float` 浮点误差）与 `version_no` 乐观锁；公开 GitHub Actions CI 在每次推送时同时在 **SQLite 与真实 PostgreSQL 16 容器**上执行 `Alembic 0001 → 0024` 升降级回环与 ORM `compare_metadata` 零漂移校验。
 
 ---
 
@@ -63,4 +64,6 @@
 | **桌面零端口 IPC 与进程树** | [`backend/app/desktop_ipc.py`](../../backend/app/desktop_ipc.py)<br>[`hostd/aof_hostd/process_win32.py`](../../hostd/aof_hostd/process_win32.py) | `PIPE_REJECT_REMOTE_CLIENTS` + `D:(A;;GA;;;OW)` DACL；`CREATE_SUSPENDED` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` |
 | **Compose 部署安全守卫** | [`backend/app/adapters/deploy/compose_guard.py`](../../backend/app/adapters/deploy/compose_guard.py) | 容器提权/敏感挂载静态拦截、绑定目录越界检查、`PROTECTED` `@sha256` 摘要锁 |
 | **Worker 多引擎与 SSE 评估器** | [`infrastructure/jenkins/agent-untrusted/aof_eval_runner.py`](../../infrastructure/jenkins/agent-untrusted/aof_eval_runner.py) | JSON / W3C SSE 流式 SUT 采集、有状态多轮对话、并发采样与 `Deterministic` + `DeepEval` + `Promptfoo` 复合报告 |
+| **本地 Eval SDK 与数据飞轮** | [`backend/app/domains/evaluations/local_sdk.py`](../../backend/app/domains/evaluations/local_sdk.py)<br>[`backend/app/adapters/observability/trace_import.py`](../../backend/app/adapters/observability/trace_import.py)<br>[`backend/app/domains/evaluations/failure_flywheel.py`](../../backend/app/domains/evaluations/failure_flywheel.py) | 服务端 `LOCAL_SDK` / `SELF_REPORTED` 信任隔离（`ADR-0019`）；零依赖 OTLP/OpenInference/JSONL 归一化、`T4/T5` 隔离与 `ORACLE_ANCHOR_REQUIRED`（`ADR-0020`） |
+| **逐条并排 Diff 与门禁归因** | [`backend/app/domains/quality_gates/case_diff.py`](../../backend/app/domains/quality_gates/case_diff.py) | 分页逐条对照矩阵、6 位小数精确 `DIRECT` 差值、二值 Rubric / 工具轨迹 Diff 与确定性门禁规则归因 |
 | **第三方开源项目完整实战** | [`docs/case-studies/fastapi-langgraph-agent-dogfooding.zh-CN.md`](../case-studies/fastapi-langgraph-agent-dogfooding.zh-CN.md) | 2,784-Star 开源 FastAPI + LangGraph Agent 全链路接入、单测全绿下的隐蔽退化拦截、多轮发布与保卷回滚实录 |

@@ -42,15 +42,18 @@ app/domains/
   workspaces/   membership, role checks, Credentials and Workspace settings
   audit/        append and query immutable Audit Entries (sole write path via audit.append)
   projects/     Git references, detection and confirmed Stack Profiles
-  pipelines/    Pipeline Blueprint revisions, PipelineRun state machine & orchestration, CI dispatch/reconciliation, logs and webhooks
-  evaluations/  immutable Dataset Versions, EvalExecution attestation, unified report ingestion, metric registry & derived status, citation 3-state outcome, calibration statistics and Baseline self-validity
-  quality_gates/ compiled Gate Policy, policy-level eligibility, deterministic GateEngine, Gate Decisions, Gate Waivers and Gate Human Reviews
+  pipelines/    Pipeline Blueprint revisions, PipelineRun state machine & orchestration, local SDK run coordination (`local_eval.py`), CI dispatch/reconciliation, logs and webhooks
+  evaluations/  immutable Dataset Versions, EvalExecution attestation, unified report ingestion, local SDK submission (`local_sdk.py`), vendor-neutral failure log preview & staging (`failure_flywheel.py`), metric registry & derived status, citation 3-state outcome, and Baseline self-validity
+  quality_gates/ compiled Gate Policy, policy-level eligibility, deterministic GateEngine, case-by-case diff & gate attribution (`case_diff.py`), Gate Decisions, Gate Waivers and Gate Human Reviews
   deployments/  Deployment Environment mutex, Release/Rollback lifecycle, live delivery re-verification and delivery-specific automation/release authority
   diagnostics/  verified facts, hypotheses and evidence references
   remediations/ bounded patch guard, proposals and verification replay orchestration
 app/adapters/
   git/  ci/  eval/  deploy/  secrets/  artifacts/  identity/
-  observability/  detector/  generator/  llm/
+  observability/ (Langfuse pure-httpx adapter + OTLP/OpenInference/JSONL `trace_import.py`)  detector/  generator/  llm/
+sdk/
+  python/       zero-dependency `aof-eval-sdk` + `aof eval` / `aof import-failures` CLI
+  typescript/   zero-dependency `@agentopsflow/eval-sdk` + `aof-eval` CLI
 ```
 
 Each domain exposes typed operations taking `ctx: AccessContext` first and owns invariants, SQLAlchemy Session use and injected Protocols. API handlers validate transport input, resolve Access Context, call one operation and serialize its result. Keeping queries next to their invariants avoids shallow `repositories/` and `modules/` pass-throughs. Cross-domain imports stay strictly acyclic (`audit` / `workspaces` / `projects` <- `evaluations` <- `quality_gates` <- `deployments` <- `pipelines`), forbid cross-domain private (`_`) calls, and preserve single aggregate write ownership across shared short DB transactions (with live re-verification preserved across trust boundaries). The periodic reconciliation tick (`reconcile_once`) belongs at the application composition root so each domain reconciler owns only its own aggregates. Wire concrete implementations in the composition root only for active features. Domains consume typed values and normalized failures. Jenkins XML, Docker flags, SQLite pragmas, DeepEval internals and vendor SDK types stay behind adapters.

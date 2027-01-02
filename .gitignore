@@ -8,11 +8,15 @@
 *.p12
 *.pfx
 *.jks
+*.secret
+*.secrets
+*.token
 id_rsa
 id_ed25519
 master.key
 bootstrap_admin_secret.txt
 retired.jsonl
+desktop_runtime.json
 
 # Local runtime state & isolated demo git repositories
 /.local/
@@ -28,7 +32,11 @@ ca-bundles/
 *.db-shm
 *.db-wal
 *.sqlite
+*.sqlite-shm
+*.sqlite-wal
 *.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
 
 # Python & uv
 __pycache__/
@@ -36,6 +44,7 @@ __pycache__/
 *$py.class
 .venv/
 venv/
+uv.lock
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
@@ -76,6 +85,7 @@ pnpm-debug.log*
 
 # Evaluation & CI outputs
 eval_report*.json
+aof_eval_report*.json
 .aof_dataset.jsonl
 junit*.xml
 examples/**/eval_report*.json
@@ -87,9 +97,16 @@ examples/**/junit*.xml
 .codex/
 .claude/
 .cursor/
+.gemini/
+.antigravity/
+.windsurf/
+scratch/
 *.swp
 *.swo
 *~
+*.bak
+*.orig
+*.tmp
 *.patch
 logs/
 *.log

@@ -1,8 +1,8 @@
 # AgentOpsFlow 使用手册与 CI/CD 工作原理指南
 
-> **适用版本**：AgentOpsFlow Developer Edition `v1.0–v1.7`（`v2.0` 前收口基线）  
+> **适用版本**：AgentOpsFlow Developer Edition `v0.9.2+`（Pre-1.0 基线，含 `main` 最新本地 Eval SDK、逐条并排 Diff 工作台与通用失败日志数据飞轮）  
 > **适用对象**：个人开发者、AI Agent / RAG / 全栈项目团队  
-> **阅读收获**：10 分钟理解 CI/CD 与 AI 质量门禁的核心原理，并掌握从零接入项目、本地开发工作区托管、外部只读知识与评估 Playbook、MCP 代理接入、自动化测试评估、远端 Linux 服务器发布、环境安全退役与自动回滚的完整实操流程。
+> **阅读收获**：10 分钟理解 CI/CD 与 AI 质量门禁的核心原理，并掌握从零接入项目、本地极速内循环 Eval SDK、通用 OTLP/OpenInference/JSONL 失败日志数据飞轮、逐条并排 Diff 排查、本地开发工作区托管、外部只读知识与评估 Playbook、MCP 代理接入、自动化测试评估、远端 Linux 服务器发布、环境安全退役与自动回滚的完整实操流程。
 
 ---
 
@@ -86,7 +86,7 @@ flowchart LR
 
 ## 第二章：平台全部已实现功能全景清单
 
-以下均为 **Developer Edition `v1.0–v1.7`** 已落地并经过真实运行或自动化测试验证的功能：
+以下均为 **Developer Edition（`v0.9.2+` / `main` 基线）** 已落地并经过真实运行或自动化测试验证的功能：
 
 | 导航页面 / 模块 | 核心功能 | 解决什么实际问题 |
 | --- | --- | --- |
@@ -96,10 +96,10 @@ flowchart LR
 | **知识库 (`Knowledge`)** | 支持 `LOCAL_FILE`、`HTTP_API`、`MYSQL_VIEW`、`MILVUS_REST` 4 类只读外部知识源与不可变 `KnowledgeSnapshot`（`T1–T5` 权威分级、覆盖度徽章与缓存键联动） | 把真实业务知识快照以只读、可追溯的方式引入评测与测试设计 |
 | **流水线设计 (`Pipeline Designer`)** | 按技术栈自动生成版本化蓝图（`#1, #2...`）；支持阶段开关、自定义命令、超时设置、绑定评估数据集版本、实时预览 Jenkinsfile；兼容导入并原样保留仓库已有 `Jenkinsfile` | 零手写 Jenkinsfile 起步，且每次流水线改动可版本化追溯 |
 | **流水线运行 (`Pipeline Runs` / 详情)** | 手动触发、按次跳过 AI 评估开关（`run_eval`）、取消、重试；阶段状态实时同步；基于 SSE 断点续传的可恢复日志流（自动脱敏密钥与轮转旧密钥）；JUnit 测试报告汇总 | 实时看日志不泄露任何密码，刷新断网自动续传 |
-| **数据集与测试智能体 (`Datasets`)** | 不可变 SHA-256 `JSON` / `JSONL` 版本管理；敏感级别与单一权威传递式外部 LLM 出境开关；内置不可变 **评估 Playbook（`core-agent-eval` `1.0.1`）** 与受治理测试智能体（支持 `NATIVE_LLM` 独立的 `max_candidates`/`max_tokens`/`timeout_seconds` 高级参数，严格人工审核批准后才冻结入库） | 防止敏感数据外泄与“自测自夸”，高效沉淀可复现黄金题库 |
-| **评估 (`Evaluations`)** | 框架无关评估协议；并发用例评估与多轮统计聚合（1–5 轮）；控制面评估缓存；三态引用核验与知识锚定 Judge（默认 `deepseek-flash`）；人工审核标记与失败用例一键沉淀 | 把每次 AI 评测精确绑定到 `Commit + Run + DatasetVersion + KnowledgeSnapshot` |
+| **数据集与数据飞轮 (`Datasets`)** | 不可变 SHA-256 `JSON` / `JSONL` 版本管理；敏感级别与单一权威传递式外部 LLM 出境开关；内置不可变 **评估 Playbook（`core-agent-eval` `1.0.1`）** 与受治理测试智能体；**通用失败日志数据飞轮（「导入失败日志 / Trace」与 `aof import-failures`）** 支持零 Langfuse 依赖导入 OTLP JSON、OpenInference 与 JSONL 失败日志，勾选记录 1 键生成 `DRAFT` 回归候选并强制 `T4/T5` 观测隔离与人审 Oracle 锚定（`422 ORACLE_ANCHOR_REQUIRED`） | 防止敏感数据外泄与“自测自夸”，把线上真实故障高效沉淀为可复现黄金回归题库 |
+| **评估与本地内循环 (`Evaluations` / `aof eval`)** | 组合式开源评估引擎（内置零 LLM 确定性断言与柔性轨迹指标 + 锁版或可覆盖版本 DeepEval + Promptfoo）、原生 W3C SSE 与零改代码 `sut_http` 适配；并发用例评估与多轮统计聚合（1–5 轮）；控制面评估缓存；**零外部依赖 Python/TS 本地 Eval SDK + `aof eval` CLI** 秒级本地迭代并直推控制台（`LOCAL_SDK` / `SELF_REPORTED` 严禁污染受保护基线与发布） | 兼顾本地秒级调优与隔离 CI 严格验收，把每次评测精确绑定到 `Commit/Snapshot + DatasetVersion + EngineVersion` |
 | **质量门 (`Quality Gates`)** | 版本化策略配置；同时支持传统测试规则（`TEST`）、AI 评估指标（`EVAL`）与绝对/相对基线退化（`BASELINE_DELTA`）；五态判定（`PASS/FAIL/WARNING/SKIPPED/ERROR`）；`UNKNOWN` 必阻断保护与管理员审计豁免 | 在发版前用客观程序规则拦住代码 Bug 与 AI 能力退化 |
-| **版本比较 (`Comparison`)** | 对比任意两次运行的代码版本、各项指标增减、延迟/成本变化、新增失败用例与已修复用例；自动校验数据集、轮次与评估器配置可比性（`DIRECT` / `LIMITED` / `INCOMPATIBLE`） | 防止拿不同考卷或不同配置误判“模型变好了” |
+| **版本比较与逐条 Diff (`Comparison`)** | **逐条用例并排 Diff 工作台（`GET /projects/{id}/case-diff`）**：按状态翻转（`PASS → FAIL`、`PASS → UNKNOWN`、`FAIL → PASS`）与核心指标 `Δ` 快速筛选，双栏抽屉展示实际输出多行 Diff、二值 Rubric 逐项翻转、工具调用轨迹变化、确定性门禁规则归因与失败用例 1 键沉淀；自动校验可比性（`DIRECT` / `LIMITED` / `INCOMPATIBLE`） | 秒级定位具体哪几条用例触发了门禁阻断，防止拿不同考卷或配置误判效果提升 |
 | **部署与环境退役 (`Deployments`)** | 支持 `MANAGED_IMAGE` 与多容器 `REPO_COMPOSE`；本地隔离部署与 **远端 Linux SSH 直发（`REMOTE_SSH_COMPOSE`）**；可配置 HTTP/TCP 探针；加密 `.env` 包与挂载前缀白名单；环境互斥锁；生产人工审批；失败自动回滚与手工一键回滚；**管理员受控「下线退役环境」**（安全清除活跃健康指针以解锁项目删除，完整保留历史发布记录）；双向血缘追溯 | 一键安全发往云服务器、保数据卷自动回滚，并可安全退役下线环境 |
 | **诊断与受控修复 (`Diagnostics` / `Remediations`)** | 离线规则诊断 + `FAST`/`DEEP` 分级在线诊断（默认 `deepseek-flash`）；受控自动修复支持项目级允许修改根目录（`RT-02`）、统一 `32 KiB / <=8 文件 / <=400 行` 严格 Git diff 契约与脱敏分类拒收诊断（`RT-05`）、持久化单次修复账本（`Alembic 0018`），以及默认关闭的沙盒外部编码代理适配器 | 快速定位失败根因并在严格边界内生成可审阅、可验证的候选补丁 |
 | **设置、安全与 Agent MCP (`Settings`)** | Jenkins 配置、多厂商大模型配置（11 种预设 / 3 种原生协议）、AES-GCM 加密凭据库与精细化脱敏（`RT-03`）、**`Settings -> Local Hosts`** 本地宿主管理、**`Settings -> Agent MCP`**（签发/吊销 `aof_tok_` 令牌并一键复制 Streamable HTTP `/mcp` 或 `python -m app.mcp` stdio 接入配置，暴露 15 项受限工具与 3 项只读资源）、不可变操作审计日志；中英文实时切换与深浅色主题 | 凭据全程加密脱敏，支持外部 AI 编程助手在最小权限边界内安全联动 AgentOpsFlow |
@@ -217,6 +217,22 @@ flowchart LR
 1. 由人类管理员进入 **部署** 页面，在目标环境操作栏点击 **「下线退役环境」**；
 2. 填写审计原因并勾选「外部容器/服务已停止或安全交接」确认后提交；
 3. 平台仅清除活跃健康指针并记录审计日志（历史 `Release` 记录完整保留，绝不自动停外部容器），随后即可正常执行项目删除预览与受控删除。
+
+### 3.9 使用本地 Eval SDK 与 `aof eval` 快速内循环（无需 Jenkins）
+
+在高频修改提示词、检索参数或工具 Schema 时，不必每次等待完整 CI 构建：
+1. 安装零外部依赖的 Python SDK（`pip install -e sdk/python`）或直接使用 Node.js `sdk/typescript`；
+2. 用几行代码定义 `Eval(...)` / `defineEval(...)` 套件与内置确定性评分器（`$aof_assertions`、工具轨迹、来源归因）或自定义 `@scorer`；
+3. 运行 `aof eval ./eval_suite.py --project <slug> --push --pipe auto`（或 `--api-url http://127.0.0.1:18000`）秒级产出 Wire v1 报告并获得 **逐条并排 Diff 工作台** 直达链接；
+4. **治理边界**：本地运行统一由服务端标记为 `LOCAL_SDK` / `SELF_REPORTED`，可参与逐条对比与门禁策略预演，但**绝不能钉选为受保护基线或授权发布**；迭代满意后提交代码触发正式隔离 CI 流水线即可晋升。
+
+### 3.10 通用失败日志数据飞轮（OTLP / OpenInference / JSONL → 回归测试集）
+
+无需额外部署 Langfuse、ClickHouse 或 Redis，即可将线上失败轨迹闭环转化为受治理的回归用例：
+1. **控制台交互导入**：进入 **「数据集」** → 打开目标数据集抽屉 → 点击 **「导入失败日志 / Trace」**，上传或粘贴 OTLP JSON（`ExportTraceServiceRequest`）、OpenInference Span 数组或 JSONL 失败日志并点击 **「解析并预览」**；
+2. **勾选记录 1 键生成回归候选**：默认仅展示失败/低分记录并自动全选可导入项（服务端已完成工作区 Vault 密钥全量脱敏、空输入拦截与 Trace/输入去重），确认勾选后点击 **「1 键生成回归候选」** 即可批量生成 `DRAFT` 候选；
+3. **CLI 批量推送（可选）**：使用 `aof import-failures ./otlp_failures.json --project <slug> --dataset <name> --dry-run` 预检，去掉 `--dry-run` 后直接推送为 `DRAFT` 候选；
+4. **保留人审与 Oracle 锚定（防盲目入集污染）**：线上实际输出（`T5`）、工具调用与检索片段（`T4`）严格留档在候选卡片的 **「线上观测证据（T4/T5 · 非期望真值）」** 区域，绝不自动回填为 `expected_output_json`；点击 **「编辑并锚定真值」** 补充期望断言（`$aof_assertions`）或绑定已审批的 `T2` 项目规范条目后，方可由人类操作员审批通过并发布为不可变 `DatasetVersion`。
 
 ---
 

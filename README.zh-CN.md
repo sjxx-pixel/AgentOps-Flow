@@ -41,8 +41,8 @@ AgentOpsFlow 聚焦于内网、离线与私有化场景下最核心的三项工�
 
 | 核心支柱 | 核心能力 |
 | --- | --- |
-| **1. 确定性与组合式开源 AI 评估** | 内置零 LLM 离线**确定性评估**与柔性 Agent 轨迹指标（`ToolSelectionAccuracy`、`ToolArgumentAccuracy`、`TrajectoryEfficiency`、`ToolRecoveryRate`），自由组合锁版或可覆盖版本的 **DeepEval**（证据锚定 `BinaryRubricPassRate`、`AuthoritativeSemanticCorrectness`、`MultiTurnConsistency`，原生支持本地 Ollama / OpenAI 兼容裁判模型）与 **Promptfoo**（黑盒 HTTP 端到端与红队安全套件）。支持 SHA-256 不可变数据集、有状态多轮对话、**零改代码 HTTP SUT 请求/响应映射逃生舱（`sut_http`，内置 OpenAI / LangServe / Dify 预设与自定义 REST 模板）**及**原生 W3C SSE（`text/event-stream`）流式 SUT 协议适配**，采集真实 `ttft_ms` 与 Token/成本/延迟指标。 |
-| **2. 五态 Fail-Closed 质量门禁与全链路血缘** | 纯确定性、无副作用的策略引擎，严格区分 `PASS` / `FAIL` / `WARNING` / `SKIPPED` / `ERROR`，统一编排单元测试、AI 指标与基线退化规则；报告缺失、评估器崩溃、版本漂移或出境拦截自动 Fail-Closed 判 `ERROR` 阻断发版。完整记录 `commit / 快照 ↔ 数据集版本 ↔ 评估运行 ↔ 门禁裁决 ↔ 发布` 双向血缘，支持并排对比与可审计人工豁免。 |
+| **1. 确定性与组合式开源 AI 评估 + 本地极速内循环** | 内置零 LLM 离线**确定性评估**与柔性 Agent 轨迹指标（`ToolSelectionAccuracy`、`ToolArgumentAccuracy`、`TrajectoryEfficiency`、`ToolRecoveryRate`），自由组合锁版或可覆盖版本的 **DeepEval**（证据锚定 `BinaryRubricPassRate`、`AuthoritativeSemanticCorrectness`、`MultiTurnConsistency`，原生支持本地 Ollama / OpenAI 兼容裁判模型）与 **Promptfoo**（黑盒 HTTP 端到端与红队安全套件）。内置零外部依赖 **Python（`aof-eval-sdk`）与 TypeScript（`@agentopsflow/eval-sdk`）本地 Eval SDK 及 `aof eval` CLI**（`LOCAL_SDK` / `SELF_REPORTED` Fail-Closed 信任隔离），同时提供**零改代码 HTTP SUT 映射（`sut_http`）**与**原生 W3C SSE 流式 SUT 协议适配**，采集真实 `ttft_ms` 与 Token/成本/延迟指标。 |
+| **2. 五态 Fail-Closed 门禁、逐条并排 Diff 与数据飞轮** | 纯确定性、无副作用的策略引擎，严格区分 `PASS` / `FAIL` / `WARNING` / `SKIPPED` / `ERROR`，统一编排单元测试、AI 指标与基线退化规则；报告缺失、评估器崩溃、版本漂移或出境拦截自动 Fail-Closed 判 `ERROR` 阻断发版。内置**逐条用例并排 Diff 工作台**（状态翻转筛选、文本并排 Diff、二值 Rubric 逐项翻转、工具轨迹 Diff 与确定性门禁规则归因）与**通用失败日志数据飞轮**（零 Langfuse 依赖导入 OTLP JSON / OpenInference / JSONL，勾选记录 1 键生成 `DRAFT` 回归候选，严格保留 `T4/T5` 观测证据隔离与人审 Oracle 真值锚定）。 |
 | **3. 私有优先的受控交付与保卷回滚** | 支持自建内网 **GitLab / Gitea / Codeup / 局域网裸仓**（工作区内网白名单、自定义 CA 证书、独立 SSH 密钥与 Webhook），也支持**零 Git 服务器的一键本地源码快照**（自动排除 `.env` 与密钥）。通过 `compose_guard` 校验本机/SSH 多容器部署、按环境定制 `compose_options`（`PROTECTED` 强制 `@sha256` 锁定），执行流量切换前失败闭环 Schema 迁移与真实备份（SQLite WAL / `pg_dump` / `mysqldump`），并支持保卷自动回滚。 |
 
 ### 可选扩展模块
@@ -50,7 +50,7 @@ AgentOpsFlow 聚焦于内网、离线与私有化场景下最核心的三项工�
 全部按需启用，默认单机栈零额外数据库、零 Redis/Celery、零多余监控容器：
 
 - **本地开发工作区（`aof-hostd`）与 Windows 桌面端：** 自动发现本地 Python/Node 服务、匹配虚拟环境（`venv`/Conda/`uv`）、自动识别并联动拉起 50+ 类 Docker 中间件依赖容器、端口冲突安全避让与完整进程树清理，桌面端基于零端口本机 Named Pipe 通信。
-- **外部只读知识连接器与评估 Playbook：** 只读接入本地文件（UTF-8/GBK 安全解码）、HTTP API、MySQL 与 Milvus，沉淀版本化知识快照并辅助生成经人工审核的回归测试用例。
+- **通用失败日志飞轮与只读知识 Playbook：** 无需部署 Langfuse 或追踪后端即可将脱敏后的 OTLP JSON、OpenInference Span 与 JSONL 失败日志一键沉淀为 `DRAFT` 回归候选（强制人审与 Oracle 锚定），或通过只读知识连接器（本地文件 UTF-8/GBK、HTTP API、MySQL、Milvus）沉淀 `T1–T5` 版本化知识快照。
 - **面向 AI 编程助手的受限 MCP 服务器：** 工作区级 Model Context Protocol 服务（18 项只读/触发工具、可吊销 `aof_tok_` 令牌、无门禁豁免与生产放行权），一键生成 Cursor / Claude Code / Codex / Antigravity 配置。
 - **可选可观测性与故障诊断：** 内置离线根因排障、可选本地优先 / 云端脱敏预览确认的 AI 报错诊断，以及可选纯 HTTP 外部 Langfuse 追踪链接与失败轨迹导入。
 
@@ -58,12 +58,12 @@ AgentOpsFlow 聚焦于内网、离线与私有化场景下最核心的三项工�
 
 ## 工程亮点与 3 分钟架构导览
 
-如需快速评估代码质量与核心架构取舍，建议直接阅读 **[3 分钟架构与工程权衡导览（中文）](docs/architecture/architecture-tour.zh-CN.md)**、**[第三方开源 LangGraph Agent 实战报告](docs/case-studies/fastapi-langgraph-agent-dogfooding.zh-CN.md)** 与 **[18 篇 ADR](docs/decisions/)**：
+如需快速评估代码质量与核心架构取舍，建议直接阅读 **[3 分钟架构与工程权衡导览（中文）](docs/architecture/architecture-tour.zh-CN.md)**、**[第三方开源 LangGraph Agent 实战报告](docs/case-studies/fastapi-langgraph-agent-dogfooding.zh-CN.md)** 与 **[20 篇 ADR](docs/decisions/)**：
 
 - **AST 强制约束的模块化单体：** [`test_domain_boundaries.py`](backend/tests/test_domain_boundaries.py) 用 Python 标准库 AST 强制校验单向无环域依赖、零跨领域私有导入、单聚合写归属，无 Redis/Celery 过度设计。
-- **全仓圈复杂度零豁免：** Ruff 在 `backend/app/` 与 `backend/tests/` 全范围严格执行 `C901 <= 15`，**零 per-file 豁免项**。
-- **主动做减法的架构克制（`ADR-0017`）：** 主动退役未接线的自研通用 Judge 与定制校准表（`Alembic 0019`），收敛到开源评估引擎与严格的控制面/执行面隔离。
-- **公开 CI 多维实证（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）：** 每次推送同步执行 SQLite 全量后端单测与 Ruff、**真实 PostgreSQL 16** Alembic 升降级与 ORM 元数据一致性校验、`order-support-agent` 退化拦截演示、本地回环 **W3C SSE SUT + GateEngine** 契约验证，以及前端 TypeScript/Vitest/Vite 构建检查。
+- **全仓圈复杂度与文件规模零豁免：** Ruff 在 `backend/app/`、`backend/tests/`、`sdk/python/` 与 `desktop/sidecar/` 全范围严格执行 `C901 <= 15`，[`scripts/check_code_health.py`](scripts/check_code_health.py) 强制执行单文件 `<= 1500 行` / `<= 90 KiB` 上限，**零 per-file 豁免项**。
+- **主动做减法与信任域隔离（`ADR-0017`、`ADR-0019`、`ADR-0020`）：** 退役未接线的自研通用 Judge 与校准表（`Alembic 0019`），严格隔离本机自报运行 `LOCAL_SDK`（`Alembic 0024`）与受保护基线/发版权限，并强制隔离 `T4/T5` 线上失败观测与 `T1/T2` 权威真值（`422 ORACLE_ANCHOR_REQUIRED`）。
+- **公开 CI 多维实证（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）：** 每次推送同步执行 SQLite 全量后端单测与 Ruff、**真实 PostgreSQL 16** Alembic `0001..0024` 升降级与 ORM 元数据一致性校验、Python/TypeScript Eval SDK 单测、`order-support-agent` 退化拦截演示、本地回环 **W3C SSE SUT + GateEngine** 契约验证，以及前端 TypeScript/Vitest/Vite 构建检查。
 
 ---
 
@@ -88,7 +88,7 @@ AgentOpsFlow 聚焦于内网、离线与私有化场景下最核心的三项工�
 ### 方式一：Windows 桌面端（零端口安装包，推荐）
 
 1. **下载安装包：** 前往 **[GitHub Releases（`v0.9.2`）](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)** 下载 `AgentOpsFlow_0.9.2_x64-setup.exe`（NSIS，推荐）或 `AgentOpsFlow_0.9.2_x64_en-US.msi` 及同目录 `SHA256SUMS.txt`。
-2. **校验云端构建溯源与 SHA-256（可选）：** 所有桌面安装包均仅由受保护 `main` 分支上的版本 Tag 触发 GitHub 官方干净云端环境自动构建（同一流水线完整打包 Tauri 外壳与包含 `backend` + `aof-hostd` + `mcp` 的统一伴随进程），并生成 SLSA 构建溯源证明：
+2. **校验云端构建溯源与 SHA-256（可选）：** 所有桌面安装包均仅由受保护 `main` 分支上的版本 Tag 触发 GitHub 官方干净云端环境自动构建（同一流水线完整打包 Tauri 外壳与包含 `backend` + `aof-hostd` + `mcp` + `eval` + `import-failures` 的统一伴随进程），并生成 SLSA 构建溯源证明：
    ```powershell
    gh attestation verify AgentOpsFlow_0.9.2_x64-setup.exe -R sjxx-pixel/AgentOps-Flow
    ```
@@ -126,6 +126,24 @@ cd AgentOps-Flow
 4. **配置流水线与门禁：** 在 **流水线** 绑定该数据集版本并保存蓝图；在 **质量门禁** 启用策略要求 `TEST failed <= 0` 且 `EVAL CriticalCasePassRate >= 1`。
 5. **依次运行两个分支：** `main` 通过（`PASS` / `SUCCEEDED`）；`regressed-ai` 单元测试 `10/10` 全绿但关键 AI 用例失败 `5/9`（`FAIL` / `GATE_BLOCKED`）。
 
+### 方式三：本地极速内循环 Eval SDK（`aof eval`）与失败日志数据飞轮（`aof import-failures`）
+
+无需启动 Jenkins、零外部 SDK 依赖，即可在秒级完成 Prompt / 工具 / Agent 本地内循环评估，并将线上 OTLP / OpenInference / JSONL 失败日志直接沉淀为受人审治理的回归候选：
+
+```bash
+# 本地安装零依赖 Python Eval SDK 与 CLI
+pip install -e sdk/python
+
+# 运行本地 Python (.py) 或 TypeScript (.ts/.mjs) 评估套件，并直推至 127.0.0.1 或桌面端零端口管道 (--pipe auto)
+aof eval ./evals/refund_suite.py --project demo-app --push --pipe auto
+
+# 预览或一键暂存 OTLP JSON / OpenInference / JSONL 失败日志为 DRAFT 候选（需人审与 Oracle 锚定后方可入集）
+aof import-failures ./otlp_failures.json --project demo-app --dataset online-regressions --dry-run
+aof import-failures ./otlp_failures.json --project demo-app --dataset online-regressions --pipe auto
+```
+
+完整 SDK 与 CLI 用法请参阅 [`sdk/python/README.md`](sdk/python/README.md) 与 [`sdk/typescript/README.md`](sdk/typescript/README.md)。
+
 ---
 
 ## 架构概览
@@ -152,7 +170,15 @@ flowchart LR
 
 ---
 
-## 最新版本亮点（`v0.9.2` · Pre-1.0 开发者版）
+## 最新进展与版本亮点
+
+### `main` 分支最新已验证能力（未发版 / `v0.9.2` 之后）
+
+- **通用失败日志数据飞轮与 Oracle 真值锚定（`ADR-0020`）：** 零 Langfuse 依赖支持 OTLP JSON（`ExportTraceServiceRequest` 多 Span 聚合）、OpenInference / OTel GenAI 与通用 JSONL/JSON 失败日志解析预览（控制台「数据集 → 导入失败日志 / Trace」或 `aof import-failures`）、Vault 密钥全量脱敏、按 Trace/输入去重与勾选记录 1 键生成 `DRAFT` 回归候选；严格将线上实际输出与检索片段隔离于 `T4/T5` 观测证据，拒绝盲目审批（`422 ORACLE_ANCHOR_REQUIRED`）。
+- **轻量 Python / TypeScript 本地 Eval SDK 与 `aof eval` CLI（`ADR-0019`、`Alembic 0024`）：** 提供零第三方依赖的 `aof-eval-sdk` 与 `@agentopsflow/eval-sdk`，内置 `$aof_assertions` 结构化断言、Agent 工具轨迹与来源归因评分器及自定义 `@scorer`，支持经 `127.0.0.1` HTTP 或零端口桌面 Named Pipe 推送自报结果（`LOCAL_SDK` / `SELF_REPORTED`），严格禁止钉选受保护基线、污染 CI 缓存或授权发布。
+- **逐条用例并排 Diff 工作台与门禁规则归因：** 在版本比较页（`GET /projects/{id}/case-diff`）按状态翻转（`PASS → FAIL`、`PASS → UNKNOWN`、`FAIL → PASS`）与核心指标 `Δ` 快速过滤，双栏抽屉支持实际输出多行 Diff、二值 Rubric 逐项翻转、工具调用轨迹变化、确定性质量门规则归因与失败用例 1 键沉淀。
+
+### 最新已打包版本（`v0.9.2` · Pre-1.0 开发者版）
 
 - **全站控制台与桌面端布局对齐打磨（`v0.9.2`）：** 统一顶栏 6 个控件高度（`34px`）与宽屏内容区对齐、贯通 `64px` 侧边栏/顶栏分割线与默认 `1360×860` 窗口完整展示，重排工作区概览 3 列 Bento 网格使上下列缝与卡片底边严格齐平，并一次性统一项目列表、全局运行、外部知识源、本地开发工作台、流水线设计器、质量门、运行详情、部署、诊断报告及设置全 9 个 Tab 的控件高度与网格基准。
 
@@ -172,8 +198,8 @@ flowchart LR
 **2. 必须把私有代码推到公有 GitHub 或 Gitee 才能用吗？**
 不需要。可直接通过**一键本地源码快照**（自动排除 `.env` 与密钥）跑完整 CI/CD 与部署，或接入内网自建私有 Git（GitLab、Gitea/Forgejo、Codeup、局域网裸仓）。
 
-**3. 默认运行需要额外部署 Langfuse 或 Redis 吗？**
-不需要。Langfuse 默认关闭且为纯 HTTP 对接已有服务，开发者版零 Redis、零 Celery、零额外监控容器。
+**3. 默认运行需要额外部署 Langfuse、ClickHouse 或 Redis 吗？**
+不需要。内置 OTLP JSON / OpenInference / JSONL 失败日志数据飞轮开箱即用、零外部追踪后端依赖；可选 Langfuse 默认关闭且为纯 HTTP 对接，开发者版零 ClickHouse、零 Redis、零 Celery、零额外监控容器。
 
 **4. 团队版（`v2.0`）和企业版（`v3.0`）目前可用吗？**
 当前 `v0.9.2` 交付的是开源 **开发者版**（Pre-1.0 基线）。**团队版（`v2.0`）**（PostgreSQL、Redis、S3/MinIO、多用户 RBAC）与 **企业版（`v3.0`）**（OIDC/SAML、Vault/KMS、Kubernetes 临时执行器、高可用）处于**路线图规划阶段**，尚未实现。详见 [版本形态说明](docs/product/deployment-editions.md) 与 [工程路线图](docs/product/roadmap.md)。
@@ -186,7 +212,8 @@ flowchart LR
 - **[3 分钟架构与工程权衡导览（Architecture Tour）](docs/architecture/architecture-tour.zh-CN.md)** — 核心架构取舍与代码速读指南
 - [系统设计](docs/architecture/system-design.md) — 控制面、执行面与适配器边界
 - [安全边界](docs/architecture/security-boundaries.md) — 凭据加密、数据出境控制、日志脱敏与信任域
-- [架构决策记录（ADR）](docs/decisions/) — 18 篇关键架构取舍记录
+- [架构决策记录（ADR）](docs/decisions/) — 20 篇关键架构取舍记录（`ADR-0001`–`ADR-0020`）
+- [Python Eval SDK（`aof-eval-sdk`）](sdk/python/README.md) · [TypeScript Eval SDK（`@agentopsflow/eval-sdk`）](sdk/typescript/README.md)
 - [工程路线图](docs/product/roadmap.md) · [版本形态说明](docs/product/deployment-editions.md)
 - [中文使用手册](docs/product/user-manual.zh-CN.md) — 从零接入与日常使用分步指南
 - [变更日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md)
@@ -204,6 +231,7 @@ AgentOpsFlow 基于 **[Apache License 2.0](LICENSE)** 协议开源。
 | **[DeepEval](https://github.com/confident-ai/deepeval)** | Apache-2.0 | 可选 RAG 与 Agent 语义评估引擎 |
 | **[Promptfoo](https://github.com/promptfoo/promptfoo)** | MIT | 可选黑盒 HTTP 端到端与 AI 红队安全评估引擎 |
 | **[Langfuse](https://github.com/langfuse/langfuse)** | MIT（核心） | 可选外部可观测性集成（追踪链接与失败轨迹导入） |
+| **[OpenTelemetry (OTLP)](https://opentelemetry.io/) & [OpenInference](https://github.com/Arize-ai/openinference)** | Apache-2.0 | 失败日志数据飞轮原生支持的厂商中立 Trace/Span JSON 与语义约定 |
 | **[Jenkins](https://www.jenkins.io/)** | MIT | 隔离执行面的 CI/CD 流水线调度器 |
 | **[FastAPI](https://fastapi.tiangolo.com/)** | MIT | 控制面 HTTP 与 SSE 接口框架 |
 | **[SQLAlchemy](https://www.sqlalchemy.org/) & [Alembic](https://alembic.sqlalchemy.org/)** | MIT | 可移植持久化层与数据库迁移工具 |

@@ -41,16 +41,16 @@ AgentOpsFlow focuses on three tightly integrated core guarantees — built for p
 
 | Core Pillar | What It Does |
 | --- | --- |
-| **1. Deterministic & Composable OSS AI Evaluation** | Combine built-in zero-LLM **Deterministic** assertions & flexible agent trajectory metrics (`ToolSelectionAccuracy`, `ToolArgumentAccuracy`, `TrajectoryEfficiency`, `ToolRecoveryRate`) with pinned or `X.Y.Z`-overridable **DeepEval** (evidence-anchored `BinaryRubricPassRate`, `AuthoritativeSemanticCorrectness`, `MultiTurnConsistency`, local Ollama / OpenAI-compatible Judges) and **Promptfoo** (black-box HTTP E2E & red-team security suites). Supports SHA-256 immutable datasets, stateful multi-turn loops, **zero-code HTTP SUT request/response mapping (`sut_http` presets for OpenAI, LangServe, Dify & custom REST APIs)**, and **native W3C SSE (`text/event-stream`) streaming SUT adaptation** with real `ttft_ms`, token, cost, and latency telemetry. |
-| **2. 5-State Fail-Closed Quality Gate & Lineage** | Pure, deterministic policy evaluation across `PASS` / `FAIL` / `WARNING` / `SKIPPED` / `ERROR` combining unit tests, AI metrics, and baseline deltas. Missing reports, crashed evaluators, schema/version drift, or egress blocks fail closed as `ERROR`. Preserves full `commit / snapshot ↔ dataset version ↔ eval run ↔ gate verdict ↔ release` lineage with side-by-side run comparison and audited human waivers. |
+| **1. Deterministic & Composable OSS AI Evaluation + Local Inner Loop** | Combine built-in zero-LLM **Deterministic** assertions & flexible agent trajectory metrics (`ToolSelectionAccuracy`, `ToolArgumentAccuracy`, `TrajectoryEfficiency`, `ToolRecoveryRate`) with pinned or `X.Y.Z`-overridable **DeepEval** (evidence-anchored `BinaryRubricPassRate`, `AuthoritativeSemanticCorrectness`, `MultiTurnConsistency`, local Ollama / OpenAI-compatible Judges) and **Promptfoo** (black-box HTTP E2E & red-team security suites). Iterate locally in sub-seconds via zero-dependency **Python (`aof-eval-sdk`) & TypeScript (`@agentopsflow/eval-sdk`) Eval SDKs + `aof eval` CLI** (`LOCAL_SDK` / `SELF_REPORTED` Fail-Closed boundary), and connect existing Agent APIs via **zero-code HTTP mapping (`sut_http` presets for OpenAI, LangServe, Dify & custom REST)** and **native W3C SSE (`text/event-stream`) streaming** with real `ttft_ms`, token, cost, and latency telemetry. |
+| **2. 5-State Fail-Closed Gate, Case-by-Case Diff & Data Flywheel** | Pure, deterministic policy evaluation across `PASS` / `FAIL` / `WARNING` / `SKIPPED` / `ERROR` combining unit tests, AI metrics, and baseline deltas. Missing reports, crashed evaluators, schema/version drift, or egress blocks fail closed as `ERROR`. Inspect regressions in the **Case-by-Case Side-by-Side Diff Workbench** (status-flip filters, multiline output diff, Binary Rubric flip diff, tool trajectory diff, deterministic Gate-Rule Attribution) and close the **online-failure-to-regression-dataset flywheel** via built-in **OTLP JSON / OpenInference / JSONL** failure log import (`aof import-failures` & 1-click `DRAFT` staging with strict `T4/T5` observation isolation and mandatory Human Review + Oracle Anchoring). |
 | **3. Private-First Controlled Delivery & Rollback** | Run full CI/CD from **self-hosted Git** (GitLab, Gitea/Forgejo, Codeup, LAN bare repos with SSRF allowlists, custom CA bundles, and SSH keys) or **zero-Git immutable local source snapshots**. Deploy via `compose_guard`-validated Docker Compose or verified SSH with per-environment `compose_options` (`PROTECTED` `@sha256` locks), fail-closed pre-deploy schema migrations & real backups (SQLite WAL / `pg_dump` / `mysqldump`), and volume-preserving automatic rollback. |
 
 ### Optional & Extensible Modules
 
 Enabled only when needed — zero mandatory external databases, queues, or extra containers in the default stack:
 
-- **Local Dev Workspace (`aof-hostd`) & Windows Desktop App:** Auto-discover local Python/Node services, match virtualenvs (`venv`/Conda/`uv`), auto-start 50+ Docker middleware dependencies on demand, resolve port conflicts without killing unrelated processes, and stream redacted runtime logs over a zero-port local Named Pipe.
-- **Read-Only Knowledge Connectors & Evaluation Playbooks:** Pull versioned read-only context from Local Files (UTF-8/GBK safe), HTTP APIs, MySQL, and Milvus into structured playbooks for human-reviewed regression test drafting.
+- **Local Dev Workspace (`aof-hostd`) & Windows Desktop App:** Auto-discover local Python/Node services, match virtualenvs (`venv`/Conda/`uv`), auto-start 50+ Docker middleware dependencies on demand, resolve port conflicts without killing unrelated processes, and communicate over a zero-port local Named Pipe.
+- **Vendor-Neutral Failure Flywheel & Knowledge Playbooks:** Import redacted OTLP JSON, OpenInference spans, or JSONL failure logs directly into `DRAFT` regression candidates (zero Langfuse or tracing server required), or pull versioned read-only context (`T1–T5`) from Local Files (UTF-8/GBK safe), HTTP APIs, MySQL, and Milvus for Oracle-anchored test drafting.
 - **Scoped MCP Server for Coding Agents:** Workspace-scoped Model Context Protocol server (18 read/trigger tools, revocable `aof_tok_` tokens, zero waiver or production approval authority) with 1-click config generation for Cursor, Claude Code, Codex, and Antigravity.
 - **Optional Observability & Diagnostics:** Built-in offline root-cause troubleshooting, optional local-first / redacted-preview cloud AI error diagnosis, and optional pure-HTTP external Langfuse trace linking & failed-trace import.
 
@@ -58,12 +58,12 @@ Enabled only when needed — zero mandatory external databases, queues, or extra
 
 ## Engineering Highlights & 3-Minute Architecture Tour
 
-For engineers and reviewers evaluating the codebase directly, see **[Architecture & Trade-Offs Tour](docs/architecture/architecture-tour.md)**, **[Third-Party OSS LangGraph Agent Case Study](docs/case-studies/fastapi-langgraph-agent-dogfooding.md)**, and the **[18 ADRs](docs/decisions/)**:
+For engineers and reviewers evaluating the codebase directly, see **[Architecture & Trade-Offs Tour](docs/architecture/architecture-tour.md)**, **[Third-Party OSS LangGraph Agent Case Study](docs/case-studies/fastapi-langgraph-agent-dogfooding.md)**, and the **[20 ADRs](docs/decisions/)**:
 
 - **AST-Enforced Modular Monolith:** [`test_domain_boundaries.py`](backend/tests/test_domain_boundaries.py) enforces strictly acyclic domain imports, zero private cross-domain calls, and single aggregate write ownership—without Redis or Celery.
-- **Zero Complexity Exemptions:** Ruff enforces `C901 <= 15` across 100% of `backend/app/` and `backend/tests/` with **zero per-file waivers**.
-- **Proactive Simplification (`ADR-0017`):** Retired bespoke self-built LLM judge/calibration tables (`Alembic 0019`) in favor of composable OSS engines and strict Control/Execution Plane isolation.
-- **Live Public CI Proof ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** Runs full SQLite backend & Ruff checks, **live PostgreSQL 16** Alembic upgrade/downgrade/metadata parity drills, the `order-support-agent` regression demo, live loopback **W3C SSE SUT + GateEngine** contract checks, and frontend TypeScript/Vitest/Vite verification on every push.
+- **Zero Complexity Exemptions:** Ruff enforces `C901 <= 15` across 100% of `backend/app/`, `backend/tests/`, `sdk/python/`, and `desktop/sidecar/` with **zero per-file waivers**, while [`scripts/check_code_health.py`](scripts/check_code_health.py) guards file-size ceilings (`<= 1,500 lines` / `<= 90 KiB`).
+- **Proactive Simplification & Trust-Zone Separation (`ADR-0017`, `ADR-0019`, `ADR-0020`):** Retired bespoke self-built LLM judge/calibration tables (`Alembic 0019`), isolated workstation `LOCAL_SDK` runs (`Alembic 0024`) from protected Baselines and Releases, and kept `T4/T5` failure observations strictly separate from `T1/T2` Authoritative Oracles (`422 ORACLE_ANCHOR_REQUIRED`).
+- **Live Public CI Proof ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** Runs full SQLite backend & Ruff checks, **live PostgreSQL 16** Alembic `0001..0024` upgrade/downgrade/metadata parity drills, Python & TypeScript Eval SDK tests, the `order-support-agent` regression demo, live loopback **W3C SSE SUT + GateEngine** contract checks, and frontend TypeScript/Vitest/Vite verification on every push.
 
 ---
 
@@ -88,7 +88,7 @@ For engineers and reviewers evaluating the codebase directly, see **[Architectur
 ### Option A: Windows Desktop App (Zero-Port Installer)
 
 1. **Download:** Grab `AgentOpsFlow_0.9.2_x64-setup.exe` (NSIS, recommended) or `AgentOpsFlow_0.9.2_x64_en-US.msi` alongside `SHA256SUMS.txt` from **[GitHub Releases (`v0.9.2`)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**.
-2. **Verify Build Provenance & Checksum (Optional):** Every Windows installer is built on an ephemeral GitHub-hosted runner from a tag on the protected `main` branch (bundling the Tauri shell + unified `aof-sidecar` for `backend`, `aof-hostd`, and `mcp`) and signed with GitHub SLSA Build Provenance:
+2. **Verify Build Provenance & Checksum (Optional):** Every Windows installer is built on an ephemeral GitHub-hosted runner from a tag on the protected `main` branch (bundling the Tauri shell + unified `aof-sidecar` for `backend`, `aof-hostd`, `mcp`, `eval`, and `import-failures`) and signed with GitHub SLSA Build Provenance:
    ```powershell
    gh attestation verify AgentOpsFlow_0.9.2_x64-setup.exe -R sjxx-pixel/AgentOps-Flow
    ```
@@ -126,6 +126,24 @@ cd AgentOps-Flow
 4. **Configure Gate:** Bind the dataset in **Pipeline**, save the blueprint, and enable a **Quality Gate** requiring `TEST failed <= 0` and `EVAL CriticalCasePassRate >= 1`.
 5. **Run Both Branches:** `main` passes (`PASS` / `SUCCEEDED`); `regressed-ai` passes `10/10` unit tests but fails `5/9` critical AI cases (`FAIL` / `GATE_BLOCKED`).
 
+### Option C: Local Inner-Loop Eval SDK (`aof eval`) & Failure Flywheel (`aof import-failures`)
+
+Iterate on prompts, tools, and agent logic locally in sub-seconds (zero Jenkins, zero external SDK dependencies) and feed online OTLP / OpenInference / JSONL failures directly into human-governed regression candidates:
+
+```bash
+# Install zero-dependency Python Eval SDK & CLI locally
+pip install -e sdk/python
+
+# Run a local Python (.py) or TypeScript (.ts/.mjs) Eval suite and push to 127.0.0.1 or Desktop Named Pipe (--pipe auto)
+aof eval ./evals/refund_suite.py --project demo-app --push --pipe auto
+
+# Preview or stage OTLP JSON / OpenInference / JSONL failure logs as DRAFT candidates (Human Review + Oracle Anchoring required)
+aof import-failures ./otlp_failures.json --project demo-app --dataset online-regressions --dry-run
+aof import-failures ./otlp_failures.json --project demo-app --dataset online-regressions --pipe auto
+```
+
+See [`sdk/python/README.md`](sdk/python/README.md) and [`sdk/typescript/README.md`](sdk/typescript/README.md) for complete SDK and CLI examples.
+
 ---
 
 ## Architecture at a Glance
@@ -152,7 +170,15 @@ flowchart LR
 
 ---
 
-## Latest Release (`v0.9.2` — Pre-1.0 Developer Edition)
+## Latest Updates & Release History
+
+### New on `main` (Unreleased / Post-`v0.9.2`)
+
+- **Vendor-Neutral Failure Log Data Flywheel (`ADR-0020`):** Ingest OTLP JSON (`ExportTraceServiceRequest`), OpenInference / OTel GenAI spans, or JSONL/JSON failure logs via interactive Console preview (`Datasets → Import Failure Logs`) or `aof import-failures` with zero Langfuse dependency, Vault `Redactor` scrubbing, trace/input deduplication, 1-click `DRAFT` regression candidate staging, strict `T4/T5` Observation Evidence isolation, and mandatory `422 ORACLE_ANCHOR_REQUIRED` Human Review & Oracle anchoring.
+- **Lightweight Python & TypeScript Local Eval SDKs + `aof eval` CLI (`ADR-0019`, `Alembic 0024`):** Zero-dependency `aof-eval-sdk` and `@agentopsflow/eval-sdk` packages with built-in deterministic assertions (`$aof_assertions`), agent trajectory & source attribution scorers, custom `@scorer` hooks, and 1-command push over `127.0.0.1` HTTP or zero-port Desktop Named Pipe (`LOCAL_SDK` / `SELF_REPORTED` — strictly excluded from protected Baselines, CI cache, and Releases).
+- **Case-by-Case Side-by-Side Diff Workbench & Gate-Rule Attribution:** Inspect `PASS → FAIL` / `PASS → UNKNOWN` / `FAIL → PASS` flips in `Comparison.vue` (`GET /projects/{id}/case-diff`) with Focus Metric `Δ` filtering, multiline output diff, Binary Rubric criterion flip diff, tool-call trajectory diff, deterministic Gate-Rule Attribution, and 1-click failure staging.
+
+### Latest Packaged Release (`v0.9.2` — Pre-1.0 Developer Edition)
 
 - **Console & Desktop Shell Alignment Polish (`v0.9.2`):** Unified topbar control heights (`34px`), wide-screen topbar-to-content alignment, continuous `64px` sidebar/topbar header chrome, 3-column Dashboard bento grid with aligned gutters and equalized bottom edges, single-row `1360px` project shortcut actions, and consistent `36px`/`30px` control heights and form grids across Projects, Global Runs, Knowledge, Project Detail, Local Dev Workspace, Pipeline Designer, Quality Gates, Run Detail, Deployments, Diagnostics, and Settings.
 
@@ -172,8 +198,8 @@ Yes. Core CI, local dev workspace management, versioned datasets, deterministic 
 **2. Do I have to push private code to public GitHub or Gitee?**
 No. Run full CI/CD and evaluation using **1-click Local Source Snapshots** (auto-excluding `.env` and keys) or connect a self-hosted private Git server (GitLab, Gitea/Forgejo, Codeup, or LAN bare repos).
 
-**3. Does AgentOpsFlow require Langfuse, Redis, or extra monitoring containers?**
-No. Langfuse is completely optional and disabled by default (pure HTTP to your existing server), and Developer Edition uses zero Redis or Celery containers.
+**3. Does AgentOpsFlow require Langfuse, ClickHouse, Redis, or extra monitoring containers?**
+No. Built-in OTLP JSON, OpenInference, and JSONL failure log import works directly with zero external tracing servers; optional Langfuse integration is disabled by default (pure HTTP), and Developer Edition uses zero ClickHouse, Redis, or Celery containers.
 
 **4. What is the status of Team (`v2.0`) and Enterprise (`v3.0`) editions?**
 `v0.9.2` delivers the open-source **Developer Edition** (pre-1.0 baseline). **Team Edition (`v2.0`)** (PostgreSQL, Redis, S3/MinIO, multi-user RBAC) and **Enterprise Edition (`v3.0`)** (OIDC/SAML, Vault/KMS, Kubernetes ephemeral workers, HA) are **planned on the roadmap** and not yet implemented. See [Deployment Editions](docs/product/deployment-editions.md) and [Roadmap](docs/product/roadmap.md).
@@ -186,7 +212,8 @@ No. Langfuse is completely optional and disabled by default (pure HTTP to your e
 - **[3-Minute Architecture & Trade-Offs Tour](docs/architecture/architecture-tour.md)** — key design decisions and code reading map
 - [System Design](docs/architecture/system-design.md) — Control Plane, Execution Plane, and adapter seams
 - [Security Boundaries](docs/architecture/security-boundaries.md) — credential encryption, egress controls, redaction, and trust zones
-- [Architecture Decisions (ADRs)](docs/decisions/) — 18 settled architectural trade-offs
+- [Architecture Decisions (ADRs)](docs/decisions/) — 20 settled architectural trade-offs (`ADR-0001`–`ADR-0020`)
+- [Python Eval SDK (`aof-eval-sdk`)](sdk/python/README.md) · [TypeScript Eval SDK (`@agentopsflow/eval-sdk`)](sdk/typescript/README.md)
 - [Engineering Roadmap](docs/product/roadmap.md) · [Deployment Editions](docs/product/deployment-editions.md)
 - [User Manual (Simplified Chinese)](docs/product/user-manual.zh-CN.md) — step-by-step operational guide
 - [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
@@ -204,6 +231,7 @@ We gratefully acknowledge the open-source projects and standards that AgentOpsFl
 | **[DeepEval](https://github.com/confident-ai/deepeval)** | Apache-2.0 | Optional semantic evaluation engine for RAG & Agent metrics |
 | **[Promptfoo](https://github.com/promptfoo/promptfoo)** | MIT | Optional black-box HTTP E2E & AI red-team security evaluation engine |
 | **[Langfuse](https://github.com/langfuse/langfuse)** | MIT (core) | Optional external observability integration (trace links & failed-trace import) |
+| **[OpenTelemetry (OTLP)](https://opentelemetry.io/) & [OpenInference](https://github.com/Arize-ai/openinference)** | Apache-2.0 | Vendor-neutral trace/span JSON & semantic conventions supported by the failure log flywheel |
 | **[Jenkins](https://www.jenkins.io/)** | MIT | Isolated CI/CD execution orchestrator |
 | **[FastAPI](https://fastapi.tiangolo.com/)** | MIT | Control Plane HTTP & SSE API framework |
 | **[SQLAlchemy](https://www.sqlalchemy.org/) & [Alembic](https://alembic.sqlalchemy.org/)** | MIT | Portable persistence layer and schema migrations |
