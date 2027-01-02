@@ -4,6 +4,15 @@ All notable user-facing changes to **AgentOpsFlow (Developer Edition)** are docu
 
 ## Unreleased
 
+### Lightweight Python / TypeScript Eval SDK & `aof eval` Local Inner-Loop CLI
+
+- **Zero-Dependency Python & TypeScript Eval SDKs (`sdk/python/aof_eval_sdk/`, `sdk/typescript/src/`):**
+  - Added lightweight Python (`aof-eval-sdk`: `Eval`, `EvalCase`, `TaskOutput`, `ToolCall`, `Score`, `@scorer`) and TypeScript (`@agentopsflow/eval-sdk`: `defineEval`, `runEval`, `scorer`) packages with zero external runtime dependencies, built-in zero-LLM deterministic scorers (`exact_match` / `exactMatch`, 8-operator `$aof_assertions` `structured_assertions` / `structuredAssertions`, `tool_trajectory` / `toolTrajectory`, `source_attribution` / `sourceAttribution`), `custom.<name>` custom scorers, `strict-v1` multi-trial aggregation, and async concurrency.
+  - Added `aof eval` (`aof_eval_sdk.cli`, `aof-sidecar eval`, and `aof-eval` Node CLI) supporting sub-second local execution of `.py` and `.ts`/`.mjs` suites without Jenkins and pushing Wire Protocol v1 results over loopback HTTP (`127.0.0.1` enforced by default) or zero-port Desktop Named Pipe / Unix Domain Socket IPC with direct Side-by-Side Diff Workbench deep-links (`?base_run_id=...&target_run_id=...`).
+- **Control Plane `LOCAL_SDK` Ingestion & Fail-Closed `SELF_REPORTED` Trust Guards (`Alembic 0024`, `ADR-0019`, `backend/app/domains/evaluations/local_sdk.py`, `backend/app/domains/pipelines/local_eval.py`):**
+  - Added `POST /api/v1/projects/{id}/local-eval-runs` (32 MiB bounded, `Idempotency-Key` protected, supporting user JWT or narrow inner-loop `aof_tok_...` `AgentApiToken`s), reusing inline `EvalDatasetVersion` rows by canonical `content_sha256` for automatic `DIRECT` comparability while blocking machine tokens from mutating human-published datasets (`403 HUMAN_APPROVAL_REQUIRED`).
+  - Enforced server-assigned `origin = "LOCAL_SDK"` and `trust_level = "SELF_REPORTED"`, zero CI evaluation cache attachment, `409 BASELINE_INELIGIBLE` on Baseline pinning, `409 UNTRUSTED_EXECUTION_AUTHORITY` / `409 GATE_BLOCKED` on all Release/deployment paths, `409 LOCAL_SDK_RUN` on CI retries, and bilingual `LOCAL_SDK` provenance badges/alerts across `Comparison.vue`, `Evaluations.vue`, and `EvaluationDetail.vue`.
+
 ### Case-by-Case Side-by-Side Diff Workbench & Gate Attribution
 
 - **Case-Level Comparison & Gate Attribution Backend (`backend/app/domains/quality_gates/case_diff.py`, `backend/app/domains/quality_gates/service.py`, `backend/app/api/quality_gates_routes.py`, `backend/app/schemas/quality_gates.py`):**

@@ -125,8 +125,12 @@ _Avoid_: Auto-fix PR, self-deploy patch
 ## Trustworthy Evaluation, Calibration & Knowledge (`v1.4-B` / Planned `v1.6`)
 
 **Execution Authority**:
-The server-verified origin and admissibility of a **Pipeline Blueprint**, **Pipeline Run**, or **Eval Run** (distinguishing `LEGACY`, `MANUAL_IMPORT`, `REPOSITORY_RUNNER`, `PLATFORM_RUNNER`, and `CACHE` origins alongside orthogonal `UNVERIFIED`, `SELF_REPORTED`, `OBSERVED`, and `ATTESTED` trust levels).
+The server-verified origin and admissibility of a **Pipeline Blueprint**, **Pipeline Run**, or **Eval Run** (distinguishing `LEGACY`, `MANUAL_IMPORT`, `LOCAL_SDK`, `REPOSITORY_RUNNER`, `PLATFORM_RUNNER`, and `CACHE` origins alongside orthogonal `UNVERIFIED`, `SELF_REPORTED`, `OBSERVED`, and `ATTESTED` trust levels).
 _Avoid_: Trusted flag, self-claimed verified status
+
+**Local Eval Suite**:
+A developer-authored local evaluation definition executed directly on a workstation without CI scheduling and submitted to the Control Plane with `LOCAL_SDK` origin and `SELF_REPORTED` trust level for rapid inner-loop inspection and side-by-side comparison, carrying zero authority to pin a protected **Baseline** or authorize a **Release**.
+_Avoid_: Local gate pass, trusted local benchmark
 
 **Judge Calibration**:
 A two-level statistical qualification process—**Platform-level Calibration** (internal cross-project engineering verification) and **Project-level Calibration** (enterprise model/prompt/Rubric/knowledge qualification)—that measures Agreement, exact one-sided 95% confidence upper bounds on FPR (`#(Human=FAIL, Judge=PASS) / #(Human=FAIL)`), FBR, `UNKNOWN` rate, and citation metrics against versioned risk presets (`DEV_EXPLORATORY`, `STANDARD_PRODUCTION`, `HIGH_RISK_PRODUCTION`).
