@@ -11,7 +11,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-SDK_VERSION = "0.9.2"
+SDK_VERSION = "0.9.3"
 DETERMINISTIC_ENGINE_VERSION = "1.0.0"
 UNIT_6 = Decimal("0.000001")
 MAX_EXACT_NUMERIC = Decimal("999999.999999")

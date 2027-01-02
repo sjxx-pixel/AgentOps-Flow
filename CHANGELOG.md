@@ -2,7 +2,7 @@
 
 All notable user-facing changes to **AgentOpsFlow (Developer Edition)** are documented in this file.
 
-## Unreleased
+## 0.9.3
 
 ### Vendor-Neutral Failure Log / OTLP / OpenInference Data Flywheel & Oracle Anchoring
 

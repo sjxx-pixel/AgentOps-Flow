@@ -1,6 +1,6 @@
 import crypto from 'node:crypto'
 
-export const SDK_VERSION = '0.9.2'
+export const SDK_VERSION = '0.9.3'
 export const DETERMINISTIC_ENGINE_VERSION = '1.0.0'
 export const MAX_EXACT_NUMERIC = 999999.999999
 export const MAX_INT32 = 2147483647

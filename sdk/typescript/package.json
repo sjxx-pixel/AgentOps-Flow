@@ -1,6 +1,6 @@
 {
   "name": "@agentopsflow/eval-sdk",
-  "version": "0.9.2",
+  "version": "0.9.3",
   "description": "Zero-dependency TypeScript/Node.js local inner-loop Evaluation SDK and CLI for AgentOpsFlow.",
   "type": "module",
   "license": "Apache-2.0",

@@ -22,7 +22,7 @@ from .catalog import (
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 MCP_SUPPORTED_VERSIONS = ("2025-03-26", "2024-11-05")
-_SERVER_INFO = {"name": "agentopsflow", "version": "0.9.2"}
+_SERVER_INFO = {"name": "agentopsflow", "version": "0.9.3"}
 _SERVER_INSTRUCTIONS = (
     "AgentOpsFlow local-first AI DevOps MCP Server. "
     "Use these scoped tools to inspect projects, manage pre-confirmed local dev services, "

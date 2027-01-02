@@ -1,6 +1,6 @@
 [project]
 name = "aof-eval-sdk"
-version = "0.9.2"
+version = "0.9.3"
 description = "Zero-dependency local developer inner-loop Evaluation SDK and `aof eval` CLI for AgentOpsFlow."
 requires-python = ">=3.11"
 dependencies = []

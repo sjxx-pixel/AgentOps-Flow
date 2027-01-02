@@ -5,14 +5,14 @@
 **English** · [简体中文](README.zh-CN.md)
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.9.2-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.9.3-brightgreen.svg)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20Desktop%20%7C%20Docker-informational.svg)](#quick-start)
 
 **Local-first AI Agent regression gate, deterministic evaluation, and controlled delivery workbench.**
 Runs offline with zero GPU and zero paid LLM APIs — available as a zero-port **Windows Desktop App** or **Docker Compose**.
 
-> **[Download AgentOpsFlow `v0.9.2` for Windows (GitHub Releases)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
-> Install the cloud-built NSIS (`AgentOpsFlow_0.9.2_x64-setup.exe`) or MSI package (attested with SLSA Build Provenance & `SHA256SUMS.txt`). Manage local services immediately with **zero TCP ports exposed**, and toggle the isolated Docker CI/Eval engine on demand.
+> **[Download AgentOpsFlow `v0.9.3` for Windows (GitHub Releases)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**
+> Install the cloud-built NSIS (`AgentOpsFlow_0.9.3_x64-setup.exe`) or MSI package (attested with SLSA Build Provenance & `SHA256SUMS.txt`). Manage local services immediately with **zero TCP ports exposed**, and toggle the isolated Docker CI/Eval engine on demand.
 
 </div>
 
@@ -87,10 +87,10 @@ For engineers and reviewers evaluating the codebase directly, see **[Architectur
 
 ### Option A: Windows Desktop App (Zero-Port Installer)
 
-1. **Download:** Grab `AgentOpsFlow_0.9.2_x64-setup.exe` (NSIS, recommended) or `AgentOpsFlow_0.9.2_x64_en-US.msi` alongside `SHA256SUMS.txt` from **[GitHub Releases (`v0.9.2`)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**.
+1. **Download:** Grab `AgentOpsFlow_0.9.3_x64-setup.exe` (NSIS, recommended) or `AgentOpsFlow_0.9.3_x64_en-US.msi` alongside `SHA256SUMS.txt` from **[GitHub Releases (`v0.9.3`)](https://github.com/sjxx-pixel/AgentOps-Flow/releases/latest)**.
 2. **Verify Build Provenance & Checksum (Optional):** Every Windows installer is built on an ephemeral GitHub-hosted runner from a tag on the protected `main` branch (bundling the Tauri shell + unified `aof-sidecar` for `backend`, `aof-hostd`, `mcp`, `eval`, and `import-failures`) and signed with GitHub SLSA Build Provenance:
    ```powershell
-   gh attestation verify AgentOpsFlow_0.9.2_x64-setup.exe -R sjxx-pixel/AgentOps-Flow
+   gh attestation verify AgentOpsFlow_0.9.3_x64-setup.exe -R sjxx-pixel/AgentOps-Flow
    ```
    *(Note: SLSA build provenance cryptographically proves clean GitHub Actions origin from an exact commit, but it is **not** an Authenticode code-signing certificate — Windows SmartScreen will still display an "Unknown Publisher" prompt until Authenticode signing via SignPath or Azure Trusted Signing is attached.)*
 3. **Launch:** Open **AgentOpsFlow** (communicates over a private owner-only Named Pipe with **zero TCP ports exposed**).
@@ -172,13 +172,13 @@ flowchart LR
 
 ## Latest Updates & Release History
 
-### New on `main` (Unreleased / Post-`v0.9.2`)
+### Latest Packaged Release (`v0.9.3` — Pre-1.0 Developer Edition)
 
-- **Vendor-Neutral Failure Log Data Flywheel (`ADR-0020`):** Ingest OTLP JSON (`ExportTraceServiceRequest`), OpenInference / OTel GenAI spans, or JSONL/JSON failure logs via interactive Console preview (`Datasets → Import Failure Logs`) or `aof import-failures` with zero Langfuse dependency, Vault `Redactor` scrubbing, trace/input deduplication, 1-click `DRAFT` regression candidate staging, strict `T4/T5` Observation Evidence isolation, and mandatory `422 ORACLE_ANCHOR_REQUIRED` Human Review & Oracle anchoring.
+- **Vendor-Neutral Failure Log Data Flywheel (`ADR-0020`):** Ingest OTLP JSON (`ExportTraceServiceRequest`), OpenInference / OTel GenAI spans, or JSONL/JSON failure logs via interactive Console preview (`Datasets → Import Failure Logs`) or `aof import-failures` (and `aof-sidecar import-failures`) with zero Langfuse dependency, Vault `Redactor` scrubbing, trace/input deduplication, 1-click `DRAFT` regression candidate staging, strict `T4/T5` Observation Evidence isolation, and mandatory `422 ORACLE_ANCHOR_REQUIRED` Human Review & Oracle anchoring.
 - **Lightweight Python & TypeScript Local Eval SDKs + `aof eval` CLI (`ADR-0019`, `Alembic 0024`):** Zero-dependency `aof-eval-sdk` and `@agentopsflow/eval-sdk` packages with built-in deterministic assertions (`$aof_assertions`), agent trajectory & source attribution scorers, custom `@scorer` hooks, and 1-command push over `127.0.0.1` HTTP or zero-port Desktop Named Pipe (`LOCAL_SDK` / `SELF_REPORTED` — strictly excluded from protected Baselines, CI cache, and Releases).
 - **Case-by-Case Side-by-Side Diff Workbench & Gate-Rule Attribution:** Inspect `PASS → FAIL` / `PASS → UNKNOWN` / `FAIL → PASS` flips in `Comparison.vue` (`GET /projects/{id}/case-diff`) with Focus Metric `Δ` filtering, multiline output diff, Binary Rubric criterion flip diff, tool-call trajectory diff, deterministic Gate-Rule Attribution, and 1-click failure staging.
 
-### Latest Packaged Release (`v0.9.2` — Pre-1.0 Developer Edition)
+### Previous Highlights (`v0.9.1 – v0.9.2`)
 
 - **Console & Desktop Shell Alignment Polish (`v0.9.2`):** Unified topbar control heights (`34px`), wide-screen topbar-to-content alignment, continuous `64px` sidebar/topbar header chrome, 3-column Dashboard bento grid with aligned gutters and equalized bottom edges, single-row `1360px` project shortcut actions, and consistent `36px`/`30px` control heights and form grids across Projects, Global Runs, Knowledge, Project Detail, Local Dev Workspace, Pipeline Designer, Quality Gates, Run Detail, Deployments, Diagnostics, and Settings.
 
@@ -202,7 +202,7 @@ No. Run full CI/CD and evaluation using **1-click Local Source Snapshots** (auto
 No. Built-in OTLP JSON, OpenInference, and JSONL failure log import works directly with zero external tracing servers; optional Langfuse integration is disabled by default (pure HTTP), and Developer Edition uses zero ClickHouse, Redis, or Celery containers.
 
 **4. What is the status of Team (`v2.0`) and Enterprise (`v3.0`) editions?**
-`v0.9.2` delivers the open-source **Developer Edition** (pre-1.0 baseline). **Team Edition (`v2.0`)** (PostgreSQL, Redis, S3/MinIO, multi-user RBAC) and **Enterprise Edition (`v3.0`)** (OIDC/SAML, Vault/KMS, Kubernetes ephemeral workers, HA) are **planned on the roadmap** and not yet implemented. See [Deployment Editions](docs/product/deployment-editions.md) and [Roadmap](docs/product/roadmap.md).
+`v0.9.3` delivers the open-source **Developer Edition** (pre-1.0 baseline). **Team Edition (`v2.0`)** (PostgreSQL, Redis, S3/MinIO, multi-user RBAC) and **Enterprise Edition (`v3.0`)** (OIDC/SAML, Vault/KMS, Kubernetes ephemeral workers, HA) are **planned on the roadmap** and not yet implemented. See [Deployment Editions](docs/product/deployment-editions.md) and [Roadmap](docs/product/roadmap.md).
 
 ---
 

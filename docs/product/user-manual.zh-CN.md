@@ -1,6 +1,6 @@
 # AgentOpsFlow 使用手册与 CI/CD 工作原理指南
 
-> **适用版本**：AgentOpsFlow Developer Edition `v0.9.2+`（Pre-1.0 基线，含 `main` 最新本地 Eval SDK、逐条并排 Diff 工作台与通用失败日志数据飞轮）  
+> **适用版本**：AgentOpsFlow Developer Edition `v0.9.3`（Pre-1.0 基线，含本地 Eval SDK、逐条并排 Diff 工作台与通用失败日志数据飞轮）  
 > **适用对象**：个人开发者、AI Agent / RAG / 全栈项目团队  
 > **阅读收获**：10 分钟理解 CI/CD 与 AI 质量门禁的核心原理，并掌握从零接入项目、本地极速内循环 Eval SDK、通用 OTLP/OpenInference/JSONL 失败日志数据飞轮、逐条并排 Diff 排查、本地开发工作区托管、外部只读知识与评估 Playbook、MCP 代理接入、自动化测试评估、远端 Linux 服务器发布、环境安全退役与自动回滚的完整实操流程。
 
@@ -86,7 +86,7 @@ flowchart LR
 
 ## 第二章：平台全部已实现功能全景清单
 
-以下均为 **Developer Edition（`v0.9.2+` / `main` 基线）** 已落地并经过真实运行或自动化测试验证的功能：
+以下均为 **Developer Edition（`v0.9.3` 基线）** 已落地并经过真实运行或自动化测试验证的功能：
 
 | 导航页面 / 模块 | 核心功能 | 解决什么实际问题 |
 | --- | --- | --- |
