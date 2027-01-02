@@ -2,6 +2,18 @@
 
 All notable user-facing changes to **AgentOpsFlow (Developer Edition)** are documented in this file.
 
+## Unreleased
+
+### Case-by-Case Side-by-Side Diff Workbench & Gate Attribution
+
+- **Case-Level Comparison & Gate Attribution Backend (`backend/app/domains/quality_gates/case_diff.py`, `backend/app/domains/quality_gates/service.py`, `backend/app/api/quality_gates_routes.py`, `backend/app/schemas/quality_gates.py`):**
+  - Enriched `GET /api/v1/projects/{id}/compare` (`metric_metadata`, `transition_counts`, `gate_attribution`) and added paginated, filterable, polarity-aware `GET /api/v1/projects/{id}/case-diff` pairing Base and Target `CaseResult` rows in 2 bulk queries (`MATCHED` / `MODIFIED_CASE` / `TARGET_ONLY` / `BASE_ONLY` and 10 status transitions).
+  - Enforced exact 6-decimal `Decimal` deltas solely under `DIRECT` + `MATCHED` comparability (`422 COMPARABILITY_NOT_DIRECT` on non-`DIRECT` numeric delta bounds), paired Binary Rubric criterion flips (`PASS_TO_FAIL` / `FAIL_TO_PASS`), computed tool trajectory step deltas, attributed deterministic Quality Gate rule breaches (`CRITICAL_CASE_NOT_PASSED`, `CASE_THRESHOLD_BREACH`, `CASE_DELTA_BREACH`, `UNKNOWN_REQUIRED_CASE`), and applied secret redaction and payload bounding exclusively to the sliced page.
+- **Side-by-Side Diff Workbench UI (`frontend/src/pages/Comparison.vue`, `frontend/src/components/CaseDiffMatrix.vue`, `frontend/src/components/CaseDiffDrawer.vue`, `frontend/src/caseDiff.ts`):**
+  - Added status-flip quick-filter chips (`PASS → FAIL`, `PASS → UNKNOWN`, `FAIL → PASS`, `Critical Regressions`), Focus Metric `Δ` range filters, `LIMITED`/`INCOMPATIBLE` delta-withheld guards, a wide Side-by-Side Diff Drawer with `Prev`/`Next` stepping, canonical JSON + multiline LCS split diff, Binary Rubric criterion flip cards, Tool-Call Trajectory step diff, Gate-Rule Attribution cards, and 1-click failure staging to `EvaluationCandidate`.
+
+---
+
 ## 0.9.2
 
 ### Console & Desktop Shell Alignment Polish
