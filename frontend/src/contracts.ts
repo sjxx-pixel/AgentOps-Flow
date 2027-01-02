@@ -967,6 +967,8 @@ export interface EvaluationCandidate {
     expected_contexts_json: string[] | null
   }
   provenance_json: {
+    source?: string
+    historical_evidence?: HistoricalObservationEvidence
     producer?: {
       kind?: string
       actor?: string
@@ -1350,6 +1352,9 @@ export interface RuntimeLogsResponse {
   max_lines: number
   max_bytes: number
 }
+
+import type { HistoricalObservationEvidence } from './flywheelContracts'
+export * from './flywheelContracts'
 
 export interface GenerateCandidatesPayload {
   producer: 'NATIVE_TEMPLATE' | 'NATIVE_LLM'

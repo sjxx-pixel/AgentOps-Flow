@@ -62,6 +62,10 @@ from .candidate_staging import (
     stage_from_langfuse_traces,
     stage_human_candidates,
 )
+from .failure_flywheel import (
+    import_failure_logs,
+    preview_failure_logs,
+)
 from .candidate_templates import (
     AUTHORITATIVE_TIERS,
     GENERATOR_VERSION,
@@ -572,9 +576,11 @@ __all__ = [
     "OBSERVATION_ONLY_TIERS",
     "edit_candidate",
     "generate_candidates",
+    "import_failure_logs",
     "import_langfuse_traces",
     "list_candidates",
     "list_generation_runs",
+    "preview_failure_logs",
     "publish_approved_candidates",
     "review_candidate",
     "stage_agent_candidates",

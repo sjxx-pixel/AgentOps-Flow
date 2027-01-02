@@ -703,6 +703,10 @@ const ERROR_CATALOG: Record<string, BilingualText> = {
     zh: '工作区尚未开启 Langfuse 链路导入功能，请先在「设置与安全」中启用。',
     en: 'Langfuse trace import is disabled in workspace observability settings.',
   },
+  ORACLE_ANCHOR_REQUIRED: {
+    zh: '导入的失败日志仅包含 T4/T5 线上观测证据，请先编辑候选补充期望断言或锚定权威真值（Oracle）后再审批通过。',
+    en: 'Imported failure logs carry only T4/T5 runtime observations. Edit the candidate to add an expected assertion or anchor an authoritative Oracle before approving.',
+  },
 
   // Knowledge sources, playbooks & verification contracts
   ACTIVE_HOST_COMMAND: {

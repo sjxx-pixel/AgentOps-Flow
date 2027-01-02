@@ -65,7 +65,9 @@ from .candidate_validation import (
     _compute_contributor_governance,
     _load_fresh_approved_notes,
     _load_project_io_contract,
+    _recommend_evaluation_mode,
     _validate_and_build_candidate,
+    _verify_oracle_note_refs,
 )
 
 def _stage_authored_candidates(
@@ -706,6 +708,114 @@ def _sync_edit_author_verification_spec(
     return author_spec or None
 
 
+def _apply_candidate_edit_oracle_and_governance(
+    db: Session,
+    ctx: AccessContext,
+    row: EvaluationCandidate,
+    prov: dict[str, Any],
+    data: CandidateEditRequest,
+) -> dict[str, Any]:
+    oracle = dict(prov.get("oracle") or {})
+    if data.human_adjudication_note is not None:
+        cleaned_note = data.human_adjudication_note.strip()
+        oracle["human_adjudication_note"] = cleaned_note or None
+    if data.oracle_note_ids is not None:
+        req_ids = {str(nid) for nid in data.oracle_note_ids}
+        approved_notes = (
+            _load_fresh_approved_notes(db, ctx, row.project_id, req_ids)
+            if req_ids
+            else {}
+        )
+        raw_refs = [{"note_id": str(nid)} for nid in dict.fromkeys(data.oracle_note_ids)]
+        verified_notes, note_err = _verify_oracle_note_refs(
+            raw_refs, approved_notes, producer="HUMAN"
+        )
+        if note_err is not None:
+            raise invalid(f"Invalid authoritative project note reference: {note_err}")
+        oracle["note_refs"] = verified_notes
+        if verified_notes:
+            oracle["authority_kind"] = "APPROVED_PROJECT_NOTE"
+            oracle["source_authority_tier"] = "APPROVED_PROJECT_NOTE"
+            oracle["ref_integrity"] = "NOT_APPLICABLE"
+        elif not oracle.get("spans"):
+            oracle["authority_kind"] = "HUMAN_ADJUDICATION"
+            oracle["source_authority_tier"] = "HUMAN_ADJUDICATION"
+            oracle["ref_integrity"] = "NOT_APPLICABLE"
+        notes_allow_ext = all(
+            approved_notes.get(str(nr.get("note_id") or ""), {}).get("allow_external_llm")
+            is not False
+            for nr in verified_notes
+        )
+        gov = dict(prov.get("governance") or {})
+        target_ds = dataset(db, ctx, row.dataset_id)
+        kn = prov.get("knowledge") if isinstance(prov.get("knowledge"), Mapping) else {}
+        snaps = kn.get("snapshots") if isinstance(kn.get("snapshots"), list) else ()
+        snaps_allow_ext = all(
+            s.get("allow_external_llm") is not False
+            for s in snaps
+            if isinstance(s, Mapping)
+        )
+        contrib = dict(gov.get("contributor_manifest") or {})
+        source_allow_ext = contrib.get("source_allow_external_llm", True) is not False
+        effective_allow_ext = (
+            bool(target_ds.allow_external_llm)
+            and snaps_allow_ext
+            and source_allow_ext
+            and notes_allow_ext
+        )
+        contrib["referenced_note_ids"] = sorted(
+            {str(nr.get("note_id") or "") for nr in verified_notes if nr.get("note_id")}
+        )
+        contrib["notes_allow_external_llm"] = notes_allow_ext
+        contrib["effective_allow_external_llm"] = effective_allow_ext
+        gov["contributor_manifest"] = contrib
+        gov["allow_external_llm"] = effective_allow_ext
+        egress_sum = dict(gov.get("egress_summary") or {})
+        egress_sum["external_llm_allowed"] = effective_allow_ext
+        egress_sum["reason"] = (
+            "AUTHORIZED"
+            if effective_allow_ext
+            else (
+                "NOTE_EGRESS_RESTRICTED"
+                if not notes_allow_ext
+                else (
+                    "KNOWLEDGE_EGRESS_RESTRICTED"
+                    if not snaps_allow_ext
+                    else "DATASET_EGRESS_RESTRICTED"
+                )
+            )
+        )
+        gov["egress_summary"] = egress_sum
+        prov["governance"] = gov
+
+    oracle.pop("support_confirmed_by", None)
+    oracle.pop("support_confirmed_at", None)
+    oracle["oracle_support_status"] = "UNCONFIRMED"
+    return oracle
+
+
+def _candidate_has_expectation_or_oracle_anchor(
+    case_json: Mapping[str, Any],
+    design: Mapping[str, Any],
+    oracle: Mapping[str, Any],
+) -> bool:
+    has_expectation = (
+        case_json.get("expected_output_json") not in (None, {})
+        or case_json.get("expected_tools_json") is not None
+        or case_json.get("expected_contexts_json") is not None
+        or bool(design.get("binary_rubrics"))
+        or bool(design.get("trajectory_policy"))
+    )
+    if has_expectation:
+        return True
+    has_oracle_anchor = (
+        bool(oracle.get("spans"))
+        or bool(oracle.get("note_refs"))
+        or bool(str(oracle.get("human_adjudication_note") or "").strip())
+    )
+    return has_oracle_anchor
+
+
 def edit_candidate(
     db: Session,
     ctx: AccessContext,
@@ -750,6 +860,30 @@ def edit_candidate(
         expected_tools=case_dict["expected_tools_json"],
         expected_contexts=case_dict["expected_contexts_json"],
     )
+    author_spec = _sync_edit_author_verification_spec(case_dict, design)
+    has_det_expectation = (
+        case_dict["expected_output_json"] not in (None, {})
+        or case_dict["expected_tools_json"] is not None
+        or case_dict["expected_contexts_json"] is not None
+        or bool(design.get("trajectory_policy"))
+    )
+    if data.grader_preference is not None:
+        design["grader_preference"] = data.grader_preference
+        rec_mode, rec_verifier = _recommend_evaluation_mode(data.grader_preference)
+        design["recommended_evaluation_mode"] = rec_mode
+        design["recommended_semantic_verifier"] = rec_verifier
+    elif prov.get("source") == "failure_log_import":
+        if has_det_expectation and not design.get("binary_rubrics"):
+            design["grader_preference"] = "DETERMINISTIC"
+            design["recommended_evaluation_mode"] = "DETERMINISTIC_COMPONENT"
+            design["recommended_semantic_verifier"] = "NONE"
+        elif not has_det_expectation:
+            inferred_pref = "JUDGE" if design.get("binary_rubrics") else "HUMAN_REVIEW"
+            design["grader_preference"] = inferred_pref
+            rec_mode, rec_verifier = _recommend_evaluation_mode(inferred_pref)
+            design["recommended_evaluation_mode"] = rec_mode
+            design["recommended_semantic_verifier"] = rec_verifier
+
     producer_kind = str((prov.get("producer") or {}).get("kind") or "")
     rec_mode = str(design.get("recommended_evaluation_mode") or "DETERMINISTIC_COMPONENT")
     design["coverage_warnings"] = list(coverage.warnings)
@@ -767,16 +901,8 @@ def edit_candidate(
         case_dict["expected_output_json"]
     )
     design["semantic_signature"] = _semantic_case_signature(case_dict)
-    author_spec = _sync_edit_author_verification_spec(case_dict, design)
     prov["test_design"] = design
-
-    oracle = dict(prov.get("oracle") or {})
-    if data.human_adjudication_note is not None:
-        oracle["human_adjudication_note"] = data.human_adjudication_note.strip()
-    oracle.pop("support_confirmed_by", None)
-    oracle.pop("support_confirmed_at", None)
-    oracle["oracle_support_status"] = "UNCONFIRMED"
-    prov["oracle"] = oracle
+    prov["oracle"] = _apply_candidate_edit_oracle_and_governance(db, ctx, row, prov, data)
 
     # Invalidate approval immediately on edit, clearing approval/platform-owned fields while
     # preserving validated author-controlled binary_rubrics and trajectory_policy (P1-09).
@@ -918,6 +1044,14 @@ def review_candidate(
     approved_mode: str | None = None
     approved_verifier: str | None = None
     if data.decision == "APPROVED":
+        if prov.get("source") == "failure_log_import" and not _candidate_has_expectation_or_oracle_anchor(
+            case_json, design, oracle
+        ):
+            raise ServiceError(
+                422,
+                "ORACLE_ANCHOR_REQUIRED",
+                "Imported failure observation carries only T4/T5 runtime evidence; anchor an authoritative oracle or expected outcome before approving",
+            )
         needs_support_confirm = authority_kind == "KNOWLEDGE_T1_T2" or (
             authority_kind == "APPROVED_PROJECT_NOTE" and producer_kind == "NATIVE_LLM"
         )

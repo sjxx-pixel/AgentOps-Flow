@@ -222,6 +222,48 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not return exit code 1 when Gate Preview verdict is FAIL or ERROR",
     )
+
+    imp = sub.add_parser(
+        "import-failures",
+        help="Normalize and stage OTLP JSON, OpenInference, or JSONL failure logs as DRAFT candidates",
+    )
+    imp.add_argument("source", help="Path to .json (OTLP / OpenInference / array) or .jsonl failure log file")
+    imp.add_argument(
+        "--project",
+        default=os.environ.get("AOF_PROJECT") or None,
+        required=not bool(os.environ.get("AOF_PROJECT")),
+        help="Target Project slug or UUID",
+    )
+    imp.add_argument("--dataset", required=True, help="Target Eval Dataset name or UUID")
+    imp.add_argument(
+        "--format",
+        dest="format_hint",
+        choices=("auto", "otlp_json", "openinference_json", "jsonl"),
+        default="auto",
+        help="Log format hint (default: auto)",
+    )
+    imp.add_argument("--tag", default=None, help="Filter records by tag")
+    imp.add_argument("--max-score", default=None, help="Decimal score threshold in [0, 1] (e.g. 0.5)")
+    imp.add_argument("--limit", type=int, default=100, help="Maximum records to preview or stage (1..200)")
+    imp.add_argument(
+        "--include-ok",
+        action="store_true",
+        help="Include records without explicit failure or low-score markers",
+    )
+    imp.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview normalized & redacted failure records without writing DRAFT candidates",
+    )
+    imp.add_argument("--pipe", default=None, help="Zero-port Desktop IPC Named Pipe / UDS path (or 'auto')")
+    imp.add_argument("--api-url", default=None, help="Loopback Control Plane URL (default http://127.0.0.1:18000)")
+    imp.add_argument("--token", default=None, help="Bearer token (aof_tok_... or JWT; defaults to AOF_API_TOKEN)")
+    imp.add_argument("--workspace-id", default=None, help="Workspace UUID")
+    imp.add_argument(
+        "--allow-remote-control-plane",
+        action="store_true",
+        help="Explicitly permit pushing to a non-loopback Control Plane URL",
+    )
     return parser
 
 
@@ -293,6 +335,73 @@ def _run_eval_subcommand(
     return 1 if any_failed else 0
 
 
+def _run_import_failures_subcommand(
+    args: argparse.Namespace,
+    stdout: TextIO,
+) -> int:
+    src_path = Path(args.source)
+    if not src_path.is_file():
+        raise FileNotFoundError(f"Failure log file not found: {src_path}")
+    raw_text = src_path.read_text(encoding="utf-8")
+    if not args.project:
+        raise ValueError("Target --project slug or UUID is required")
+
+    client = ControlPlaneClient(
+        api_url=args.api_url,
+        pipe=args.pipe,
+        token=args.token,
+        workspace_id=args.workspace_id,
+        allow_remote=bool(args.allow_remote_control_plane),
+    )
+    failed_only = not bool(args.include_ok)
+    if args.dry_run:
+        res = client.parse_failure_logs(
+            project_ref=args.project,
+            dataset_ref=args.dataset,
+            payload=raw_text,
+            format_hint=args.format_hint,
+            failed_only=failed_only,
+            tag=args.tag,
+            max_score=args.max_score,
+            limit=args.limit,
+        )
+        stdout.write(
+            f"=== AgentOpsFlow Failure Log Preview ({res.get('detected_format')}) ===\n"
+            f"Parsed: {res.get('total_parsed')} | Failed/Low-Score: {res.get('failed_count')} | Matched: {res.get('matched_count')}\n"
+        )
+        for rec in res.get("records") or ():
+            skip = f" [SKIP: {rec['skip_reason']}]" if rec.get("skip_reason") else ""
+            stdout.write(
+                f"  [{rec.get('status')}] {rec.get('record_id')}: {rec.get('failure_summary') or rec.get('name') or 'ready'}{skip}\n"
+            )
+        return 0
+
+    staged = client.import_failure_logs(
+        project_ref=args.project,
+        dataset_ref=args.dataset,
+        payload=raw_text,
+        format_hint=args.format_hint,
+        failed_only=failed_only,
+        tag=args.tag,
+        max_score=args.max_score,
+        limit=args.limit,
+    )
+    cands = staged.get("candidates") or []
+    rejected = staged.get("rejected") or []
+    stdout.write(
+        f"=== AgentOpsFlow Failure Flywheel: Staged {len(cands)} DRAFT Candidate(s) | Rejected {len(rejected)} ===\n"
+    )
+    for c in cands:
+        stdout.write(f"  [DRAFT] {c.get('case_key')} (id={c.get('id')})\n")
+    for r in rejected:
+        stdout.write(f"  [SKIP]  {r.get('case_key')}: {r.get('reason')}\n")
+    stdout.write(
+        "Note: Online outputs are stored strictly as T4/T5 Observation Evidence. "
+        "Anchor an Authoritative Oracle and complete Human Review in Console before publishing.\n"
+    )
+    return 0
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -307,13 +416,15 @@ def main(
         parser.print_help(out_s)
         return 0
     args = parser.parse_args(raw_args)
-    if args.command != "eval":
+    try:
+        if args.command == "eval":
+            return _run_eval_subcommand(args, raw_args[1:], out_s, err_s)
+        if args.command == "import-failures":
+            return _run_import_failures_subcommand(args, out_s)
         parser.print_help(out_s)
         return 2
-    try:
-        return _run_eval_subcommand(args, raw_args[1:], out_s, err_s)
     except (ControlPlaneError, FileNotFoundError, ValueError, OSError) as exc:
-        err_s.write(f"[aof eval] {exc}\n")
+        err_s.write(f"[aof {args.command or 'cli'}] {exc}\n")
         return 2
 
 

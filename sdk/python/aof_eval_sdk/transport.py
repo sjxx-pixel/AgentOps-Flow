@@ -389,6 +389,81 @@ class ControlPlaneClient:
                 return cases, str(ver["id"]), str(ver["version_tag"])
         raise ControlPlaneError(404, "DATASET_VERSION_NOT_FOUND", "Requested Dataset Version not found")
 
+    def resolve_dataset_id(self, *, project_ref: str, dataset_ref: str) -> str:
+        ref = dataset_ref.strip()
+        try:
+            if str(uuid.UUID(ref)) == ref:
+                return ref
+        except ValueError:
+            pass
+        project_id = self.resolve_project_id(project_ref)
+        datasets_doc = self._request(
+            "GET", f"/datasets?{urlencode({'project_id': project_id, 'page_size': 200})}"
+        )
+        for ds_item in datasets_doc.get("items") or ():
+            if ds_item.get("name") == ref or ds_item.get("id") == ref:
+                return str(ds_item["id"])
+        raise ControlPlaneError(
+            404, "DATASET_NOT_FOUND", f"Dataset '{ref}' not found under project '{project_ref}'"
+        )
+
+    def parse_failure_logs(
+        self,
+        *,
+        project_ref: str,
+        dataset_ref: str,
+        payload: str,
+        format_hint: str = "auto",
+        failed_only: bool = True,
+        tag: str | None = None,
+        max_score: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        dataset_id = self.resolve_dataset_id(project_ref=project_ref, dataset_ref=dataset_ref)
+        body: dict[str, Any] = {
+            "payload": payload,
+            "format_hint": format_hint,
+            "failed_only": failed_only,
+            "limit": limit,
+        }
+        if tag:
+            body["tag"] = tag
+        if max_score is not None:
+            body["max_score"] = max_score
+        return dict(
+            self._request("POST", f"/datasets/{dataset_id}/candidates/parse-failure-logs", body_obj=body)
+        )
+
+    def import_failure_logs(
+        self,
+        *,
+        project_ref: str,
+        dataset_ref: str,
+        payload: str,
+        format_hint: str = "auto",
+        failed_only: bool = True,
+        tag: str | None = None,
+        max_score: str | None = None,
+        limit: int = 100,
+        selected_record_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        dataset_id = self.resolve_dataset_id(project_ref=project_ref, dataset_ref=dataset_ref)
+        body: dict[str, Any] = {
+            "payload": payload,
+            "format_hint": format_hint,
+            "failed_only": failed_only,
+            "limit": limit,
+        }
+        if tag:
+            body["tag"] = tag
+        if max_score is not None:
+            body["max_score"] = max_score
+        if selected_record_ids is not None:
+            body["selected_record_ids"] = selected_record_ids
+        return dict(
+            self._request("POST", f"/datasets/{dataset_id}/candidates/import-failure-logs", body_obj=body)
+        )
+
     def submit_local_eval(
         self,
         result: EvalSuiteResult,

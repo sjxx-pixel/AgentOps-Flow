@@ -62,14 +62,28 @@ from app.adapters.observability.langfuse import (  # noqa: E402
     parse_langfuse_credential,
     safe_trace_url,
 )
+from app.adapters.observability.trace_import import (  # noqa: E402
+    FAILURE_LOG_MAX_BYTES,
+    MAX_RAW_SPANS_OR_RECORDS,
+    MAX_RETURNED_FAILURE_RECORDS,
+    NormalizedFailureRecord,
+    ParsedFailureBatch,
+    parse_failure_logs,
+)
 
 __all__ = [
+    "FAILURE_LOG_MAX_BYTES",
     "LANGFUSE_CREDENTIAL_KIND",
     "LANGFUSE_MAX_RESPONSE_BYTES",
     "LANGFUSE_TIMEOUT_SECONDS",
     "LangfuseObservabilityAdapter",
+    "MAX_RAW_SPANS_OR_RECORDS",
+    "MAX_RETURNED_FAILURE_RECORDS",
+    "NormalizedFailureRecord",
     "ObservabilityUnavailable",
+    "ParsedFailureBatch",
     "StructuredLogObservabilityAdapter",
+    "parse_failure_logs",
     "parse_langfuse_credential",
     "safe_trace_url",
 ]

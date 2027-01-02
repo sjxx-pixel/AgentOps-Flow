@@ -179,6 +179,7 @@ def _resolve_verified_historical_ref(
             raw_hist_ref.get("diagnostic_report_id")
             or raw_hist_ref.get("case_result_id")
             or raw_hist_ref.get("langfuse_trace_id")
+            or raw_hist_ref.get("failure_record_id")
         )
     ):
         return raw_hist_ref, False, None
@@ -501,7 +502,11 @@ def _build_oracle_provenance(
             )
             else "NOT_APPLICABLE"
         )
-    elif hist_ref:
+    elif hist_ref and (
+        hist_ref.get("case_result_id")
+        or hist_ref.get("diagnostic_report_id")
+        or hist_ref.get("langfuse_trace_id")
+    ):
         authority_kind = "HISTORICAL_CASE"
         source_authority_tier = "HISTORICAL_CASE"
         ref_integrity = "NOT_APPLICABLE"

@@ -8,6 +8,7 @@ from app.api.routes import PageNum, PageSize
 from app.adapters.eval import decode
 from app.adapters.llm import ModelConfig
 from app.adapters.llm.candidate_adapter import build_candidate_generator
+from app.adapters.observability import FAILURE_LOG_MAX_BYTES
 from app.adapters.protocols import EvalBinding, SealedSecret
 from app.domains.evaluations import (
     candidates as cands,
@@ -40,12 +41,15 @@ from app.schemas.evaluations import (
     EvaluationCandidateView,
     GenerateCandidatesRequest,
     GenerateCandidatesResponse,
+    ImportFailureLogsRequest,
     ImportLangfuseTracesRequest,
     IssueExecutionRequest,
     IssuedExecutionView,
     LocalEvalRunSubmitRequest,
     LocalEvalRunSubmitResponse,
     NewDataset,
+    ParseFailureLogsRequest,
+    ParseFailureLogsResponse,
     PlaybookView,
     PublishApprovedRequest,
     Review,
@@ -558,6 +562,78 @@ def stage_candidates_from_failure(
         str(id),
         eval_run_id=str(data.eval_run_id),
         case_result_ids=[str(cid) for cid in data.case_result_ids],
+    )
+
+
+async def failure_log_bounded_body(request: Request, ctx: SdkContext) -> bytes:
+    require_operator(ctx)
+    # Reject payloads whose JSON wrapper + 4 MiB string exceed 5 MiB wire envelope before buffering.
+    wire_cap = FAILURE_LOG_MAX_BYTES + (1024 * 1024)
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > wire_cap:
+            raise ServiceError(413, "TOO_LARGE", "Failure log request exceeds size limit")
+        raw.extend(chunk)
+    return bytes(raw)
+
+
+FailureLogBody = Annotated[bytes, Depends(failure_log_bounded_body)]
+
+
+async def parse_failure_logs_document(raw: FailureLogBody) -> ParseFailureLogsRequest:
+    try:
+        return ParseFailureLogsRequest.model_validate_json(raw)
+    except ValueError as exc:
+        raise ds.invalid(f"Invalid failure log preview request: {exc}") from None
+
+
+async def import_failure_logs_document(raw: FailureLogBody) -> ImportFailureLogsRequest:
+    try:
+        return ImportFailureLogsRequest.model_validate_json(raw)
+    except ValueError as exc:
+        raise ds.invalid(f"Invalid failure log import request: {exc}") from None
+
+
+@router.post(
+    "/datasets/{id}/candidates/parse-failure-logs",
+    response_model=ParseFailureLogsResponse,
+)
+def parse_failure_logs_route(
+    id: UUID,
+    data: Annotated[ParseFailureLogsRequest, Depends(parse_failure_logs_document)],
+    request: Request,
+    ctx: SdkContext,
+    db: Database,
+):
+    return cands.preview_failure_logs(
+        db,
+        ctx,
+        str(id),
+        data,
+        redactor=redactor_for(request.app.state, ctx),
+        observability=getattr(request.app.state, "observability", None),
+    )
+
+
+@router.post(
+    "/datasets/{id}/candidates/import-failure-logs",
+    status_code=201,
+    response_model=StageCandidatesResponse,
+)
+def import_failure_logs_route(
+    id: UUID,
+    data: Annotated[ImportFailureLogsRequest, Depends(import_failure_logs_document)],
+    request: Request,
+    ctx: SdkContext,
+    db: Database,
+):
+    return cands.import_failure_logs(
+        db,
+        ctx,
+        str(id),
+        data,
+        redactor=redactor_for(request.app.state, ctx),
+        observability=getattr(request.app.state, "observability", None),
     )
 
 

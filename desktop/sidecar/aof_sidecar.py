@@ -45,11 +45,12 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in ("-h", "--help"):
         sys.stdout.write(
-            "Usage: aof-sidecar <backend|hostd|mcp|eval> [args...]\n"
-            "  backend  Start zero-port FastAPI Named Pipe / UDS control plane\n"
-            "  hostd    Run local host companion (pair / root / run / status)\n"
-            "  mcp      Run zero-port MCP stdio bridge (--pipe auto)\n"
-            "  eval     Run local Eval SDK inner-loop suite (`aof eval ...`)\n"
+            "Usage: aof-sidecar <backend|hostd|mcp|eval|import-failures> [args...]\n"
+            "  backend          Start zero-port FastAPI Named Pipe / UDS control plane\n"
+            "  hostd            Run local host companion (pair / root / run / status)\n"
+            "  mcp              Run zero-port MCP stdio bridge (--pipe auto)\n"
+            "  eval             Run local Eval SDK inner-loop suite (`aof eval ...`)\n"
+            "  import-failures  Stage OTLP/OpenInference/JSONL failures as DRAFT candidates\n"
         )
         return 0
 
@@ -67,12 +68,14 @@ def main(argv: list[str] | None = None) -> int:
         from app.mcp.__main__ import main as mcp_main
 
         return int(mcp_main(rest) or 0)
-    if role == "eval":
+    if role in ("eval", "import-failures"):
         from aof_eval_sdk.cli import main as eval_main
 
-        return int(eval_main(["eval", *rest]) or 0)
+        return int(eval_main([role, *rest]) or 0)
 
-    sys.stderr.write(f"[aof-sidecar] Unknown subcommand '{role}'. Expected backend|hostd|mcp|eval.\n")
+    sys.stderr.write(
+        f"[aof-sidecar] Unknown subcommand '{role}'. Expected backend|hostd|mcp|eval|import-failures.\n"
+    )
     return 2
 
 

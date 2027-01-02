@@ -2,7 +2,7 @@
 import { ElTable, ElTableColumn } from 'element-plus'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { CheckCircle2, Edit3, Plus, Search, Sparkles, Upload, XCircle } from 'lucide-vue-next'
+import { CheckCircle2, Edit3, FileWarning, Plus, Search, Sparkles, Upload, XCircle } from 'lucide-vue-next'
 import { ApiError, useApi } from '../api'
 import { useAction } from '../async'
 import {
@@ -16,12 +16,16 @@ import {
   type ModelSettings,
   type ObservabilitySettings,
   type PlaybookView,
+  type ProjectContextNote,
+  type StageCandidatesResult,
   type TestGenerationRun,
 } from '../contracts'
 import { datasetPath, parseDatasetCases, useLatest } from '../evaluation'
 import { t, time } from '../i18n'
 import { useProjectContext } from '../projectContext'
+import CandidateObservationBox from '../components/CandidateObservationBox.vue'
 import Failure from '../components/Failure.vue'
+import FailureLogImportDialog from '../components/FailureLogImportDialog.vue'
 
 const DatasetColumn = ElTableColumn<Dataset>
 const DatasetVersionColumn = ElTableColumn<DatasetVersion>
@@ -117,6 +121,20 @@ const referenceSnapshots = computed(() =>
 const runtimeSnapshots = computed(() =>
   (projectSnapshots.data.value ?? []).filter(s => s.authority_tier === 'T3' || s.authority_tier === 'T4'),
 )
+const authoritativeNoteKinds = new Set(['SPEC', 'RULE', 'TOOL_CONTRACT', 'STATE_MACHINE', 'CONSTRAINT'])
+const approvedOracleNotes = useLatest(() => selected.value?.project_id ?? '', async (pid, signal) => {
+  if (!pid) return []
+  try {
+    const rows = await api.json<ProjectContextNote[]>(
+      `/projects/${encodeURIComponent(pid)}/context-notes?approved_only=true`,
+      { signal },
+    )
+    return Array.isArray(rows) ? rows.filter(n => authoritativeNoteKinds.has(n.kind)) : []
+  } catch (error) {
+    if (error instanceof ApiError && (error.status === 403 || error.status === 404)) return []
+    throw error
+  }
+})
 const modelProfiles = computed(() => modelSettings.data.value?.profiles ?? [])
 const selectedPlaybook = computed(() =>
   (playbooks.data.value ?? []).find(p => `${p.playbook_id}@${p.version}` === genForm.playbookKey)
@@ -124,6 +142,7 @@ const selectedPlaybook = computed(() =>
 )
 
 const dialog = ref<'create' | 'import' | 'generate' | 'editCandidate' | 'publishApproved' | 'importLangfuse'>()
+const showFailureLogImport = ref(false)
 const save = useAction()
 const downloadAction = useAction()
 const reviewAction = useAction()
@@ -177,6 +196,7 @@ const editForm = reactive({
   requires_authoritative_verification: false,
   defect_hypothesis: '',
   human_adjudication_note: '',
+  oracle_note_ids: [] as string[],
 })
 const editJsonError = ref('')
 
@@ -259,7 +279,22 @@ function openEditCandidate(cand: EvaluationCandidate) {
   editForm.requires_authoritative_verification = Boolean(cand.case_json.requires_authoritative_verification)
   editForm.defect_hypothesis = cand.provenance_json.test_design?.defect_hypothesis ?? ''
   editForm.human_adjudication_note = cand.provenance_json.oracle?.human_adjudication_note ?? ''
+  editForm.oracle_note_ids = (cand.provenance_json.oracle?.note_refs ?? [])
+    .map(nr => nr.note_id)
+    .filter(Boolean)
   dialog.value = 'editCandidate'
+}
+
+function openFailureLogDialog() {
+  notice.value = ''
+  showFailureLogImport.value = true
+}
+
+function onFailureLogsStaged(res: StageCandidatesResult) {
+  drawerTab.value = 'candidates'
+  const rejSuffix = res.rejected?.length ? ` · ${t('Rejected')}: ${res.rejected.length}` : ''
+  notice.value = `${t('Candidates Staged')} · ${res.candidates.length}${rejSuffix}`
+  refreshCandidates.value++
 }
 
 function openPublishApproved() {
@@ -349,8 +384,27 @@ function setSelectedEvalMode(
   selectedEvalModes.value = { ...selectedEvalModes.value, [oracleConfirmKey(cand)]: mode }
 }
 
+function candidateNeedsOracleAnchor(cand: EvaluationCandidate) {
+  if (cand.provenance_json.source !== 'failure_log_import') return false
+  const cj = cand.case_json
+  const hasExpectation = (
+    (cj.expected_output_json !== null && cj.expected_output_json !== undefined
+      && !(typeof cj.expected_output_json === 'object' && !Array.isArray(cj.expected_output_json) && Object.keys(cj.expected_output_json as Record<string, unknown>).length === 0))
+    || cj.expected_tools_json != null
+    || cj.expected_contexts_json != null
+  )
+  if (hasExpectation) return false
+  const oracle = cand.provenance_json.oracle
+  return !(
+    oracle?.spans?.length
+    || oracle?.note_refs?.length
+    || oracle?.human_adjudication_note?.trim()
+  )
+}
+
 function approveDisabled(cand: EvaluationCandidate) {
   if (isCandidateImmutable(cand)) return true
+  if (candidateNeedsOracleAnchor(cand)) return true
   const key = oracleConfirmKey(cand)
   if (candidateNeedsOracleConfirm(cand) && !confirmedOracleSupport.value.has(key)) return true
   if (candidateNeedsScopeDecision(cand) && !selectedEvalModes.value[key]) return true
@@ -475,6 +529,7 @@ function submit() {
           },
           defect_hypothesis: editForm.defect_hypothesis.trim() || null,
           human_adjudication_note: editForm.human_adjudication_note.trim() || null,
+          oracle_note_ids: editForm.oracle_note_ids,
         },
       })
       selectedCandidateIds.value.delete(editingCandidate.value.id)
@@ -619,6 +674,9 @@ watch(() => datasets.data.value, rows => {
           <el-button type="primary" data-testid="generate-candidates-btn" @click="openGenerateDialog">
             <Sparkles :size="14" />{{ t('Generate Candidates') }}
           </el-button>
+          <el-button data-testid="header-failure-log-import-btn" @click="openFailureLogDialog">
+            <FileWarning :size="14" />{{ t('Import Failure Logs') }}
+          </el-button>
           <el-button @click="open('import')">{{ t('Import Version') }}</el-button>
         </div>
       </div>
@@ -660,6 +718,11 @@ watch(() => datasets.data.value, rows => {
               <el-option value="SUPERSEDED" :label="t('SUPERSEDED')" />
             </el-select>
             <div v-if="!selectedProjectArchived" class="toolbar">
+              <el-button
+                size="small"
+                data-testid="open-failure-log-import-btn"
+                @click="openFailureLogDialog"
+              ><FileWarning :size="13" />{{ t('Import Failure Logs') }}</el-button>
               <el-button
                 v-if="langfuseImportEnabled"
                 size="small"
@@ -723,6 +786,13 @@ watch(() => datasets.data.value, rows => {
                     {{ t('Authoritative Verification Required') }}
                   </el-tag>
                   <el-tag
+                    v-if="candidateNeedsOracleAnchor(cand) && cand.approval_status !== 'APPROVED'"
+                    size="small"
+                    type="warning"
+                    effect="dark"
+                    :data-testid="'oracle-anchor-required-' + cand.case_key"
+                  >{{ t('Oracle Anchor Required') }}</el-tag>
+                  <el-tag
                     v-for="warn in cand.provenance_json.test_design?.coverage_warnings ?? []"
                     :key="warn"
                     size="small"
@@ -739,17 +809,19 @@ watch(() => datasets.data.value, rows => {
                     plain
                     :loading="reviewingCandidateKey === `${cand.id}:APPROVED` && reviewAction.busy.value"
                     :disabled="reviewAction.busy.value || approveDisabled(cand)"
+                    :title="candidateNeedsOracleAnchor(cand) ? t('Edit candidate to anchor an expected outcome or authoritative oracle before approving.') : undefined"
                     :data-testid="'approve-candidate-' + cand.case_key"
                     @click="reviewCandidate(cand, 'APPROVED')"
                   ><CheckCircle2 v-if="!(reviewingCandidateKey === `${cand.id}:APPROVED` && reviewAction.busy.value)" :size="13" />{{ t('Approve') }}</el-button>
                   <el-button
                     size="small"
+                    :type="candidateNeedsOracleAnchor(cand) ? 'warning' : undefined"
                     plain
                     :disabled="isCandidateImmutable(cand)"
                     :title="isCandidateImmutable(cand) ? t('Published or superseded candidates are immutable.') : undefined"
                     :data-testid="'edit-candidate-' + cand.case_key"
                     @click="openEditCandidate(cand)"
-                  ><Edit3 :size="13" />{{ t('Edit') }}</el-button>
+                  ><Edit3 :size="13" />{{ t(candidateNeedsOracleAnchor(cand) ? 'Edit & Anchor Oracle' : 'Edit') }}</el-button>
                   <el-button
                     v-if="cand.approval_status !== 'REJECTED'"
                     size="small"
@@ -836,6 +908,11 @@ watch(() => datasets.data.value, rows => {
                   </el-radio-group>
                 </div>
               </div>
+
+              <CandidateObservationBox
+                :evidence="cand.provenance_json.historical_evidence"
+                :data-testid="'observation-evidence-' + cand.case_key"
+              />
 
               <div class="two-col">
                 <div>
@@ -1071,6 +1148,11 @@ watch(() => datasets.data.value, rows => {
             show-icon
             :title="t('Editing a candidate resets its approval status to DRAFT and requires re-approval before publishing.')"
           />
+          <CandidateObservationBox
+            :evidence="editingCandidate?.provenance_json?.historical_evidence"
+            compact
+            data-testid="edit-observation-evidence"
+          />
           <label>{{ t('Case') }}<el-input v-model="editForm.case_key" maxlength="120" required /></label>
           <label>{{ t('Tags (comma separated)') }}<el-input v-model="editForm.tags_text" /></label>
           <el-checkbox v-model="editForm.is_critical">{{ t('Critical') }}</el-checkbox>
@@ -1078,6 +1160,23 @@ watch(() => datasets.data.value, rows => {
           <label>{{ t('Input JSON') }}<el-input v-model="editForm.input_json" type="textarea" :rows="4" /></label>
           <label>{{ t('Expected Output / $aof_assertions JSON') }}<el-input v-model="editForm.expected_output_json" type="textarea" :rows="5" /></label>
           <el-alert v-if="editJsonError" type="error" :closable="false" :title="editJsonError" />
+          <label>{{ t('Authoritative Project Notes (T2 Oracle, Optional)') }}
+            <el-select
+              v-model="editForm.oracle_note_ids"
+              multiple
+              clearable
+              filterable
+              :placeholder="t('Select approved T2 rule / spec / contract notes')"
+              data-testid="edit-oracle-notes-select"
+            >
+              <el-option
+                v-for="note in approvedOracleNotes.data.value ?? []"
+                :key="note.id"
+                :value="note.id"
+                :label="`${note.kind} · ${note.title}`"
+              />
+            </el-select>
+          </label>
           <label>{{ t('Defect Hypothesis') }}<el-input v-model="editForm.defect_hypothesis" maxlength="500" /></label>
           <label>{{ t('Human Adjudication Note') }}<el-input v-model="editForm.human_adjudication_note" maxlength="1000" /></label>
         </template>
@@ -1135,6 +1234,14 @@ watch(() => datasets.data.value, rows => {
         </div>
       </form>
     </el-dialog>
+
+    <FailureLogImportDialog
+      v-if="selected"
+      v-model="showFailureLogImport"
+      :dataset-id="selected.id"
+      :dataset-name="selected.name"
+      @staged="onFailureLogsStaged"
+    />
   </section>
 </template>
 

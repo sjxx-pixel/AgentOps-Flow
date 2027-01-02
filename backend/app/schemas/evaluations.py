@@ -240,6 +240,90 @@ class ImportLangfuseTracesRequest(Input):
     ] | None = None
 
 
+FailureLogFormat = Literal["otlp_json", "openinference_json", "jsonl"]
+FailureLogFormatHint = Literal["auto", "otlp_json", "openinference_json", "jsonl"]
+FailureRecordStatus = Literal["ERROR", "FAILED", "LOW_SCORE", "OK"]
+FailureSkipReason = Literal["EMPTY_TRACE_INPUT", "DUPLICATE_CANDIDATE"]
+
+
+class ParseFailureLogsRequest(Input):
+    payload: str | None = Field(default=None, max_length=4 * 1024 * 1024)
+    records: list[dict[str, JsonValue]] | None = Field(default=None, max_length=2000)
+    format_hint: FailureLogFormatHint = "auto"
+    failed_only: StrictBool = False
+    tag: Annotated[str, Field(min_length=1, max_length=80)] | None = None
+    max_score: Annotated[
+        Decimal, Field(ge=0, le=1, max_digits=12, decimal_places=6, allow_inf_nan=False)
+    ] | None = None
+    limit: Annotated[StrictInt, Field(ge=1, le=200)] = 100
+
+    @model_validator(mode="after")
+    def validate_source(self):
+        has_payload = bool(self.payload and self.payload.strip())
+        has_records = self.records is not None
+        if has_payload == has_records:
+            raise ValueError("Supply exactly one of non-empty payload or records")
+        return self
+
+
+class NormalizedFailureRecordView(BaseModel):
+    record_id: str
+    trace_id: str | None = None
+    span_id: str | None = None
+    source_format: FailureLogFormat
+    name: str | None = None
+    status: FailureRecordStatus
+    is_failure: bool
+    failure_summary: str | None = None
+    input_payload: JsonValue = None
+    observed_output: JsonValue = None
+    observed_tools: list[dict[str, JsonValue]] = Field(default_factory=list)
+    retrieved_contexts: list[str] = Field(default_factory=list)
+    score: Decimal | None = None
+    latency_ms: Decimal | None = None
+    tags: list[str] = Field(default_factory=list)
+    timestamp: datetime | None = None
+    external_trace_url: str | None = None
+    metadata: dict[str, JsonValue] = Field(default_factory=dict)
+    selectable: bool = True
+    skip_reason: FailureSkipReason | None = None
+
+
+class ParseFailureLogsResponse(BaseModel):
+    detected_format: FailureLogFormat
+    total_parsed: int
+    failed_count: int
+    matched_count: int
+    truncated: bool = False
+    records: list[NormalizedFailureRecordView] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class ImportFailureLogsRequest(Input):
+    payload: str | None = Field(default=None, max_length=4 * 1024 * 1024)
+    records: list[dict[str, JsonValue]] | None = Field(default=None, max_length=2000)
+    format_hint: FailureLogFormatHint = "auto"
+    failed_only: StrictBool = True
+    tag: Annotated[str, Field(min_length=1, max_length=80)] | None = None
+    max_score: Annotated[
+        Decimal, Field(ge=0, le=1, max_digits=12, decimal_places=6, allow_inf_nan=False)
+    ] | None = None
+    limit: Annotated[StrictInt, Field(ge=1, le=200)] = 100
+    selected_record_ids: list[Annotated[str, Field(min_length=1, max_length=160)]] | None = (
+        Field(default=None, max_length=200)
+    )
+
+    @model_validator(mode="after")
+    def validate_source(self):
+        has_payload = bool(self.payload and self.payload.strip())
+        has_records = self.records is not None
+        if has_payload == has_records:
+            raise ValueError("Supply exactly one of non-empty payload or records")
+        if self.selected_record_ids is not None and not self.selected_record_ids:
+            raise ValueError("selected_record_ids must not be empty when specified")
+        return self
+
+
 class MetricStats(Input):
     count: int = Field(ge=0)
     mean: Decimal | None
@@ -549,6 +633,8 @@ class CandidateEditRequest(Input):
     case: CaseInput
     defect_hypothesis: str | None = Field(default=None, max_length=500)
     human_adjudication_note: str | None = Field(default=None, max_length=1000)
+    oracle_note_ids: list[UUID] | None = Field(default=None, max_length=16)
+    grader_preference: Literal["DETERMINISTIC", "HYBRID", "JUDGE", "HUMAN_REVIEW"] | None = None
 
 
 class CandidateReviewRequest(Input):
