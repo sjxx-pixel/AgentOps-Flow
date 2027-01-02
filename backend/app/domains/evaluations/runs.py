@@ -58,11 +58,13 @@ __all__ = [
     "RUN_FIELDS",
     "aggregate",
     "applicable_results",
+    "bound_case_payload",
     "cases",
     "clean",
     "compute_deterministic_short_circuit_bounds",
     "count_unknown_required_cases",
     "evidence_digest",
+    "extract_actual_output",
     "import_attested_report",
     "import_report",
     "load_authoritative_source_maps",
@@ -182,7 +184,7 @@ def _redact_and_bound_node(value: Any, redactor: Redactor, depth: int) -> tuple[
     return text, False
 
 
-def _bound_case_payload(value: Any, redactor: Redactor = _DEFAULT_CASE_REDACTOR) -> tuple[Any, bool]:
+def bound_case_payload(value: Any, redactor: Redactor = _DEFAULT_CASE_REDACTOR) -> tuple[Any, bool]:
     if value is None:
         return None, False
     bounded, truncated = _redact_and_bound_node(value, redactor, 0)
@@ -192,7 +194,10 @@ def _bound_case_payload(value: Any, redactor: Redactor = _DEFAULT_CASE_REDACTOR)
     return bounded, truncated
 
 
-def _extract_actual_output(result: EvalCaseResult) -> Any:
+_bound_case_payload = bound_case_payload
+
+
+def extract_actual_output(result: EvalCaseResult) -> Any:
     ev = result.evidence_json
     if not isinstance(ev, dict):
         return None
@@ -210,6 +215,9 @@ def _extract_actual_output(result: EvalCaseResult) -> Any:
             if "actual_output" in item:
                 return item["actual_output"]
     return None
+
+
+_extract_actual_output = extract_actual_output
 
 
 def cases(db, ctx, identifier, status, review_status, page, size):

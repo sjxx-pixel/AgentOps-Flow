@@ -1,3 +1,4 @@
+from decimal import Decimal
 from uuid import UUID
 from fastapi import APIRouter, Request
 from app.api.deps import Context, Database
@@ -8,10 +9,14 @@ from app.core.errors import ServiceError
 from app.domains.pipelines.journal import redactor_for
 from app.domains.pipelines.reconciler import finalize_terminal_run
 from app.domains.pipelines.runs import adjudicate_run_gate_review, waive_run_gate
-from app.domains.quality_gates import reviews, service
+from app.domains.quality_gates import case_diff, reviews, service
 from app.schemas.governance import Page
 from app.schemas.quality_gates import (
     AdjudicateGateReviewInput,
+    CaseDiffRowView,
+    CaseDiffSortBy,
+    CaseDiffSortDir,
+    CaseDiffTransitionFilter,
     GateHumanReviewView,
     PolicyInput,
     WaiverInput,
@@ -124,3 +129,44 @@ def adjudicate_gate_review(
 @router.get("/projects/{id}/compare")
 def compare(id: UUID,base_run_id: UUID,target_run_id: UUID,ctx: Context,db: Database):
     return service.compare(db,ctx,str(id),str(base_run_id),str(target_run_id))
+
+
+@router.get("/projects/{id}/case-diff", response_model=Page[CaseDiffRowView])
+def compare_case_diff(
+    id: UUID,
+    base_run_id: UUID,
+    target_run_id: UUID,
+    request: Request,
+    ctx: Context,
+    db: Database,
+    transition: CaseDiffTransitionFilter = "ALL",
+    critical_only: bool = False,
+    gate_rule_id: str | None = None,
+    metric: str | None = None,
+    min_delta: Decimal | None = None,
+    max_delta: Decimal | None = None,
+    search: str | None = None,
+    sort_by: CaseDiffSortBy = "regression_first",
+    sort_dir: CaseDiffSortDir = "asc",
+    page: PageNum = 1,
+    page_size: PageSize = 50,
+):
+    return case_diff.compare_cases(
+        db,
+        ctx,
+        str(id),
+        str(base_run_id),
+        str(target_run_id),
+        transition=transition,
+        critical_only=critical_only,
+        gate_rule_id=gate_rule_id,
+        metric=metric,
+        min_delta=min_delta,
+        max_delta=max_delta,
+        search=search,
+        sort_by=sort_by,
+        sort_dir=sort_dir,
+        page=page,
+        page_size=page_size,
+        redactor=redactor_for(request.app.state, ctx),
+    )

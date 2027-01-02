@@ -4,11 +4,25 @@ import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useApi } from '../api'
 import { useAction } from '../async'
-import { isLocalOnlyProject, projectPath, type EvalCaseRow, type EvalComparison, type EvalRun, type Project } from '../contracts'
+import {
+  isLocalOnlyProject,
+  projectPath,
+  type CaseDiffRow,
+  type CaseDiffSortBy,
+  type CaseDiffSortDir,
+  type CaseDiffTransitionFilter,
+  type EvalCaseRow,
+  type EvalComparison,
+  type EvalRun,
+  type Page,
+  type Project,
+} from '../contracts'
 import { caseCanBePromoted, engineFingerprint, evalRunPath, evaluationPath, useLatest } from '../evaluation'
 import { t } from '../i18n'
 import { projectSectionPath } from '../navigation'
 import { useProjectContext } from '../projectContext'
+import CaseDiffDrawer from '../components/CaseDiffDrawer.vue'
+import CaseDiffMatrix from '../components/CaseDiffMatrix.vue'
 import ComparisonResult from '../components/ComparisonResult.vue'
 import { ArrowLeftRight, ChartNoAxesCombined } from 'lucide-vue-next'
 import ProjectChoices from '../components/ProjectChoices.vue'
@@ -29,6 +43,44 @@ const membership = useLatest(() => '', (_, signal) => api.json<{ role?: string }
 const admin = computed(() => membership.data.value?.role?.toLowerCase() === 'admin')
 const pinBaseline = useAction()
 const baselinePinnedNotice = ref('')
+
+// Case-by-Case Diff Workbench state
+const diffTransition = ref<CaseDiffTransitionFilter>('ALL')
+const diffCriticalOnly = ref(false)
+const diffGateRuleId = ref('')
+const diffMetric = ref('')
+const diffMinDelta = ref('')
+const diffMaxDelta = ref('')
+const diffSearch = ref('')
+const diffSortBy = ref<CaseDiffSortBy>('regression_first')
+const diffSortDir = ref<CaseDiffSortDir>('asc')
+const diffPage = ref(1)
+const diffPageSize = 20
+const activeDiffCase = ref<CaseDiffRow>()
+
+function resetDiffFilters() {
+  diffTransition.value = 'ALL'
+  diffCriticalOnly.value = false
+  diffGateRuleId.value = ''
+  diffMetric.value = ''
+  diffMinDelta.value = ''
+  diffMaxDelta.value = ''
+  diffSearch.value = ''
+  diffSortBy.value = 'regression_first'
+  diffSortDir.value = 'asc'
+  diffPage.value = 1
+}
+
+watch([project, base, target], () => {
+  diffPage.value = 1
+  diffMinDelta.value = ''
+  diffMaxDelta.value = ''
+  activeDiffCase.value = undefined
+})
+watch([diffTransition, diffCriticalOnly, diffGateRuleId, diffMetric, diffMinDelta, diffMaxDelta, diffSearch, diffSortBy, diffSortDir], () => {
+  diffPage.value = 1
+})
+
 watch(projects.data, list => {
   if (!project.value && list?.length && route && route.path === '/comparison') {
     const preferred = projectContext.resolvedId || list.find(item => item.status === 'ACTIVE')?.id || ''
@@ -44,10 +96,6 @@ const baseline = computed(() => {
     ?? projects.data.value?.find(item => item.id === project.value)?.baseline_eval_run_id
   return runs.data.value?.find(run => run.id === id)?.id
 })
-function openCaseDetail(caseKey: string) {
-  if (!target.value || !router) return
-  void router.push({ path: evaluationPath(target.value), query: { case_key: caseKey } })
-}
 function swap() {
   const previous = base.value
   base.value = target.value
@@ -78,6 +126,73 @@ function pinTargetAsBaseline() {
 const comparison = useLatest(() => [project.value, base.value, target.value] as const, ([id, from, to], signal) =>
   id && from && to && from !== to ? api.json<EvalComparison>(projectPath(id) + '/compare?' +
     new URLSearchParams({ base_run_id: from, target_run_id: to }), { signal }) : Promise.resolve(undefined))
+
+const caseDiff = useLatest(
+  () => [
+    project.value,
+    base.value,
+    target.value,
+    diffTransition.value,
+    diffCriticalOnly.value,
+    diffGateRuleId.value,
+    diffMetric.value,
+    comparison.data.value?.comparability === 'DIRECT' ? diffMinDelta.value : '',
+    comparison.data.value?.comparability === 'DIRECT' ? diffMaxDelta.value : '',
+    diffSearch.value,
+    diffSortBy.value,
+    diffSortDir.value,
+    diffPage.value,
+  ] as const,
+  async ([id, from, to, tr, crit, gateId, metric, minD, maxD, q, sBy, sDir, pg], signal) => {
+    if (!id || !from || !to || from === to) return undefined
+    const params = new URLSearchParams({
+      base_run_id: from,
+      target_run_id: to,
+      transition: tr,
+      sort_by: sBy,
+      sort_dir: sDir,
+      page: String(pg),
+      page_size: String(diffPageSize),
+    })
+    if (crit) params.set('critical_only', 'true')
+    if (gateId) params.set('gate_rule_id', gateId)
+    if (metric) {
+      params.set('metric', metric)
+      if (minD.trim() !== '' && Number.isFinite(Number(minD))) params.set('min_delta', minD.trim())
+      if (maxD.trim() !== '' && Number.isFinite(Number(maxD))) params.set('max_delta', maxD.trim())
+    }
+    if (q.trim()) params.set('search', q.trim())
+    const res = await api.json<Page<CaseDiffRow>>(projectPath(id) + '/case-diff?' + params, { signal })
+    if (!Array.isArray(res?.items) || !res.items.every(item => typeof item?.case_key === 'string' && Array.isArray(item?.metrics))) {
+      return { items: [], total: 0, page: 1, page_size: diffPageSize }
+    }
+    return res
+  },
+  { keepPrevious: (next, prev) => Boolean(prev && next[0] === prev[0] && next[1] === prev[1] && next[2] === prev[2]) },
+)
+
+const diffRows = computed(() => caseDiff.data.value?.items ?? [])
+const activeDrawerIndex = computed(() =>
+  activeDiffCase.value ? diffRows.value.findIndex(r => r.case_key === activeDiffCase.value?.case_key) : -1,
+)
+
+function openCaseDetail(caseKey: string) {
+  const loaded = diffRows.value.find(row => row.case_key === caseKey)
+  if (loaded) {
+    activeDiffCase.value = loaded
+    return
+  }
+  if (!target.value || !router) return
+  void router.push({ path: evaluationPath(target.value), query: { case_key: caseKey } })
+}
+
+function stepDrawer(offset: -1 | 1) {
+  const nextIdx = activeDrawerIndex.value + offset
+  if (nextIdx >= 0 && nextIdx < diffRows.value.length) {
+    activeDiffCase.value = diffRows.value[nextIdx]
+  }
+}
+
 const resultWithMeasurements = computed(() => {
   const result = comparison.data.value
   if (!result) return undefined
@@ -87,20 +202,20 @@ const resultWithMeasurements = computed(() => {
   const metrics = [...result.metrics]
   for (const name of ['p95_latency_ms', 'estimated_cost_usd'] as const) {
     if (metrics.some(metric => metric.name === name)) continue
-    const base = from[name] ?? null
-    const target = to[name] ?? null
-    const delta = result.comparability === 'DIRECT' && base != null && target != null
-      ? (Number(target) - Number(base)).toFixed(6) : null
-    metrics.push({ name, base, target, delta })
+    const baseVal = from[name] ?? null
+    const targetVal = to[name] ?? null
+    const delta = result.comparability === 'DIRECT' && baseVal != null && targetVal != null
+      ? (Number(targetVal) - Number(baseVal)).toFixed(6) : null
+    metrics.push({ name, base: baseVal, target: targetVal, delta })
   }
   for (const name of ['prompt_tokens', 'completion_tokens'] as const) {
     if (metrics.some(metric => metric.name === name)) continue
-    const base = from[name] ?? null
-    const target = to[name] ?? null
-    if (base == null && target == null) continue
-    const delta = result.comparability === 'DIRECT' && base != null && target != null
-      ? String(Number(target) - Number(base)) : null
-    metrics.push({ name, base, target, delta })
+    const baseVal = from[name] ?? null
+    const targetVal = to[name] ?? null
+    if (baseVal == null && targetVal == null) continue
+    const delta = result.comparability === 'DIRECT' && baseVal != null && targetVal != null
+      ? String(Number(targetVal) - Number(baseVal)) : null
+    metrics.push({ name, base: baseVal, target: targetVal, delta })
   }
   return { ...result, metrics }
 })
@@ -144,7 +259,7 @@ const label = (run: EvalRun) => {
       @select="project = $event; base = ''; target = ''" />
     <section class="panel">
       <div class="comparison-form form-stack">
-        <label v-if="!props.id">{{ t('Project') }}<el-select v-model="project" filterable :placeholder="t('Select a Project')" @change="base = ''; target = ''"><el-option v-for="item in projects.data.value" :key="item.id" :label="item.name" :value="item.id" /></el-select></label>
+        <label v-if="!props.id">{{ t('Project') }}<el-select v-model="project" filterable :placeholder="t('Select a Project')" @change="base = ''; target = ''"><el-option v-for="item in projects.data.value" :key="item.id" :label="item.name" :value="item.id" :disabled="false" /></el-select></label>
         <label>{{ t('Base Eval Run') }}<el-select v-model="base" filterable :disabled="!project" :loading="runs.busy.value"><el-option v-for="item in runs.data.value" :key="item.id" :label="label(item)" :value="item.id" :disabled="item.id === target" /></el-select></label>
         <label>{{ t('Target Eval Run') }}<el-select v-model="target" filterable :disabled="!project" :loading="runs.busy.value"><el-option v-for="item in runs.data.value" :key="item.id" :label="label(item)" :value="item.id" :disabled="item.id === base" /></el-select></label>
       </div>
@@ -177,7 +292,7 @@ const label = (run: EvalRun) => {
     <ProjectChoices v-if="!project && projects.data.value?.length === 0" :projects="projects.data.value"
       hint="Choose two completed evaluations of the same project." @select="project = $event" />
     <ComparisonResult v-if="resultWithMeasurements" :comparison="resultWithMeasurements" />
-    <Failure :error="cases.error.value" />
+    <Failure :error="cases.error.value || caseDiff.error.value" />
     <section v-if="showChanges" class="panel grid case-changes" v-loading="cases.busy.value && !cases.data.value">
       <div v-for="group in [{ title: 'Newly Failed Cases', rows: changes.failed }, { title: 'Fixed Cases', rows: changes.fixed }]" :key="group.title" v-show="group.rows !== undefined || cases.busy.value">
         <h2>{{ t(group.title) }}</h2>
@@ -190,6 +305,50 @@ const label = (run: EvalRun) => {
         <p v-else-if="group.rows" class="meta">{{ t('None') }}</p>
       </div>
     </section>
+
+    <CaseDiffMatrix
+      v-if="comparison.data.value && (diffRows.length > 0 || caseDiff.busy.value || comparison.data.value.transition_counts !== undefined)"
+      :comparison="comparison.data.value"
+      :rows="diffRows"
+      :total="caseDiff.data.value?.total ?? 0"
+      :page="diffPage"
+      :page-size="diffPageSize"
+      :busy="caseDiff.busy.value"
+      :transition="diffTransition"
+      :critical-only="diffCriticalOnly"
+      :gate-rule-id="diffGateRuleId"
+      :metric="diffMetric"
+      :min-delta="diffMinDelta"
+      :max-delta="diffMaxDelta"
+      :search="diffSearch"
+      :sort-by="diffSortBy"
+      :sort-dir="diffSortDir"
+      @update:transition="diffTransition = $event"
+      @update:critical-only="diffCriticalOnly = $event"
+      @update:gate-rule-id="diffGateRuleId = $event"
+      @update:metric="diffMetric = $event; if (!$event) { diffMinDelta = ''; diffMaxDelta = ''; if (diffSortBy === 'metric_delta') diffSortBy = 'regression_first' }"
+      @update:min-delta="diffMinDelta = $event"
+      @update:max-delta="diffMaxDelta = $event"
+      @update:search="diffSearch = $event"
+      @update:sort="(by, dir) => { diffSortBy = by; diffSortDir = dir }"
+      @update:page="diffPage = $event"
+      @reset="resetDiffFilters"
+      @inspect="activeDiffCase = $event"
+    />
+
+    <CaseDiffDrawer
+      v-if="comparison.data.value"
+      :row="activeDiffCase"
+      :project-id="project"
+      :base-run-id="comparison.data.value.base_run_id"
+      :target-run-id="comparison.data.value.target_run_id"
+      :comparability="comparison.data.value.comparability"
+      :current-index="activeDrawerIndex"
+      :total-loaded="diffRows.length"
+      @close="activeDiffCase = undefined"
+      @prev="stepDrawer(-1)"
+      @next="stepDrawer(1)"
+    />
   </section>
 </template>
 

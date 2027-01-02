@@ -5,8 +5,9 @@ import { english } from './locales/enUS'
 import { chinesePart1 } from './locales/zhCN_part1'
 import { chinesePart2 } from './locales/zhCN_part2'
 import { chinesePart3 } from './locales/zhCN_part3'
+import { chinesePart4 } from './locales/zhCN_part4'
 
-const chinese: Record<string, string> = { ...chinesePart1, ...chinesePart2, ...chinesePart3 }
+const chinese: Record<string, string> = { ...chinesePart1, ...chinesePart2, ...chinesePart3, ...chinesePart4 }
 
 function initialLocale(): 'zh-CN' | 'en-US' {
   const saved = localStorage.getItem('aof.locale')

@@ -14,6 +14,7 @@ from app.models import (
     QualityGateDecision,
     QualityGatePolicy,
 )
+from .case_diff import summarize_comparison_details
 from .engine import comparability
 from .policy import (
     compile_gate_policy,
@@ -155,10 +156,14 @@ def waive(
 
 def compare(db, ctx, project_id, base_id, target_id):
     query = scoped(ctx, EvalRun).where(EvalRun.project_id == project_id)
-    base, target = (evidence(db, ctx, one(db, query.where(EvalRun.id == i))) for i in (base_id, target_id))
+    base_run = one(db, query.where(EvalRun.id == base_id))
+    target_run = one(db, query.where(EvalRun.id == target_id))
+    base = evidence(db, ctx, base_run)
+    target = evidence(db, ctx, target_run)
     level = comparability(target, base)
+    metric_keys = sorted(base.metrics.keys() | target.metrics.keys())
     metrics = []
-    for k in sorted(base.metrics.keys() | target.metrics.keys()):
+    for k in metric_keys:
         a, b = base.metrics.get(k), target.metrics.get(k)
         metrics.append(
             dict(
@@ -193,6 +198,17 @@ def compare(db, ctx, project_id, base_id, target_id):
             "LIMITED": "Evaluator configurations or trial settings differ",
             "INCOMPATIBLE": "Dataset contents differ",
         }[level]
+    details = summarize_comparison_details(
+        db,
+        ctx,
+        project_id,
+        base_run,
+        target_run,
+        base,
+        target,
+        level,
+        metric_keys,
+    )
     return dict(
         base_run_id=base_id,
         target_run_id=target_id,
@@ -204,4 +220,5 @@ def compare(db, ctx, project_id, base_id, target_id):
         newly_failed_cases=newly_failed,
         newly_unknown_cases=newly_unknown,
         fixed_cases=fixed,
+        **details,
     )

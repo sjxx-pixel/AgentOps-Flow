@@ -278,19 +278,7 @@ export interface GateEvidence { decision: GateDecision; waiver: GateWaiver | nul
 export function isMissingEvaluationDecision(decision?: GateDecision) {
   return decision?.verdict === 'ERROR' && decision.error_classification === 'MISSING_REPORT' && !decision.eval_run_id
 }
-export interface ComparisonMetric {
-  name: string; base: string | number | null; target: string | number | null; delta: string | number | null
-}
-export interface EvalComparison {
-  base_run_id: string; target_run_id: string
-  comparability: 'DIRECT' | 'LIMITED' | 'INCOMPATIBLE'
-  reason: string | null; metrics: ComparisonMetric[]
-  base_engine_versions?: Record<string, string>
-  target_engine_versions?: Record<string, string>
-  newly_failed_cases?: string[]
-  newly_unknown_cases?: string[]
-  fixed_cases?: string[]
-}
+export * from './comparisonContracts'
 export type ProtectionLevel = 'STANDARD' | 'PROTECTED'
 export type MountKind = 'NAMED_VOLUME' | 'HOST_BIND'
 export type BackupTargetType = 'NONE' | 'SQLITE_PATH' | 'VOLUME_DIR' | 'MYSQL_DUMP' | 'POSTGRES_DUMP'
