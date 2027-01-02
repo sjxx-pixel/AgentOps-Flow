@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   release-windows:
-    name: Build Unified Sidecar (backend + hostd + mcp), Installers & SLSA Provenance
+    name: Build Unified Sidecar (backend + hostd + mcp + eval), Installers & SLSA Provenance
     if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     permissions:
@@ -78,6 +78,8 @@ jobs:
           manifests = {
               "backend/pyproject.toml": tomllib.loads(Path("backend/pyproject.toml").read_text("utf-8"))["project"]["version"],
               "hostd/pyproject.toml": tomllib.loads(Path("hostd/pyproject.toml").read_text("utf-8"))["project"]["version"],
+              "sdk/python/pyproject.toml": tomllib.loads(Path("sdk/python/pyproject.toml").read_text("utf-8"))["project"]["version"],
+              "sdk/typescript/package.json": json.loads(Path("sdk/typescript/package.json").read_text("utf-8"))["version"],
               "frontend/package.json": json.loads(Path("frontend/package.json").read_text("utf-8"))["version"],
               "desktop/package.json": json.loads(Path("desktop/package.json").read_text("utf-8"))["version"],
               "desktop/src-tauri/Cargo.toml": tomllib.loads(Path("desktop/src-tauri/Cargo.toml").read_text("utf-8"))["package"]["version"],
@@ -86,11 +88,17 @@ jobs:
           proto_txt = Path("backend/app/mcp/protocol.py").read_text("utf-8")
           m = re.search(r'_SERVER_INFO\s*=\s*\{[^}]*"version"\s*:\s*"([^"]+)"', proto_txt)
           manifests["backend/app/mcp/protocol.py"] = m.group(1) if m else "<missing>"
+          py_sdk_txt = Path("sdk/python/aof_eval_sdk/models.py").read_text("utf-8")
+          m_py = re.search(r'SDK_VERSION\s*=\s*"([^"]+)"', py_sdk_txt)
+          manifests["sdk/python/aof_eval_sdk/models.py"] = m_py.group(1) if m_py else "<missing>"
+          ts_sdk_txt = Path("sdk/typescript/src/canonical.mjs").read_text("utf-8")
+          m_ts = re.search(r"SDK_VERSION\s*=\s*'([^']+)'", ts_sdk_txt)
+          manifests["sdk/typescript/src/canonical.mjs"] = m_ts.group(1) if m_ts else "<missing>"
 
           mismatches = {k: v for k, v in manifests.items() if v != expected}
           if mismatches:
               raise SystemExit(f"Tag/manifest version mismatch for {expected!r}: {mismatches!r}")
-          print(f"All 7 workspace manifests match tag version {expected}.")
+          print(f"All {len(manifests)} workspace manifests match tag version {expected}.")
           '@ | python -
           if ($LASTEXITCODE -ne 0) { throw "Manifest version parity check failed." }
 
@@ -114,15 +122,15 @@ jobs:
         with:
           workspaces: "desktop/src-tauri -> target"
 
-      - name: Install Python unified sidecar (backend + aof-hostd + mcp) and Node dependencies
+      - name: Install Python unified sidecar (backend + aof-hostd + mcp + eval SDK) and Node dependencies
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           python -m venv backend/.venv
           if ($LASTEXITCODE -ne 0) { throw "Failed to create backend/.venv" }
 
-          .\backend\.venv\Scripts\python.exe -m pip install --upgrade pip pyinstaller certifi ./backend ./hostd
-          if ($LASTEXITCODE -ne 0) { throw "Failed to install backend + aof-hostd + PyInstaller into backend/.venv" }
+          .\backend\.venv\Scripts\python.exe -m pip install --upgrade pip pyinstaller certifi ./backend ./hostd ./sdk/python
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install backend + aof-hostd + eval SDK + PyInstaller into backend/.venv" }
 
           npm --prefix frontend ci
           if ($LASTEXITCODE -ne 0) { throw "frontend npm ci failed" }
@@ -130,7 +138,7 @@ jobs:
           npm --prefix desktop ci
           if ($LASTEXITCODE -ne 0) { throw "desktop npm ci failed" }
 
-      - name: Build and smoke-test unified sidecar (backend + aof-hostd + mcp + ci-stack)
+      - name: Build and smoke-test unified sidecar (backend + aof-hostd + mcp + eval + ci-stack)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -141,7 +149,7 @@ jobs:
           if (-not (Test-Path $sidecarExe)) {
             throw "Expected sidecar executable missing at $sidecarExe"
           }
-          foreach ($role in @("backend", "hostd", "mcp")) {
+          foreach ($role in @("backend", "hostd", "mcp", "eval", "import-failures")) {
             & $sidecarExe $role --help | Out-Null
             if ($LASTEXITCODE -ne 0) {
               throw "Frozen sidecar smoke test failed for role '$role'"
@@ -225,7 +233,7 @@ jobs:
           $notes = @"
           ## AgentOpsFlow ``$tag`` — Pre-1.0 Developer Edition (Cloud-Built Windows Installers)
 
-          Built automatically on an ephemeral GitHub-hosted ``windows-latest`` runner from protected ``main`` commit ``$sha`` ([Workflow Run]($runUrl)), bundling the Tauri 2 zero-port desktop shell, unified Python sidecar (``backend`` + ``aof-hostd`` + ``mcp``), and self-contained Docker CI/Eval templates.
+          Built automatically on an ephemeral GitHub-hosted ``windows-latest`` runner from protected ``main`` commit ``$sha`` ([Workflow Run]($runUrl)), bundling the Tauri 2 zero-port desktop shell, unified Python sidecar (``backend`` + ``aof-hostd`` + ``mcp`` + ``eval`` + ``import-failures``), and self-contained Docker CI/Eval templates.
 
           ### SHA-256 Checksums (``SHA256SUMS.txt``)
 

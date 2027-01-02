@@ -194,12 +194,17 @@ def test_agent_token_security_isolation_redaction_and_protocol_conformance(authe
         ).all()
         assert audits and op_token not in json.dumps([a.details_json for a in audits])
 
-    # 3. Scoped agent tokens are strictly rejected on non-MCP REST endpoints (defense-in-depth).
+    # 3. Scoped agent tokens are strictly rejected on non-MCP/non-SDK REST endpoints (defense-in-depth).
+    # Note: ADR-0019 intentionally allows narrow read-only/inner-loop SDK endpoints (`SdkContext`,
+    # e.g. `GET /api/v1/projects` slug lookup), while keeping credentials, tokens, settings,
+    # audit logs, and project/governance mutations strictly closed (`401`).
     agent_headers = {"Authorization": f"Bearer {op_token}", "X-Workspace-Id": ws_id}
     for method, path in (
         ("GET", "/api/v1/credentials"),
         ("GET", "/api/v1/agent-tokens"),
-        ("GET", "/api/v1/projects"),
+        ("GET", "/api/v1/audit-entries"),
+        ("GET", "/api/v1/settings/jenkins"),
+        ("POST", "/api/v1/projects"),
     ):
         resp = client.request(method, path, headers=agent_headers)
         assert resp.status_code == 401, (method, path, resp.status_code)

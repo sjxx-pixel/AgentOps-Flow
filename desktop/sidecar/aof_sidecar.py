@@ -1,9 +1,11 @@
 """Unified standalone sidecar dispatcher for AgentOpsFlow Desktop.
 
-Shares one frozen Python runtime across all three local desktop roles:
-- `aof-sidecar backend [args...]` -> Zero-port FastAPI ASGI IPC host (`app.desktop_ipc`)
-- `aof-sidecar hostd [args...]`   -> Zero-port local host companion (`aof_hostd`)
-- `aof-sidecar mcp [args...]`     -> Zero-port MCP stdio bridge (`app.mcp`)
+Shares one frozen Python runtime across all local desktop roles:
+- `aof-sidecar backend [args...]`         -> Zero-port FastAPI ASGI IPC host (`app.desktop_ipc`)
+- `aof-sidecar hostd [args...]`           -> Zero-port local host companion (`aof_hostd`)
+- `aof-sidecar mcp [args...]`             -> Zero-port MCP stdio bridge (`app.mcp`)
+- `aof-sidecar eval [args...]`            -> Local Eval SDK inner-loop runner (`aof_eval_sdk.cli`)
+- `aof-sidecar import-failures [args...]` -> Failure log flywheel importer (`aof_eval_sdk.cli`)
 """
 
 from __future__ import annotations

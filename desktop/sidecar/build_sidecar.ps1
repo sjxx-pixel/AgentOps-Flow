@@ -29,7 +29,7 @@ if ($LASTEXITCODE -ne 0) {
     }
 }
 
-Write-Host '[aof-sidecar] Building standalone unified sidecar (backend + hostd + mcp)...'
+Write-Host '[aof-sidecar] Building standalone unified sidecar (backend + hostd + mcp + eval + import-failures)...'
 & $BackendVenvPy -m PyInstaller --noconfirm --clean --workpath $BuildDir --distpath $DistDir $SpecFile
 if ($LASTEXITCODE -ne 0) {
     Write-Error "PyInstaller build failed with exit code $LASTEXITCODE"
@@ -51,8 +51,8 @@ if (Test-Path $TargetSidecarDir) {
 Copy-Item -Path (Join-Path $BuiltBundle '*') -Destination $TargetSidecarDir -Recurse -Force
 
 $SidecarExe = Join-Path $TargetSidecarDir 'aof-sidecar.exe'
-Write-Host '[aof-sidecar] Smoke-testing frozen subcommands (backend / hostd / mcp)...'
-foreach ($role in @('backend', 'hostd', 'mcp')) {
+Write-Host '[aof-sidecar] Smoke-testing frozen subcommands (backend / hostd / mcp / eval / import-failures)...'
+foreach ($role in @('backend', 'hostd', 'mcp', 'eval', 'import-failures')) {
     & $SidecarExe $role --help | Out-Null
     if ($LASTEXITCODE -ne 0) {
         Write-Error "Smoke test failed for: aof-sidecar.exe $role --help"

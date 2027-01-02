@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller --onedir spec bundling backend + hostd + mcp into one sidecar."""
+"""PyInstaller --onedir spec bundling backend + hostd + mcp + eval SDK into one sidecar."""
 
 from pathlib import Path
 import sys
@@ -9,15 +9,17 @@ SPEC_DIR = Path(SPECPATH).resolve()
 REPO_ROOT = SPEC_DIR.parents[1]
 BACKEND_DIR = REPO_ROOT / "backend"
 HOSTD_DIR = REPO_ROOT / "hostd"
+SDK_PYTHON_DIR = REPO_ROOT / "sdk" / "python"
 TEMPLATES_DIR = REPO_ROOT / "templates"
 
-for _src_dir in (str(BACKEND_DIR), str(HOSTD_DIR)):
+for _src_dir in (str(BACKEND_DIR), str(HOSTD_DIR), str(SDK_PYTHON_DIR)):
     if _src_dir not in sys.path:
         sys.path.insert(0, _src_dir)
 
 hiddenimports = (
     collect_submodules("app")
     + collect_submodules("aof_hostd")
+    + collect_submodules("aof_eval_sdk")
     + [
         "sqlite3",
         "sqlalchemy.dialects.sqlite",
@@ -52,7 +54,7 @@ datas += collect_data_files("certifi")
 
 a = Analysis(
     [str(SPEC_DIR / "aof_sidecar.py")],
-    pathex=[str(BACKEND_DIR), str(HOSTD_DIR)],
+    pathex=[str(BACKEND_DIR), str(HOSTD_DIR), str(SDK_PYTHON_DIR)],
     binaries=[],
     datas=datas,
     hiddenimports=hiddenimports,
