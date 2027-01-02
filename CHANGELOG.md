@@ -4,6 +4,15 @@ All notable user-facing changes to **AgentOpsFlow (Developer Edition)** are docu
 
 ## Unreleased
 
+### Vendor-Neutral Failure Log / OTLP / OpenInference Data Flywheel & Oracle Anchoring
+
+- **OTLP JSON, OpenInference & JSONL Failure Log Normalizer & Staging API (`ADR-0020`, `backend/app/adapters/observability/trace_import.py`, `backend/app/domains/evaluations/failure_flywheel.py`, `backend/app/api/evaluations_routes.py`):**
+  - Added zero-dependency normalization across OTLP JSON (`ExportTraceServiceRequest` multi-span trace grouping, root span selection, child `TOOL`/`RETRIEVER` aggregation, `STATUS_CODE_ERROR` & exception events), OpenInference & OTel GenAI semantic conventions (`input.value`, `output.value`, indexed `llm.input_messages.*` / `llm.output_messages.*.tool_calls.*`, `retrieval.documents.*`, `gen_ai.*`), and structured JSONL/JSON failure logs (`<= 4 MiB`, `<= 2,000` spans/records, SSRF-safe external trace URLs, and full Workspace Vault `Redactor` scrubbing prior to persistence).
+  - Added read-only `POST /api/v1/datasets/{id}/candidates/parse-failure-logs`, mutating `POST /api/v1/datasets/{id}/candidates/import-failure-logs` (deduplicating across `failure_record_id`, `trace_id`, `langfuse_trace_id`, and normalized `input_json` digests), and `aof import-failures` (`aof-sidecar import-failures`, supporting `--dry-run` preview and `DRAFT` staging over `127.0.0.1` HTTP or zero-port Desktop Named Pipe / UDS).
+- **1-Click Regression Candidate Staging UI & Hard `T4/T5` Oracle Anchoring (`frontend/src/components/FailureLogImportDialog.vue`, `frontend/src/components/CandidateObservationBox.vue`, `frontend/src/pages/Datasets.vue`, `backend/app/domains/evaluations/candidate_staging.py`):**
+  - Added an always-available **`Import Failure Logs`** entry on `Datasets.vue` (requiring zero Langfuse configuration while preserving optional `Import from Langfuse`) with file drop/upload or paste, default `Failed / Low-Score Only` filtering, pre-checked eligible failures, and 1-click **`Stage Selected as Regression Candidates` (`1 键生成回归候选`)**.
+  - Isolated online `observed_output`, `observed_tools`, and `retrieved_contexts` strictly under `provenance_json.historical_evidence` (`evidence_tier = "T4_T5_OBSERVATION"`, never auto-populating `expected_output_json`), added `T4/T5 Observation Evidence` cards and `Authoritative Project Notes (T2 Oracle)` binding (`oracle_note_ids` with transitive note-egress propagation) to `Datasets.vue`, and enforced `422 ORACLE_ANCHOR_REQUIRED` against blind approvals of unanchored failure observations.
+
 ### Lightweight Python / TypeScript Eval SDK & `aof eval` Local Inner-Loop CLI
 
 - **Zero-Dependency Python & TypeScript Eval SDKs (`sdk/python/aof_eval_sdk/`, `sdk/typescript/src/`):**
