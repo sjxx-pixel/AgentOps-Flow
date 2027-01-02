@@ -36,6 +36,7 @@ export function makeRouter(pinia: Pinia) {
         props: route => ({
           id: String(route.params.id),
           initialProject: String(route.params.id),
+          initialBase: typeof route.query.base_run_id === 'string' ? route.query.base_run_id : '',
           initialTarget: typeof route.query.target_run_id === 'string' ? route.query.target_run_id : '',
         }) },
       { path: '/projects/:id/deployments', component: () => import('./pages/Deployments.vue'),
@@ -57,6 +58,7 @@ export function makeRouter(pinia: Pinia) {
       { path: '/comparison', component: () => import('./pages/Comparison.vue'),
         props: route => ({
           initialProject: typeof route.query.project_id === 'string' ? route.query.project_id : '',
+          initialBase: typeof route.query.base_run_id === 'string' ? route.query.base_run_id : '',
           initialTarget: typeof route.query.target_run_id === 'string' ? route.query.target_run_id : '',
         }) },
       { path: '/deployments', component: () => import('./pages/Deployments.vue'),

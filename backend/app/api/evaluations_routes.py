@@ -3,7 +3,7 @@ from contextlib import nullcontext
 from typing import Annotated
 from fastapi import APIRouter, Depends, Header, Request, Response
 from app.core.errors import ServiceError
-from app.api.deps import Context, Database
+from app.api.deps import Context, Database, SdkContext
 from app.api.routes import PageNum, PageSize
 from app.adapters.eval import decode
 from app.adapters.llm import ModelConfig
@@ -18,6 +18,7 @@ from app.domains.evaluations import (
     runs,
 )
 from app.domains.projects import Projects, require_operator
+from app.domains.pipelines.local_eval import submit_local_eval_run
 from app.domains.pipelines.runs import load_run, scoped
 from app.domains.pipelines.journal import redactor_for
 from app.models import (
@@ -42,6 +43,8 @@ from app.schemas.evaluations import (
     ImportLangfuseTracesRequest,
     IssueExecutionRequest,
     IssuedExecutionView,
+    LocalEvalRunSubmitRequest,
+    LocalEvalRunSubmitResponse,
     NewDataset,
     PlaybookView,
     PublishApprovedRequest,
@@ -58,7 +61,7 @@ router = APIRouter(prefix="/api/v1")
 
 
 @router.get("/datasets")
-def datasets(ctx: Context, db: Database, project_id: UUID | None=None, page: PageNum=1, page_size: PageSize=50):
+def datasets(ctx: SdkContext, db: Database, project_id: UUID | None=None, page: PageNum=1, page_size: PageSize=50):
     query = scoped(ctx,EvalDataset)
     if project_id:
         query = query.where(EvalDataset.project_id == str(project_id))
@@ -71,7 +74,7 @@ def create(data: NewDataset, ctx: Context, db: Database):
 
 
 @router.get("/datasets/{id}/versions")
-def versions(id: UUID, ctx: Context, db: Database, page: PageNum=1, page_size: PageSize=50):
+def versions(id: UUID, ctx: SdkContext, db: Database, page: PageNum=1, page_size: PageSize=50):
     ds.dataset(db,ctx,str(id))
     return ds.page_rows(db,ds.versions(ctx,str(id)).order_by(EvalDatasetVersion.created_at.desc(),EvalDatasetVersion.id),page,page_size)
 
@@ -139,8 +142,52 @@ def import_eval(request: Request, raw: Body, ctx: Context, db: Database,
     return run_view(db, ctx, row)
 
 
+async def sdk_bounded_body(request: Request, ctx: SdkContext) -> bytes:
+    require_operator(ctx)
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > ds.LIMIT:
+            raise ServiceError(413, "TOO_LARGE", "Local SDK submission exceeds 32 MiB")
+        raw.extend(chunk)
+    return bytes(raw)
+
+
+SdkBody = Annotated[bytes, Depends(sdk_bounded_body)]
+
+
+async def local_eval_submit_document(raw: SdkBody) -> LocalEvalRunSubmitRequest:
+    try:
+        return LocalEvalRunSubmitRequest.model_validate_json(raw)
+    except ValueError as exc:
+        raise ds.invalid(f"Invalid local evaluation submission: {exc}") from None
+
+
+@router.post(
+    "/projects/{id}/local-eval-runs",
+    status_code=201,
+    response_model=LocalEvalRunSubmitResponse,
+)
+def submit_local_eval(
+    id: UUID,
+    data: Annotated[LocalEvalRunSubmitRequest, Depends(local_eval_submit_document)],
+    request: Request,
+    ctx: SdkContext,
+    db: Database,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+):
+    return submit_local_eval_run(
+        db,
+        ctx,
+        str(id),
+        data,
+        idempotency_key,
+        redactor=redactor_for(request.app.state, ctx),
+        observability=getattr(request.app.state, "observability", None),
+    )
+
+
 @router.get("/eval-runs", response_model=Page[EvalRunView])
-def evaluations(ctx: Context,db: Database,project_id: UUID | None=None,pipeline_run_id: UUID | None=None,
+def evaluations(ctx: SdkContext,db: Database,project_id: UUID | None=None,pipeline_run_id: UUID | None=None,
                 dataset_version_id: UUID | None=None,status: str | None=None,page: PageNum=1,page_size: PageSize=50):
     query = scoped(ctx, EvalRun).add_columns(PipelineRun.eval_plan_json).join(
         PipelineRun, PipelineRun.id == EvalRun.pipeline_run_id
@@ -155,12 +202,12 @@ def evaluations(ctx: Context,db: Database,project_id: UUID | None=None,pipeline_
 
 
 @router.get("/eval-runs/{id}", response_model=EvalRunView)
-def detail(id: UUID,ctx: Context,db: Database):
+def detail(id: UUID,ctx: SdkContext,db: Database):
     return run_view(db, ctx, runs.load_eval(db,ctx,str(id)))
 
 
 @router.get("/eval-runs/{id}/cases")
-def cases(id: UUID,ctx: Context,db: Database,status: str | None=None,review_status: str | None=None,page: PageNum=1,page_size: PageSize=50):
+def cases(id: UUID,ctx: SdkContext,db: Database,status: str | None=None,review_status: str | None=None,page: PageNum=1,page_size: PageSize=50):
     return runs.cases(db,ctx,str(id),status,review_status,page,page_size)
 
 

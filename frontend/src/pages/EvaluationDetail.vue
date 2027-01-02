@@ -299,6 +299,15 @@ function stageAsCandidates() {
             {{ t('Origin') }}: {{ t(run.data.value.origin) }}
           </el-tag>
         </div>
+        <el-alert
+          v-if="run.data.value.origin === 'LOCAL_SDK'"
+          type="warning"
+          show-icon
+          :closable="false"
+          class="section-gap"
+          data-testid="local-sdk-detail-banner"
+          :title="t('Local SDK Self-Reported Run: fast inner-loop evidence only. Cannot be pinned as a protected Baseline or authorize Releases; run an isolated CI Pipeline Run to promote.')"
+        />
         <div v-if="runEngineChips.length" class="badge-row engine-chips" data-testid="eval-engine-chips">
           <span class="meta">{{ t('Evaluation Engines') }}</span>
           <el-tag

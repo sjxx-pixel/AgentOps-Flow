@@ -69,7 +69,7 @@ def _validate_cache_baseline(
     source, src_trigger, src_mode = source_pair
     if (
         source.status != "COMPLETED"
-        or src_trigger == "REMEDIATION"
+        or src_trigger in {"REMEDIATION", "LOCAL_SDK"}
         or src_mode == "EXISTING"
         or source.origin not in ELIGIBLE_SCHEDULED_ORIGINS
         or source.trust_level == "UNVERIFIED"
@@ -180,6 +180,12 @@ def validate_baseline_eligibility(
     if trigger_type == "REMEDIATION":
         raise ServiceError(
             409, "VERIFICATION_ONLY", "Verification runs cannot be a Baseline"
+        )
+    if trigger_type == "LOCAL_SDK" or row.origin == "LOCAL_SDK":
+        raise ServiceError(
+            409,
+            "BASELINE_INELIGIBLE",
+            "Local SDK self-reported Eval Runs cannot be pinned as a Baseline; promote through CI execution first",
         )
     if row.status != "COMPLETED":
         raise ServiceError(

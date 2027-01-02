@@ -1,0 +1,24 @@
+{
+  "name": "@agentopsflow/eval-sdk",
+  "version": "0.9.2",
+  "description": "Zero-dependency TypeScript/Node.js local inner-loop Evaluation SDK and CLI for AgentOpsFlow.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "bin": {
+    "aof-eval": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/eval_sdk.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

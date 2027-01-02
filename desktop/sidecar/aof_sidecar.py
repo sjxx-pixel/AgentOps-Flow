@@ -32,7 +32,7 @@ def _ensure_dev_paths() -> None:
     if getattr(sys, "frozen", False):
         return
     repo_root = Path(__file__).resolve().parents[2]
-    for sub in ("backend", "hostd"):
+    for sub in ("backend", "hostd", "sdk/python"):
         candidate = str(repo_root / sub)
         if candidate not in sys.path:
             sys.path.insert(0, candidate)
@@ -45,10 +45,11 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in ("-h", "--help"):
         sys.stdout.write(
-            "Usage: aof-sidecar <backend|hostd|mcp> [args...]\n"
+            "Usage: aof-sidecar <backend|hostd|mcp|eval> [args...]\n"
             "  backend  Start zero-port FastAPI Named Pipe / UDS control plane\n"
             "  hostd    Run local host companion (pair / root / run / status)\n"
             "  mcp      Run zero-port MCP stdio bridge (--pipe auto)\n"
+            "  eval     Run local Eval SDK inner-loop suite (`aof eval ...`)\n"
         )
         return 0
 
@@ -66,8 +67,12 @@ def main(argv: list[str] | None = None) -> int:
         from app.mcp.__main__ import main as mcp_main
 
         return int(mcp_main(rest) or 0)
+    if role == "eval":
+        from aof_eval_sdk.cli import main as eval_main
 
-    sys.stderr.write(f"[aof-sidecar] Unknown subcommand '{role}'. Expected backend|hostd|mcp.\n")
+        return int(eval_main(["eval", *rest]) or 0)
+
+    sys.stderr.write(f"[aof-sidecar] Unknown subcommand '{role}'. Expected backend|hostd|mcp|eval.\n")
     return 2
 
 

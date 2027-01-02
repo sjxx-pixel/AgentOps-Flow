@@ -255,6 +255,74 @@ def build_gate_attribution(
     }
 
 
+def preview_local_eval_gate(
+    db,
+    ctx,
+    project_id: str,
+    target_run: EvalRun,
+    base_run: EvalRun | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Deterministic POLICY_PREVIEW over EVAL & BASELINE_DELTA rules for a LOCAL_SDK run."""
+    target_ev = evidence(db, ctx, target_run)
+    assert target_ev is not None
+    if base_run is not None:
+        base_ev = evidence(db, ctx, base_run)
+        assert base_ev is not None
+        comp = comparability(target_ev, base_ev)
+        return comp, build_gate_attribution(
+            db, ctx, project_id, base_run, target_run, base_ev, target_ev
+        )
+
+    pol = _latest_project_policy(db, ctx, project_id)
+    if pol is None:
+        return "NO_BASELINE", {
+            "policy_id": None,
+            "policy_revision": None,
+            "policy_enabled": False,
+            "risk_tier": None,
+            "source": "NONE",
+            "verdict": None,
+            "error_classification": None,
+            "rules": [],
+        }
+    eval_only_rules = [
+        r
+        for r in (pol.rules_json if isinstance(pol.rules_json, list) else ())
+        if isinstance(r, Mapping) and r.get("source") in ("EVAL", "BASELINE_DELTA")
+    ]
+    preview_policy: Any = (
+        SimpleNamespace(
+            enabled=pol.enabled,
+            block_warning=pol.block_warning,
+            allow_skipped_eval=pol.allow_skipped_eval,
+            rules_json=eval_only_rules,
+        )
+        if eval_only_rules
+        else SimpleNamespace(
+            enabled=False,
+            block_warning=pol.block_warning,
+            allow_skipped_eval=pol.allow_skipped_eval,
+            rules_json=[],
+        )
+    )
+    sim = GateEngine.evaluate(preview_policy, tests=None, target=target_ev, base=None)
+    outcomes_map = {
+        str(item["id"]): item
+        for item in (sim.results or [])
+        if isinstance(item, Mapping) and "id" in item
+    }
+    return "NO_BASELINE", {
+        "policy_id": pol.id,
+        "policy_revision": pol.revision,
+        "policy_enabled": bool(pol.enabled),
+        "risk_tier": pol.risk_tier,
+        "source": "POLICY_PREVIEW",
+        "verdict": sim.verdict,
+        "error_classification": sim.classification,
+        "rules": _project_eval_gate_rules(pol.rules_json, outcomes_map),
+    }
+
+
 def _classify_pairing(
     base_pair: tuple[EvalCaseResult, EvalCase] | None,
     target_pair: tuple[EvalCaseResult, EvalCase] | None,

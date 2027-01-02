@@ -36,6 +36,10 @@ from .run_evidence import (
     _load_knowledge_source_maps as _load_knowledge_source_maps,
     load_authoritative_source_maps as load_authoritative_source_maps,
 )
+from .local_sdk import (
+    import_local_sdk_report as import_local_sdk_report,
+    resolve_or_create_local_sdk_dataset_version as resolve_or_create_local_sdk_dataset_version,
+)
 from .run_ingestion import (
     _build_failed_ingestion_payload as _build_failed_ingestion_payload,
     clean as clean,
@@ -66,6 +70,7 @@ __all__ = [
     "evidence_digest",
     "extract_actual_output",
     "import_attested_report",
+    "import_local_sdk_report",
     "import_report",
     "load_authoritative_source_maps",
     "load_eval",
@@ -73,6 +78,7 @@ __all__ = [
     "materialize_cached_run",
     "pre_store_wire_v2_observations",
     "project_fields",
+    "resolve_or_create_local_sdk_dataset_version",
     "resolve_run_eval_for_gate",
     "results_query",
     "review",

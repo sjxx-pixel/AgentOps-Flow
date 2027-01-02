@@ -142,4 +142,5 @@ export const english: Record<string, string> = {
   latency_ms: 'Latency (ms)',
   tokens: 'Tokens',
   cost_usd: 'Cost (USD)',
+  LOCAL_SDK: 'Local SDK',
 }

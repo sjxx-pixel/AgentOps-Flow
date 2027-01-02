@@ -5,6 +5,7 @@ from pydantic import SecretBytes
 from sqlalchemy.orm import Session
 from app.core.context import AccessContext, Role
 from app.core.errors import forbidden, invalid_header, unauthenticated
+from app.domains.workspaces.agent_tokens import AGENT_TOKEN_PREFIX, authenticate_agent_token
 from app.domains.workspaces.governance import Governance
 from app.domains.workspaces.membership import resolve
 
@@ -48,6 +49,35 @@ def access(
 
 
 Context = Annotated[AccessContext, Depends(access)]
+
+
+def sdk_access(
+    request: Request,
+    wid: WorkspaceId,
+    session: Database,
+    authorization: Annotated[str | None, Header()] = None,
+) -> AccessContext:
+    """Authenticate either a user JWT or a narrow workspace AgentApiToken (`aof_tok_...`)."""
+    scheme, _, token = (authorization or "").partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        raise unauthenticated()
+    if token.startswith(AGENT_TOKEN_PREFIX):
+        ctx = authenticate_agent_token(
+            session,
+            token,
+            expected_workspace_id=wid,
+            correlation_id=request.state.correlation_id,
+        )
+        request.state.access_context = ctx
+        return ctx
+    principal = request.app.state.identity.verify(SecretBytes(token.encode()))
+    ctx = resolve(session, wid, principal, request.state.correlation_id)
+    session.commit()
+    request.state.access_context = ctx
+    return ctx
+
+
+SdkContext = Annotated[AccessContext, Depends(sdk_access)]
 
 
 def require_role(role: Role):

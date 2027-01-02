@@ -1,7 +1,7 @@
 from decimal import Decimal
 from uuid import UUID
 from fastapi import APIRouter, Request
-from app.api.deps import Context, Database
+from app.api.deps import Context, Database, SdkContext
 from app.api.routes import PageNum, PageSize
 from app.api.runs_routes import Key
 from app.core.db import record
@@ -127,7 +127,7 @@ def adjudicate_gate_review(
 
 
 @router.get("/projects/{id}/compare")
-def compare(id: UUID,base_run_id: UUID,target_run_id: UUID,ctx: Context,db: Database):
+def compare(id: UUID,base_run_id: UUID,target_run_id: UUID,ctx: SdkContext,db: Database):
     return service.compare(db,ctx,str(id),str(base_run_id),str(target_run_id))
 
 
@@ -137,7 +137,7 @@ def compare_case_diff(
     base_run_id: UUID,
     target_run_id: UUID,
     request: Request,
-    ctx: Context,
+    ctx: SdkContext,
     db: Database,
     transition: CaseDiffTransitionFilter = "ALL",
     critical_only: bool = False,

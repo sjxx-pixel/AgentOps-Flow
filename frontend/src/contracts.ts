@@ -203,7 +203,7 @@ export interface EvalRun {
   estimated_cost_usd: string | null; failure_reason: string | null
   trial_index?: number; total_trials?: number; trial_stats_json?: TrialStats | null
   cache_source_eval_run_id?: string | null; cache_status?: 'HIT' | 'MISS' | 'BYPASS' | 'DISABLED' | null
-  origin?: 'LEGACY' | 'MANUAL_IMPORT' | 'REPOSITORY_RUNNER' | 'PLATFORM_RUNNER' | 'CACHE'
+  origin?: 'LEGACY' | 'MANUAL_IMPORT' | 'LOCAL_SDK' | 'REPOSITORY_RUNNER' | 'PLATFORM_RUNNER' | 'CACHE'
   trust_level?: 'UNVERIFIED' | 'SELF_REPORTED' | 'OBSERVED' | 'ATTESTED'
   integrity_status?: 'UNKNOWN' | 'VERIFIED' | 'FAILED'
   integrity_reasons_json?: string[] | null

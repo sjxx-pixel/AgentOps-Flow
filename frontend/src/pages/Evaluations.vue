@@ -70,6 +70,7 @@ const runs = useLatest(() => [project.value, status.value, page.value, refresh.v
           <template #default="{ row }">
             <div class="badge-row">
               <Status :value="row.status" />
+              <el-tag v-if="row.origin === 'LOCAL_SDK'" size="small" type="warning" effect="plain" data-testid="eval-list-local-sdk-tag">{{ t('LOCAL_SDK') }}</el-tag>
               <el-tag v-if="(row.total_trials ?? 1) > 1" size="small" effect="plain">{{ row.total_trials }} {{ t('trials') }}</el-tag>
               <el-tag v-if="row.cache_status === 'HIT'" size="small" effect="plain" type="info">{{ t('Cached') }}</el-tag>
             </div>

@@ -280,7 +280,12 @@ class EvalRunView(Resource):
     cache_source_eval_run_id: str | None = None
     cache_status: Literal["HIT", "MISS", "BYPASS", "DISABLED"] | None = None
     origin: Literal[
-        "LEGACY", "MANUAL_IMPORT", "REPOSITORY_RUNNER", "PLATFORM_RUNNER", "CACHE"
+        "LEGACY",
+        "MANUAL_IMPORT",
+        "LOCAL_SDK",
+        "REPOSITORY_RUNNER",
+        "PLATFORM_RUNNER",
+        "CACHE",
     ] = "LEGACY"
     trust_level: Literal["UNVERIFIED", "SELF_REPORTED", "OBSERVED", "ATTESTED"] = (
         "UNVERIFIED"
@@ -569,3 +574,41 @@ class PublishApprovedRequest(Input):
     version_tag: Tag
     candidate_ids: list[UUID] = Field(min_length=1, max_length=500)
     base_version_tag: Tag | None = None
+
+
+class LocalSdkDatasetSpec(Input):
+    name: CaseKey
+    version_tag: Tag | None = None
+    cases: list[CaseInput] = Field(min_length=1, max_length=10000)
+
+
+class LocalEvalRunSubmitRequest(Input):
+    suite_name: CaseKey
+    branch: Annotated[str, Field(min_length=1, max_length=255)] = "local"
+    commit_sha: Annotated[
+        str, Field(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+    ] | None = None
+    dataset_version_id: UUID | None = None
+    dataset: LocalSdkDatasetSpec | None = None
+    base_eval_run_id: UUID | None = None
+    report: dict[str, JsonValue]
+
+    @model_validator(mode="after")
+    def validate_dataset_binding(self):
+        if (self.dataset_version_id is None) == (self.dataset is None):
+            raise ValueError("Supply exactly one of dataset_version_id or dataset")
+        if not self.branch.strip() or "\0" in self.branch:
+            raise ValueError("Invalid branch name")
+        return self
+
+
+class LocalEvalRunSubmitResponse(BaseModel):
+    eval_run: EvalRunView
+    pipeline_run_id: str
+    dataset_id: str
+    dataset_version_id: str
+    dataset_version_tag: str
+    comparison_base_eval_run_id: str | None = None
+    comparability: Literal["DIRECT", "LIMITED", "INCOMPATIBLE", "NO_BASELINE"]
+    gate_preview: dict[str, JsonValue]
+    workbench_path: str

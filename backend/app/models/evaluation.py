@@ -344,7 +344,7 @@ class EvalRun(OwnedRow, Base):
             name=constraint_name("uq_eval_runs_origin_binding"),
         ),
         sa.CheckConstraint(
-            "origin IN ('LEGACY', 'MANUAL_IMPORT', 'REPOSITORY_RUNNER', 'PLATFORM_RUNNER', 'CACHE')",
+            "origin IN ('LEGACY', 'MANUAL_IMPORT', 'LOCAL_SDK', 'REPOSITORY_RUNNER', 'PLATFORM_RUNNER', 'CACHE')",
             name=constraint_name("ck_eval_runs_origin"),
         ),
         sa.CheckConstraint(

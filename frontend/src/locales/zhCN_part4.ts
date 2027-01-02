@@ -96,4 +96,6 @@ export const chinesePart4: Record<string, string> = {
   'Target case measurement violated this quality gate threshold.': '该用例在目标运行中的实测得分未达到此质量门阈值。',
   'Per-case delta regressed beyond this baseline delta rule bound.': '该用例相对基线的单条差值退化幅度超出此基线差值门禁规则上限。',
   'Required verification case resolved to UNKNOWN, triggering Fail-Closed human review block.': '该必检权威校验用例结果为 UNKNOWN，触发 Fail-Closed 质量门人工复核阻断。',
+  LOCAL_SDK: '本地 SDK',
+  'Local SDK Self-Reported Run: fast inner-loop evidence only. Cannot be pinned as a protected Baseline or authorize Releases; run an isolated CI Pipeline Run to promote.': '本地 SDK 自报运行（SELF_REPORTED）：仅用于本地快速内循环迭代对照，不可钉选为受保护基线或授权发布；确认效果后请触发隔离 CI 流水线运行以正式晋升。',
 }

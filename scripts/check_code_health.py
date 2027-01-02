@@ -44,6 +44,7 @@ def _tracked_files() -> list[str]:
         "infrastructure",
         "frontend/src",
         "desktop/src-tauri/src",
+        "sdk",
         "scripts",
     ):
         base = ROOT / extra_root

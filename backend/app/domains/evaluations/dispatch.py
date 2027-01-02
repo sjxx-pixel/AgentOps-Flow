@@ -445,7 +445,7 @@ def source_query(ctx, project_id, plan):
         .where(
             PipelineRun.workspace_id == ctx.workspace_id,
             PipelineRun.project_id == project_id,
-            PipelineRun.trigger_type != "REMEDIATION",
+            PipelineRun.trigger_type.notin_(("REMEDIATION", "LOCAL_SDK")),
             PipelineRun.commit_sha == plan["commit_sha"],
             EvalRun.project_id == project_id,
             EvalRun.dataset_version_id == plan["dataset_version_id"],

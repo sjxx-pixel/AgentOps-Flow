@@ -29,12 +29,15 @@ import ProjectChoices from '../components/ProjectChoices.vue'
 import ProjectHeader from '../components/ProjectHeader.vue'
 import Failure from '../components/Failure.vue'
 
-const props = defineProps<{ id?: string; initialProject?: string; initialTarget?: string }>()
+const props = defineProps<{ id?: string; initialProject?: string; initialBase?: string; initialTarget?: string }>()
 const api = useApi()
 const route = useRoute()
 const router = useRouter()
 const projectContext = useProjectContext()
-const project = ref(props.id ?? props.initialProject ?? ''), base = ref(''), target = ref(props.initialTarget ?? '')
+const project = ref(props.id ?? props.initialProject ?? ''), base = ref(props.initialBase ?? ''), target = ref(props.initialTarget ?? '')
+watch(() => props.initialBase, next => {
+  if (next) base.value = next
+})
 watch(() => props.initialTarget, next => {
   if (next) target.value = next
 })
@@ -105,6 +108,7 @@ const canPinTargetAsBaseline = computed(() => Boolean(
   admin.value
   && project.value
   && target.value
+  && selectedTargetRun.value?.origin !== 'LOCAL_SDK'
   && comparison.data.value
   && ['INCOMPATIBLE', 'LIMITED'].includes(comparison.data.value.comparability)
   && baseline.value !== target.value,
@@ -246,9 +250,13 @@ const baseFingerprint = computed(() =>
 const targetFingerprint = computed(() =>
   formatVersions(comparison.data.value?.target_engine_versions) || engineFingerprint(selectedTargetRun.value))
 const currentProject = computed(() => projects.data.value?.find(item => item.id === project.value))
+const hasLocalSdkSelection = computed(() =>
+  selectedBaseRun.value?.origin === 'LOCAL_SDK' || selectedTargetRun.value?.origin === 'LOCAL_SDK',
+)
 const label = (run: EvalRun) => {
+  const sdkPrefix = run.origin === 'LOCAL_SDK' ? `[${t('LOCAL_SDK')}] ` : ''
   const revPrefix = isLocalOnlyProject(currentProject.value) ? `${t('Snapshot')} ` : ''
-  return engineFingerprint(run) + ' · ' + revPrefix + (run.commit_sha?.slice(0, 12) ?? '—') + ' · ' + run.id
+  return sdkPrefix + engineFingerprint(run) + ' · ' + revPrefix + (run.commit_sha?.slice(0, 12) ?? '—') + ' · ' + run.id
 }
 </script>
 
@@ -281,6 +289,15 @@ const label = (run: EvalRun) => {
         </RouterLink>
       </div>
       <el-alert v-if="baselinePinnedNotice" type="success" show-icon :title="baselinePinnedNotice" class="section-gap" @close="baselinePinnedNotice = ''" />
+      <el-alert
+        v-if="hasLocalSdkSelection"
+        type="warning"
+        show-icon
+        :closable="false"
+        class="section-gap"
+        data-testid="local-sdk-provenance-banner"
+        :title="t('Local SDK Self-Reported Run: fast inner-loop evidence only. Cannot be pinned as a protected Baseline or authorize Releases; run an isolated CI Pipeline Run to promote.')"
+      />
       <Failure :error="projects.error.value || runs.error.value || comparison.error.value || pinBaseline.error.value" />
       <div v-if="selectedBaseRun && selectedTargetRun" class="badge-row section-gap" data-testid="comparison-engine-fingerprints">
         <span class="meta">{{ t('Engine Fingerprint') }}:</span>

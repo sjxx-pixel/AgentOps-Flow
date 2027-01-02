@@ -229,7 +229,7 @@ class PipelineRun(Versioned, OwnedRow, Base):
             "source_snapshot_id",
         ),
         sa.CheckConstraint(
-            "trigger_type IN ('MANUAL', 'SCHEDULED', 'SCM_POLL', 'WEBHOOK', 'RETRY', 'REMEDIATION')",
+            "trigger_type IN ('MANUAL', 'SCHEDULED', 'SCM_POLL', 'WEBHOOK', 'RETRY', 'REMEDIATION', 'LOCAL_SDK')",
             name=constraint_name("ck_pipeline_runs_trigger_type"),
         ),
         sa.CheckConstraint(

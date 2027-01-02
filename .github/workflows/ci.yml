@@ -31,10 +31,12 @@ jobs:
       - name: Lint backend
         if: ${{ !cancelled() }}
         run: python -m ruff check .
-      - name: Run hostd unit tests and repository code-health guard
+      - name: Run hostd & Python Eval SDK unit tests and repository code-health guard
         if: ${{ !cancelled() }}
         run: |
           PYTHONPATH=../hostd python -m pytest ../hostd/tests -q
+          PYTHONPATH=../sdk/python:. python -m pytest ../sdk/python/tests -q
+          python -m ruff check --config ../sdk/python/pyproject.toml ../sdk/python
           python ../scripts/check_code_health.py
   postgres-migrations:
     runs-on: ubuntu-latest
@@ -151,4 +153,6 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - run: node --test ../sdk/typescript/tests/eval_sdk.test.mjs
+      - run: npx tsc --noEmit --strict --target ES2022 --module NodeNext --moduleResolution NodeNext --skipLibCheck ../sdk/typescript/src/index.d.ts
       - run: npm exec -- vite build

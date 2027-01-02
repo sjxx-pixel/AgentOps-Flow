@@ -4,7 +4,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Request, Response
 
 from app.adapters.protocols import PageRequest
-from app.api.deps import Context, Database
+from app.api.deps import Context, Database, SdkContext
 from app.api.routes import PageNum, PageSize
 from app.core.errors import forbidden
 from app.domains.evaluations.baseline import validate_baseline_eligibility
@@ -103,7 +103,7 @@ Pagination = Annotated[PageRequest, Depends(_pagination)]
 
 @router.get("")
 def list_projects(
-    ctx: Context, service: ProjectService, page: Pagination
+    ctx: SdkContext, service: ProjectService, page: Pagination
 ) -> Page[ProjectView]:
     return service.list(ctx, page)
 

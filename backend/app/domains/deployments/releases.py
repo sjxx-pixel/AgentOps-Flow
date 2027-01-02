@@ -78,6 +78,12 @@ def decisions(db, ctx, run):
 def require_delivery_run(run):
     if run.trigger_type == "REMEDIATION":
         raise ServiceError(409, "VERIFICATION_ONLY", "Verification runs cannot authorize delivery")
+    if run.trigger_type == "LOCAL_SDK":
+        raise ServiceError(
+            409,
+            "UNTRUSTED_EXECUTION_AUTHORITY",
+            "Local SDK inner-loop runs carry SELF_REPORTED provenance and cannot authorize delivery",
+        )
 
 
 def environment_config_digest(env, *, db=None, ctx=None) -> str:
@@ -314,10 +320,16 @@ def validate_run_delivery_authority(
     run: PipelineRun,
     env: DeploymentEnvironment | None = None,
 ) -> PipelineBlueprint:
-    """Reject verification-only runs and EXISTING repository Jenkinsfiles from protected delivery."""
+    """Reject verification-only, local SDK, and EXISTING repository Jenkinsfiles from protected delivery."""
     if run.trigger_type == "REMEDIATION":
         raise ServiceError(
             409, "VERIFICATION_ONLY", "Verification runs cannot authorize delivery"
+        )
+    if run.trigger_type == "LOCAL_SDK":
+        raise ServiceError(
+            409,
+            "UNTRUSTED_EXECUTION_AUTHORITY",
+            "Local SDK inner-loop runs carry SELF_REPORTED provenance and cannot authorize delivery",
         )
     blueprint = db.scalar(
         select(PipelineBlueprint).where(
@@ -372,6 +384,12 @@ def _check_baseline_env_trust(db, ctx, run, env, compiled, decision) -> None:
 def _check_eval_trust_and_artifact_binding(
     env, decision, eval_for_artifact, expected_artifact_digest: str | None
 ) -> None:
+    if eval_for_artifact is not None and getattr(eval_for_artifact, "origin", None) == "LOCAL_SDK":
+        raise ServiceError(
+            409,
+            "GATE_BLOCKED",
+            "Local SDK self-reported evaluation evidence cannot authorize delivery",
+        )
     if expected_artifact_digest and eval_for_artifact is not None:
         sut_digest = getattr(eval_for_artifact, "sut_artifact_sha256", None)
         if sut_digest and sut_digest != expected_artifact_digest:

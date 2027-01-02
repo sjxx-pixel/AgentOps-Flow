@@ -74,6 +74,12 @@ def _deny_verification_source(
         raise ServiceError(
             409, "VERIFICATION_ONLY", "Verification runs cannot authorize delivery"
         )
+    if kind == "LOCAL_SDK":
+        raise ServiceError(
+            409,
+            "UNTRUSTED_EXECUTION_AUTHORITY",
+            "Local SDK inner-loop runs cannot authorize delivery or CI retry",
+        )
 
 
 # Both automatic and manual release commands flush a Release before taking the

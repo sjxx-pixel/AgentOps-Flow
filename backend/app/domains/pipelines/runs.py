@@ -354,6 +354,12 @@ class Runs:
         _require_ordinary_branch(original.branch)
         if original.trigger_type == "REMEDIATION":
             raise ServiceError(409, "VERIFICATION_ONLY", "Verification runs cannot be retried")
+        if original.trigger_type == "LOCAL_SDK":
+            raise ServiceError(
+                409,
+                "LOCAL_SDK_RUN",
+                "Local SDK runs are executed locally via `aof eval` and cannot be retried on CI",
+            )
         if original.status not in FINISHED or not original.commit_sha:
             raise ServiceError(409,"CONFLICT","Retry requires a completed run with a pinned commit")
         run_eval = False if (original.eval_plan_json or {}).get("eval_enabled") is False else None

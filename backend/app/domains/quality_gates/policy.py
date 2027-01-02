@@ -467,6 +467,14 @@ def check_delivery_gate_eligibility(
     require_evaluation: bool = False,
 ) -> CompiledGatePolicy:
     """Live policy-level delivery/release eligibility check for Deployments trust boundaries."""
+    if getattr(run, "trigger_type", None) == "LOCAL_SDK" or (
+        eval_run is not None and getattr(eval_run, "origin", None) == "LOCAL_SDK"
+    ):
+        raise ServiceError(
+            409,
+            "GATE_BLOCKED",
+            "Local SDK self-reported runs cannot authorize delivery; promote through CI execution first",
+        )
     if policy is None:
         raise ServiceError(409, "GATE_BLOCKED", "Pinned Quality Gate Policy is missing")
     compiled = compile_gate_policy(policy)

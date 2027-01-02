@@ -180,7 +180,8 @@ def _attach_cache_evidence_if_eligible(
     if not (
         row.status == "COMPLETED"
         and row.integrity_status == "VERIFIED"
-        and state.pipeline.trigger_type != "REMEDIATION"
+        and state.pipeline.trigger_type not in {"REMEDIATION", "LOCAL_SDK"}
+        and row.origin != "LOCAL_SDK"
         and pinned
         and pinned.get("cache_decision") == "MISS"
         and pinned.get("allow_cache") is True
@@ -237,7 +238,7 @@ def _verified_source(db, ctx, pipeline, version, owner, plan):
     if (
         plan.get("cache_decision") != "HIT"
         or plan.get("allow_cache") is not True
-        or pipeline.trigger_type == "REMEDIATION"
+        or pipeline.trigger_type in {"REMEDIATION", "LOCAL_SDK"}
         or not FULL_SHA.fullmatch(pipeline.commit_sha or "")
         or pipeline.commit_sha != plan.get("commit_sha")
         or (

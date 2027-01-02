@@ -372,14 +372,19 @@ def _prepare_pre_dispatch_check(state, ctx, identifier):
         if loaded is None:
             return False, None, None
         row, env, run, project = loaded
-        if run.trigger_type == "REMEDIATION":
+        if run.trigger_type in {"REMEDIATION", "LOCAL_SDK"}:
+            reason_code = (
+                "VERIFICATION_ONLY"
+                if run.trigger_type == "REMEDIATION"
+                else "UNTRUSTED_EXECUTION_AUTHORITY"
+            )
             # Only release the mutex if no external submission could have occurred.
             metadata = row.health_check_json or {}
             if row.status == "DEPLOYING" and not {"dispatch_claimed", "execution"}.intersection(metadata):
-                fail(db, ctx, env, row, "VERIFICATION_ONLY", unsubmitted=True)
-            elif metadata.get("recovery") != "VERIFICATION_ONLY":
-                row.health_check_json = {**metadata, "recovery": "VERIFICATION_ONLY"}
-                logger.error("Verification Release %s requires operator reconciliation", row.id)
+                fail(db, ctx, env, row, reason_code, unsubmitted=True)
+            elif metadata.get("recovery") != reason_code:
+                row.health_check_json = {**metadata, "recovery": reason_code}
+                logger.error("Non-delivery Release %s (%s) requires operator reconciliation", row.id, reason_code)
             return False, None, None
         if project is None:
             return False, None, None
